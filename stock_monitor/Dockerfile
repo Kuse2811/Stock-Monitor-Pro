@@ -15,7 +15,7 @@ RUN apk add --no-cache \
         openblas-dev \
         gfortran \
         patch \
-    && pip install --no-cache-dir \
+    && python3 -m pip install --no-cache-dir --break-system-packages \
         yfinance \
         pandas \
         numpy \
