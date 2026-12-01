@@ -1,0 +1,260 @@
+from datetime import datetime, time as dt_time, timedelta
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+
+
+class _HassShim:
+    Hass = object
+
+
+class HassRuntime:
+    def __init__(self, args: dict):
+        self.args = args or {}
+        self.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
+        self.base_url = "http://supervisor/core/api"
+        self._event_listeners: dict[str, list] = {}
+        self._state_listeners: list[dict] = []
+        self._timers: list[dict] = []
+        self._timer_seq = 0
+        self._stop_event = threading.Event()
+        self._lock = threading.RLock()
+
+    def log(self, msg: str, level: str = "INFO"):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{ts}] [{str(level or 'INFO').upper()}] {msg}", flush=True)
+
+    def _api_request(self, method: str, path: str, payload: dict | None = None):
+        if not self.supervisor_token:
+            return None
+        url = f"{self.base_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.supervisor_token}",
+            "Content-Type": "application/json",
+        }
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                self.log(f"HA API {method} {path} -> HTTP {e.code}", level="DEBUG")
+            return None
+        except Exception as e:
+            self.log(f"HA API Fehler {method} {path}: {e}", level="DEBUG")
+            return None
+
+    def entity_exists(self, entity_id: str) -> bool:
+        return self._api_request("GET", f"/states/{entity_id}") is not None
+
+    def get_state(self, entity_id: str):
+        res = self._api_request("GET", f"/states/{entity_id}")
+        if isinstance(res, dict):
+            return res.get("state")
+        return None
+
+    def set_state(self, entity_id: str, state=None, attributes: dict | None = None):
+        body = {"state": "" if state is None else str(state)}
+        if isinstance(attributes, dict):
+            body["attributes"] = attributes
+        self._api_request("POST", f"/states/{entity_id}", body)
+
+    def call_service(self, service: str, **kwargs):
+        svc_clean = str(service or "").strip().lstrip("/")
+        if "." in svc_clean and "/" not in svc_clean:
+            domain, srv = svc_clean.split(".", 1)
+        elif "/" in svc_clean:
+            domain, srv = svc_clean.split("/", 1)
+        else:
+            return
+        self._api_request("POST", f"/services/{domain}/{srv}", kwargs or {})
+
+    def list_services(self) -> list[dict]:
+        res = self._api_request("GET", "/services")
+        out = []
+        if isinstance(res, list):
+            for dom_entry in res:
+                dom = dom_entry.get("domain")
+                srvs = dom_entry.get("services") or {}
+                for srv_name in srvs.keys():
+                    out.append({"domain": dom, "service": srv_name})
+        return out
+
+    def listen_event(self, cb, event_name: str):
+        with self._lock:
+            self._event_listeners.setdefault(str(event_name), []).append(cb)
+
+    def fire_event(self, event_name: str, data: dict | None = None):
+        with self._lock:
+            cbs = list(self._event_listeners.get(str(event_name), []))
+        for cb in cbs:
+            try:
+                cb(event_name, data or {}, {})
+            except Exception as e:
+                self.log(f"Event-Callback Fehler ({event_name}): {e}", level="ERROR")
+
+    def listen_state(self, cb, entity_id: str):
+        cur = self.get_state(entity_id)
+        with self._lock:
+            self._state_listeners.append({"entity_id": entity_id, "cb": cb, "last_state": cur})
+
+    def _parse_start_ts(self, start) -> float:
+        now = time.time()
+        if start is None or start == "now":
+            return now
+        s = str(start).strip()
+        if s.startswith("now+"):
+            try:
+                return now + float(s[4:])
+            except ValueError:
+                return now
+        return now
+
+    def run_in(self, cb, delay_sec: float, **kwargs):
+        with self._lock:
+            self._timer_seq += 1
+            handle = f"in_{self._timer_seq}"
+            self._timers.append({
+                "handle": handle,
+                "kind": "once",
+                "cb": cb,
+                "next_ts": time.time() + float(delay_sec),
+                "kwargs": kwargs,
+            })
+            return handle
+
+    def run_every(self, cb, start, interval_sec: float, **kwargs):
+        with self._lock:
+            self._timer_seq += 1
+            handle = f"every_{self._timer_seq}"
+            self._timers.append({
+                "handle": handle,
+                "kind": "interval",
+                "cb": cb,
+                "next_ts": self._parse_start_ts(start),
+                "interval": float(interval_sec),
+                "kwargs": kwargs,
+            })
+            return handle
+
+    def run_daily(self, cb, target_time: dt_time, **kwargs):
+        now = datetime.now()
+        run_dt = datetime.combine(now.date(), target_time)
+        if run_dt <= now:
+            run_dt += timedelta(days=1)
+        with self._lock:
+            self._timer_seq += 1
+            handle = f"daily_{self._timer_seq}"
+            self._timers.append({
+                "handle": handle,
+                "kind": "daily",
+                "cb": cb,
+                "next_ts": run_dt.timestamp(),
+                "target_time": target_time,
+                "kwargs": kwargs,
+            })
+            return handle
+
+    def cancel_timer(self, handle):
+        with self._lock:
+            self._timers = [t for t in self._timers if t["handle"] != handle]
+
+    def _poll_ha_events(self):
+        while not self._stop_event.is_set():
+            time.sleep(2.0)
+            with self._lock:
+                watchers = list(self._state_listeners)
+            for w in watchers:
+                cur = self.get_state(w["entity_id"])
+                old = w["last_state"]
+                if cur is not None and cur != old:
+                    w["last_state"] = cur
+                    try:
+                        w["cb"](w["entity_id"], "state", old, cur, {})
+                    except Exception as e:
+                        self.log(f"State-Listener Fehler ({w['entity_id']}): {e}", level="ERROR")
+
+    def run_loop(self):
+        threading.Thread(target=self._poll_ha_events, daemon=True).start()
+        while not self._stop_event.is_set():
+            now_ts = time.time()
+            due = []
+            with self._lock:
+                remaining = []
+                for t in self._timers:
+                    if now_ts >= t["next_ts"]:
+                        due.append(t)
+                        if t["kind"] == "interval":
+                            t["next_ts"] = now_ts + t["interval"]
+                            remaining.append(t)
+                        elif t["kind"] == "daily":
+                            nd = datetime.now().date() + timedelta(days=1)
+                            t["next_ts"] = datetime.combine(nd, t["target_time"]).timestamp()
+                            remaining.append(t)
+                    else:
+                        remaining.append(t)
+                self._timers = remaining
+
+            for t in due:
+                try:
+                    t["cb"](t["kwargs"])
+                except Exception as e:
+                    self.log(f"Timer-Fehler ({t['handle']}): {e}", level="ERROR")
+
+            time.sleep(1.0)
+
+
+def _load_addon_options() -> dict:
+    opts_path = "/data/options.json"
+    if os.path.exists(opts_path):
+        try:
+            with open(opts_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def main():
+    opts = _load_addon_options()
+    runtime = HassRuntime(opts)
+
+    import sys
+    sys.modules["appdaemon"] = _HassShim()
+    sys.modules["appdaemon.plugins"] = _HassShim()
+    sys.modules["appdaemon.plugins.hass"] = _HassShim()
+    sys.modules["appdaemon.plugins.hass.hassapi"] = _HassShim()
+
+    import stock_monitor as sm_mod
+    sm_mod.hass = _HassShim()
+    sm_mod.StockMonitor.__bases__ = (HassRuntime,)
+
+    app = sm_mod.StockMonitor()
+    for attr_name in (
+        "license_cache_file",
+        "watchlist_file",
+        "state_file",
+        "signals_file",
+        "trades_file",
+        "scanner_file",
+        "scanner_pool_file",
+        "import_dir",
+        "www_dir",
+    ):
+        cur_val = getattr(app, attr_name, "")
+        if isinstance(cur_val, str) and cur_val.startswith("/homeassistant/"):
+            setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
+
+    app.initialize()
+    runtime.run_loop()
+
+
+if __name__ == "__main__":
+    main()

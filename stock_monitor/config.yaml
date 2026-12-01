@@ -1,0 +1,38 @@
+name: "StockMonitor Pro"
+version: "4.0.0"
+slug: "stock_monitor"
+description: "Depot-, Watchlist-, Chancen-Scanner- und KI-Analyse für Home Assistant"
+arch:
+  - amd64
+  - aarch64
+init: false
+hassio_api: true
+homeassistant_api: true
+map:
+  - config:rw
+schema:
+  license_key: "str?"
+  ntfy_topic: "str?"
+  ntfy_token: "str?"
+  ntfy_click_url: "str?"
+  ntfy_server_url: "str"
+  gemini_model: "str"
+  interval_seconds: "int(30,3600)"
+  off_hours_interval_seconds: "int(60,14400)"
+  cash_reserve_pct: "float(0,90)"
+  license_server_url: "str"
+  license_ed25519_public_key_hex: "str"
+  license_grace_hours: "int(1,720)"
+options:
+  license_key: ""
+  ntfy_topic: ""
+  ntfy_token: ""
+  ntfy_click_url: ""
+  ntfy_server_url: "https://ntfy.sh"
+  gemini_model: "gemini-flash-latest"
+  interval_seconds: 300
+  off_hours_interval_seconds: 1800
+  cash_reserve_pct: 25.0
+  license_server_url: "https://stockmonitor-licenses.duckdns.org"
+  license_ed25519_public_key_hex: "c985a862cd2225b8af266853ae98793c998bec31e56b32a594b31d33f9fe6122"
+  license_grace_hours: 72
