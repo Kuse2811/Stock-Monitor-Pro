@@ -207,7 +207,7 @@ class HassRuntime:
             time.sleep(1.0)
 
 
-def _install_appdaemon_module_shims():
+def _install_appdaemon_module_shims(runtime_cls):
     mod_appdaemon = types.ModuleType("appdaemon")
     mod_plugins = types.ModuleType("appdaemon.plugins")
     mod_hass = types.ModuleType("appdaemon.plugins.hass")
@@ -216,7 +216,7 @@ def _install_appdaemon_module_shims():
     mod_appdaemon.__path__ = []
     mod_plugins.__path__ = []
     mod_hass.__path__ = []
-    mod_hassapi.Hass = object
+    mod_hassapi.Hass = runtime_cls
 
     mod_appdaemon.plugins = mod_plugins
     mod_plugins.hass = mod_hass
@@ -244,14 +244,16 @@ def _load_addon_options() -> dict:
 
 def main():
     opts = _load_addon_options()
-    runtime = HassRuntime(opts)
-    hassapi_mod = _install_appdaemon_module_shims()
+    hassapi_mod = _install_appdaemon_module_shims(HassRuntime)
 
     import stock_monitor as sm_mod
     sm_mod.hass = hassapi_mod
-    sm_mod.StockMonitor.__bases__ = (HassRuntime,)
 
     app = sm_mod.StockMonitor()
+    app.args = opts or {}
+    app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
+    app.base_url = "http://supervisor/core/api"
+
     for attr_name in (
         "license_cache_file",
         "watchlist_file",
@@ -268,7 +270,7 @@ def main():
             setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
 
     app.initialize()
-    runtime.run_loop()
+    app.run_loop()
 
 
 if __name__ == "__main__":
