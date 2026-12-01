@@ -10,8 +10,8 @@ import urllib.request
 
 
 class HassRuntime:
-    def __init__(self, args: dict):
-        self.args = args or {}
+    def __init__(self, args: dict | None = None):
+        self.args = dict(args or {})
         self.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
         self.base_url = "http://supervisor/core/api"
         self._event_listeners: dict[str, list] = {}
