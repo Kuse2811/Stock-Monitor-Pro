@@ -6,6 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apk add --no-cache \
         gcc \
+        g++ \
         musl-dev \
         libffi-dev \
         openssl-dev \
@@ -21,7 +22,7 @@ RUN apk add --no-cache \
         cryptography \
         requests \
         pyyaml \
-    && apk del gcc musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran
+    && apk del gcc g++ musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran
 
 WORKDIR /app
 COPY ha_runtime.py license_client.py ntfy_notifier.py stock_monitor.py run.sh /app/
