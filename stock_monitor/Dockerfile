@@ -15,11 +15,11 @@ RUN apk add --no-cache \
         openblas-dev \
         gfortran \
         patch \
-        py3-matplotlib \
-    && pip install --no-cache-dir --break-system-packages \
+    && pip install --no-cache-dir \
         yfinance \
         pandas \
         numpy \
+        matplotlib \
         cryptography \
         requests \
         pyyaml \
