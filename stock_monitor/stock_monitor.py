@@ -1474,16 +1474,7 @@ class StockMonitor(hass.Hass):
                     )
             except Exception as e:
                 self.log(f"Dropdown-Update fehlgeschlagen: {e}", level="WARNING")
-
-        if self.entity_exists("input_text.stock_push_devices"):
-            cur_devs = str(self.get_state("input_text.stock_push_devices") or "").strip()
-            if not cur_devs or cur_devs in ("unknown", "unavailable"):
-                self.call_service(
-                    "input_text/set_value",
-                    entity_id="input_text.stock_push_devices",
-                    value=", ".join(sorted(device_map.keys())),
-                )
-
+                
     # ==========================================
     # DATEI-VERWALTUNG & SCANNER-POOL-INIT
     # ==========================================
