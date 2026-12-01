@@ -17,9 +17,13 @@ import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 import appdaemon.plugins.hass.hassapi as hass
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception:
+    matplotlib = None
+    plt = None
 import numpy as np
 import pandas as pd
 import yfinance as yf
