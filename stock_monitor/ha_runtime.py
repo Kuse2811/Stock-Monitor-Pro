@@ -1,14 +1,12 @@
 from datetime import datetime, time as dt_time, timedelta
 import json
 import os
+import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
-
-
-class _HassShim:
-    Hass = object
 
 
 class HassRuntime:
@@ -209,6 +207,28 @@ class HassRuntime:
             time.sleep(1.0)
 
 
+def _install_appdaemon_module_shims():
+    mod_appdaemon = types.ModuleType("appdaemon")
+    mod_plugins = types.ModuleType("appdaemon.plugins")
+    mod_hass = types.ModuleType("appdaemon.plugins.hass")
+    mod_hassapi = types.ModuleType("appdaemon.plugins.hass.hassapi")
+
+    mod_appdaemon.__path__ = []
+    mod_plugins.__path__ = []
+    mod_hass.__path__ = []
+    mod_hassapi.Hass = object
+
+    mod_appdaemon.plugins = mod_plugins
+    mod_plugins.hass = mod_hass
+    mod_hass.hassapi = mod_hassapi
+
+    sys.modules["appdaemon"] = mod_appdaemon
+    sys.modules["appdaemon.plugins"] = mod_plugins
+    sys.modules["appdaemon.plugins.hass"] = mod_hass
+    sys.modules["appdaemon.plugins.hass.hassapi"] = mod_hassapi
+    return mod_hassapi
+
+
 def _load_addon_options() -> dict:
     opts_path = "/data/options.json"
     if os.path.exists(opts_path):
@@ -225,15 +245,10 @@ def _load_addon_options() -> dict:
 def main():
     opts = _load_addon_options()
     runtime = HassRuntime(opts)
-
-    import sys
-    sys.modules["appdaemon"] = _HassShim()
-    sys.modules["appdaemon.plugins"] = _HassShim()
-    sys.modules["appdaemon.plugins.hass"] = _HassShim()
-    sys.modules["appdaemon.plugins.hass.hassapi"] = _HassShim()
+    hassapi_mod = _install_appdaemon_module_shims()
 
     import stock_monitor as sm_mod
-    sm_mod.hass = _HassShim()
+    sm_mod.hass = hassapi_mod
     sm_mod.StockMonitor.__bases__ = (HassRuntime,)
 
     app = sm_mod.StockMonitor()
