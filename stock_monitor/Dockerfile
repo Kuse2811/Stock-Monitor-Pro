@@ -14,15 +14,16 @@ RUN apk add --no-cache \
         libpng-dev \
         openblas-dev \
         gfortran \
-    && pip install --no-cache-dir \
+        patch \
+        py3-matplotlib \
+    && pip install --no-cache-dir --break-system-packages \
         yfinance \
         pandas \
         numpy \
-        matplotlib \
         cryptography \
         requests \
         pyyaml \
-    && apk del gcc g++ musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran
+    && apk del gcc g++ musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran patch
 
 WORKDIR /app
 COPY ha_runtime.py license_client.py ntfy_notifier.py stock_monitor.py run.sh /app/
