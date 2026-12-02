@@ -177,8 +177,51 @@ class HassRuntime:
                     except Exception as e:
                         self.log(f"State-Listener Fehler ({w['entity_id']}): {e}", level="ERROR")
 
+    def _listen_ha_ws_events(self):
+        if not self.supervisor_token:
+            return
+        try:
+            import asyncio
+            import websockets
+        except ImportError:
+            self.log("Paket 'websockets' fehlt – HA-Events über WebSocket inaktiv.", level="WARNING")
+            return
+
+        ws_url = "ws://supervisor/core/websocket"
+
+        async def _ws_loop():
+            while not self._stop_event.is_set():
+                try:
+                    async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                        auth_req = json.loads(await ws.recv())
+                        if auth_req.get("type") == "auth_required":
+                            await ws.send(json.dumps({"type": "auth", "access_token": self.supervisor_token}))
+                            auth_res = json.loads(await ws.recv())
+                            if auth_res.get("type") != "auth_ok":
+                                self.log(f"HA WebSocket Auth fehlgeschlagen: {auth_res}", level="ERROR")
+                                await asyncio.sleep(10)
+                                continue
+
+                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events"}))
+                        self.log("HA WebSocket Event-Bridge verbunden.")
+
+                        while not self._stop_event.is_set():
+                            raw_msg = await ws.recv()
+                            msg = json.loads(raw_msg)
+                            if msg.get("type") == "event":
+                                ev = msg.get("event") or {}
+                                ev_type = str(ev.get("event_type") or "")
+                                if ev_type.startswith("stock_monitor_"):
+                                    self.fire_event(ev_type, ev.get("data") or {})
+                except Exception as e:
+                    self.log(f"HA WebSocket Verbindung unterbrochen ({e}) – Reconnect in 5s...", level="DEBUG")
+                    await asyncio.sleep(5)
+
+        asyncio.run(_ws_loop())
+
     def run_loop(self):
         threading.Thread(target=self._poll_ha_events, daemon=True).start()
+        threading.Thread(target=self._listen_ha_ws_events, daemon=True).start()
         while not self._stop_event.is_set():
             now_ts = time.time()
             due = []
@@ -260,7 +303,6 @@ def _load_addon_options() -> dict:
                 data = json.load(f)
             if isinstance(data, dict):
                 for k, v in data.items():
-                    # Leere Strings bei Pflicht-/Default-Feldern nicht über Default-SMTP/Fixwerte bügeln
                     if k in DEFAULT_ADDON_OPTIONS and isinstance(v, str) and v.strip() == "" and DEFAULT_ADDON_OPTIONS[k] != "":
                         continue
                     merged[k] = v
@@ -280,6 +322,21 @@ def main():
     app.args = opts
     app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
     app.base_url = "http://supervisor/core/api"
+
+    for attr_name in (
+        "license_cache_file",
+        "watchlist_file",
+        "state_file",
+        "signals_file",
+        "trades_file",
+        "scanner_file",
+        "scanner_pool_file",
+        "import_dir",
+        "www_dir",
+    ):
+        cur_val = getattr(app, attr_name, "")
+        if isinstance(cur_val, str) and cur_val.startswith("/homeassistant/"):
+            setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
 
     for env_key in (
         "ntfy_click_url",
