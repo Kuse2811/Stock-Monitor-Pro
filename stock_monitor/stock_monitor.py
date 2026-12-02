@@ -33,6 +33,199 @@ from ntfy_notifier import NtfyNotifier
 
 class StockMonitor(hass.Hass):
 
+
+    # ==========================================
+    # UI-EINSTELLUNGEN & LIZENZ-CACHE (UPDATESICHER)
+    # ==========================================
+
+    def _get_ui_prefs_cache_path(self) -> str:
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        return os.path.join(base_dir or "/config/scripts", "stock_monitor_ui_prefs.json")
+
+    def _is_valid_ha_state(self, val) -> bool:
+        return val is not None and str(val).strip() not in ("", "unknown", "unavailable", "None")
+
+    def _collect_current_ui_prefs(self) -> dict:
+        prefs = {
+            "license_key": str(getattr(self, "license_key", "") or "").strip(),
+            "ntfy_topic": str(getattr(self, "ntfy_topic", "") or "").strip(),
+            "ntfy_click_url": str(getattr(self, "ntfy_click_url", "") or "").strip(),
+            "ha_notify_click_url": str(self._get_ha_notify_click_url() or "").strip(),
+            "smtp_recipient": str(self.args.get("smtp_recipient") or os.environ.get("STOCKMONITOR_SMTP_RECIPIENT") or "").strip(),
+            "helpers": {},
+        }
+        helper_specs = {
+            "input_text.stock_license_key": "str",
+            "input_text.stock_ntfy_topic": "str",
+            "input_text.stock_push_devices": "str",
+            "input_text.stock_notify_email": "str",
+            "input_number.stock_available_budget": "float",
+            "input_number.stock_buy_tranche": "float",
+            "input_number.stock_cash_reserve_pct": "float",
+            "input_select.stock_chart_period": "str",
+            "input_select.stock_push_device": "str",
+            "input_datetime.stock_briefing_time": "str",
+            "input_boolean.stock_depot_only_actionable": "bool",
+            "input_boolean.stock_only_actionable": "bool",
+            "input_boolean.stock_show_briefing": "bool",
+            "input_boolean.stock_show_scanner_core_rank": "bool",
+            "input_boolean.stock_show_scanner_swing_rank": "bool",
+            "input_boolean.stock_show_push_settings": "bool",
+            "input_boolean.stock_show_email_settings": "bool",
+            "input_boolean.stock_push_briefing": "bool",
+            "input_boolean.stock_push_buy": "bool",
+            "input_boolean.stock_push_sell": "bool",
+            "input_boolean.stock_push_general": "bool",
+            "input_boolean.stock_email_briefing": "bool",
+            "input_boolean.stock_email_buy": "bool",
+            "input_boolean.stock_email_sell": "bool",
+            "input_boolean.stock_email_general": "bool",
+            "input_boolean.stock_setup_assistent_ausgeblendet": "bool",
+        }
+        for ent_id, kind in helper_specs.items():
+            try:
+                if not self.entity_exists(ent_id):
+                    continue
+                raw = self.get_state(ent_id)
+                if not self._is_valid_ha_state(raw):
+                    continue
+                s_val = str(raw).strip()
+                if kind == "bool":
+                    prefs["helpers"][ent_id] = s_val.lower() in ("on", "true", "1")
+                elif kind == "float":
+                    prefs["helpers"][ent_id] = float(s_val)
+                else:
+                    prefs["helpers"][ent_id] = s_val
+            except Exception:
+                continue
+
+        if prefs["helpers"].get("input_text.stock_license_key"):
+            prefs["license_key"] = str(prefs["helpers"]["input_text.stock_license_key"]).strip()
+        if prefs["helpers"].get("input_text.stock_ntfy_topic"):
+            prefs["ntfy_topic"] = str(prefs["helpers"]["input_text.stock_ntfy_topic"]).strip()
+        if prefs["helpers"].get("input_text.stock_notify_email"):
+            prefs["smtp_recipient"] = str(prefs["helpers"]["input_text.stock_notify_email"]).strip()
+        return prefs
+
+    def save_ui_prefs_cache(self):
+        try:
+            prefs = self._collect_current_ui_prefs()
+            self._atomic_write_json(self._get_ui_prefs_cache_path(), prefs)
+        except Exception as e:
+            self.log(f"Konnte UI-Einstellungen nicht im Cache speichern: {e}", level="DEBUG")
+
+    def _restore_ui_and_license_from_cache(self):
+        cache_path = self._get_ui_prefs_cache_path()
+        cached_prefs = self._load_typed_json(cache_path, dict, {}) or {}
+        cached_helpers = cached_prefs.get("helpers") if isinstance(cached_prefs.get("helpers"), dict) else {}
+        cached_lic = self._load_typed_json(self.license_cache_file, dict, {}) or {}
+
+        cached_key = (
+            str(cached_prefs.get("license_key") or "").strip()
+            or str(cached_lic.get("license_key") or "").strip()
+            or str(cached_helpers.get("input_text.stock_license_key") or "").strip()
+        )
+        helper_key = ""
+        if self.entity_exists("input_text.stock_license_key"):
+            raw_hk = self.get_state("input_text.stock_license_key")
+            if self._is_valid_ha_state(raw_hk):
+                helper_key = str(raw_hk).strip()
+
+        eff_key = str(self.license_key or "").strip() or cached_key or helper_key
+        if eff_key:
+            self.license_key = eff_key
+            if getattr(self, "license_client", None) is not None:
+                self.license_client.license_key = eff_key
+            if self.entity_exists("input_text.stock_license_key") and helper_key != eff_key:
+                try:
+                    self.call_service("input_text/set_value", entity_id="input_text.stock_license_key", value=eff_key)
+                except Exception:
+                    pass
+            try:
+                if getattr(self, "license_client", None) is not None and hasattr(self.license_client, "save_cache"):
+                    self.license_client.save_cache()
+            except Exception:
+                pass
+            if getattr(self, "license_client", None) is not None:
+                self.last_license_status = self.license_client.verify_with_server(force=True)
+
+        cached_topic = (
+            str(cached_prefs.get("ntfy_topic") or "").strip()
+            or str(cached_helpers.get("input_text.stock_ntfy_topic") or "").strip()
+        )
+        helper_topic = ""
+        if self.entity_exists("input_text.stock_ntfy_topic"):
+            raw_ht = self.get_state("input_text.stock_ntfy_topic")
+            if self._is_valid_ha_state(raw_ht):
+                helper_topic = str(raw_ht).strip()
+        eff_topic = str(self.ntfy_topic or "").strip() or cached_topic or helper_topic
+        if eff_topic:
+            self.ntfy_topic = eff_topic
+            if getattr(self, "ntfy_notifier", None) is not None:
+                self.ntfy_notifier.topic = eff_topic
+            if self.entity_exists("input_text.stock_ntfy_topic") and helper_topic != eff_topic:
+                try:
+                    self.call_service("input_text/set_value", entity_id="input_text.stock_ntfy_topic", value=eff_topic)
+                except Exception:
+                    pass
+
+        for ent_id, c_val in cached_helpers.items():
+            if ent_id in ("input_text.stock_license_key", "input_text.stock_ntfy_topic"):
+                continue
+            try:
+                if not self.entity_exists(ent_id):
+                    continue
+                cur_raw = self.get_state(ent_id)
+                cur_str = str(cur_raw).strip() if self._is_valid_ha_state(cur_raw) else ""
+
+                if ent_id.startswith("input_boolean."):
+                    if not cur_str:
+                        svc = "input_boolean/turn_on" if bool(c_val) else "input_boolean/turn_off"
+                        self.call_service(svc, entity_id=ent_id)
+                elif ent_id.startswith("input_number."):
+                    try:
+                        f_c = float(c_val)
+                        f_cur = float(cur_str) if cur_str else 0.0
+                        if (not cur_str or f_cur == 0.0) and f_c != 0.0:
+                            self.call_service("input_number/set_value", entity_id=ent_id, value=f_c)
+                    except (ValueError, TypeError):
+                        pass
+                elif ent_id.startswith("input_text."):
+                    if not cur_str and str(c_val).strip():
+                        self.call_service("input_text/set_value", entity_id=ent_id, value=str(c_val).strip())
+                elif ent_id.startswith("input_select."):
+                    if not cur_str and str(c_val).strip():
+                        self.call_service("input_select/select_option", entity_id=ent_id, option=str(c_val).strip())
+                elif ent_id.startswith("input_datetime."):
+                    if not cur_str and str(c_val).strip():
+                        self.call_service("input_datetime/set_datetime", entity_id=ent_id, time=str(c_val).strip())
+            except Exception:
+                continue
+
+        if (
+            self.entity_exists("input_boolean.stock_setup_assistent_ausgeblendet")
+            and not self.watchlist
+            and not self.license_client.has_active_base_license()
+        ):
+            try:
+                self.call_service("input_boolean/turn_off", entity_id="input_boolean.stock_setup_assistent_ausgeblendet")
+            except Exception:
+                pass
+
+        self.save_ui_prefs_cache()
+
+    def _on_any_pref_changed(self, entity, attribute, old, new, kwargs):
+        self.save_ui_prefs_cache()
+        if entity in ("input_number.stock_available_budget", "input_number.stock_buy_tranche", "input_number.stock_cash_reserve_pct"):
+            self.run_in(self.check_market, 1)
+        elif entity in ("input_boolean.stock_only_actionable", "input_boolean.stock_depot_only_actionable"):
+            self.refresh_summary_sensor()
+        elif entity == "input_select.stock_chart_period":
+            if self.selected_info_ticker:
+                self.refresh_summary_sensor()
+        elif entity == "input_datetime.stock_briefing_time":
+            self._schedule_morning_briefing()
+
     def initialize(self):
         self.interval_sec = int(self.args.get("interval_seconds", 300))
         self.off_hours_interval_sec = int(self.args.get("off_hours_interval_seconds", 1800))
@@ -265,11 +458,35 @@ class StockMonitor(hass.Hass):
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())})."
         )
+        self._restore_ui_and_license_from_cache()
+        for _pref_ent in (
+            "input_text.stock_license_key",
+            "input_text.stock_ntfy_topic",
+            "input_text.stock_push_devices",
+            "input_text.stock_notify_email",
+            "input_boolean.stock_show_scanner_core_rank",
+            "input_boolean.stock_show_scanner_swing_rank",
+            "input_boolean.stock_show_push_settings",
+            "input_boolean.stock_show_email_settings",
+            "input_boolean.stock_push_briefing",
+            "input_boolean.stock_push_buy",
+            "input_boolean.stock_push_sell",
+            "input_boolean.stock_push_general",
+            "input_boolean.stock_email_briefing",
+            "input_boolean.stock_email_buy",
+            "input_boolean.stock_email_sell",
+            "input_boolean.stock_email_general",
+            "input_boolean.stock_setup_assistent_ausgeblendet",
+        ):
+            if self.entity_exists(_pref_ent):
+                self.listen_state(self._on_any_pref_changed, _pref_ent)
+
         self.run_every(self.scheduled_market_tick, "now+5", self.interval_sec)
         self.run_daily(self.run_opportunity_scanner, dt_time(2, 30, 0))
         self._schedule_morning_briefing()
 
         self.run_every(self._periodic_license_tick, "now+15", 900)
+        self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+30", 300)
 
     def _has_ai_access_configured(self) -> bool:
         return bool(self.gemini_api_key or (self.license_server_url and self.license_key))
@@ -4436,6 +4653,7 @@ class StockMonitor(hass.Hass):
         self.gemini_verdict_cache.pop(ticker, None)
         self.save_watchlist()
         self.save_state()
+        self.save_ui_prefs_cache()
         strat_log = new_entry.get("strategy", "auto")
         self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log}")
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
@@ -4737,20 +4955,25 @@ class StockMonitor(hass.Hass):
             return ""
 
     def generate_depot_pie_chart(self, evaluated_items: dict) -> str:
-        os.makedirs(self.www_dir, exist_ok=True)
-        pie_path = os.path.join(self.www_dir, "depot_pie.png")
+        target_www = str(getattr(self, "www_dir", "") or "/config/www").strip()
+        if not target_www or target_www.startswith("/homeassistant/"):
+            target_www = (target_www or "/config/www").replace("/homeassistant/", "/config/", 1)
+        os.makedirs(target_www, exist_ok=True)
+        pie_path = os.path.join(target_www, "depot_pie.png")
+
+        if plt is None:
+            self.log("Depot-Diagramm übersprungen: matplotlib/pyplot ist nicht verfügbar.", level="WARNING")
+            return ""
 
         sector_totals = {}
         total_val = 0.0
         for ticker, item in evaluated_items.items():
-            if item and item.get("pos_value") and item["pos_value"] > 0:
+            if item and item.get("pos_value") and float(item["pos_value"]) > 0:
                 sec = self.get_sector(ticker)
-                sector_totals[sec] = sector_totals.get(sec, 0.0) + item["pos_value"]
-                total_val += item["pos_value"]
+                sector_totals[sec] = sector_totals.get(sec, 0.0) + float(item["pos_value"])
+                total_val += float(item["pos_value"])
 
         if total_val <= 0 or not sector_totals:
-            if plt is None:
-                return ""
             try:
                 fig, ax = plt.subplots(figsize=(5.2, 2.4), dpi=130)
                 fig.patch.set_facecolor("#1c1c1c")
@@ -4765,7 +4988,8 @@ class StockMonitor(hass.Hass):
                 plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
                 plt.close(fig)
                 return f"/local/depot_pie.png?v={int(time.time())}"
-            except Exception:
+            except Exception as e:
+                self.log(f"Depot-Platzhalter-Grafik fehlgeschlagen ({pie_path}): {e}", level="WARNING")
                 return ""
 
         sorted_sectors = sorted(sector_totals.items(), key=lambda x: x[1], reverse=True)
@@ -4796,7 +5020,8 @@ class StockMonitor(hass.Hass):
             plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
             plt.close(fig)
             return f"/local/depot_pie.png?v={int(time.time())}"
-        except Exception:
+        except Exception as e:
+            self.log(f"Fehler beim Erstellen von {pie_path}: {e}", level="WARNING")
             return ""
 
     def calculate_smart_sl(
@@ -7053,6 +7278,7 @@ class StockMonitor(hass.Hass):
                 self.license_key = new_key
         st = self.license_client.verify_with_server(force=True)
         self.last_license_status = st
+        self.save_ui_prefs_cache()
         self.refresh_summary_sensor()
         self.send_ha_push(
             "Lizenzstatus aktualisiert",
