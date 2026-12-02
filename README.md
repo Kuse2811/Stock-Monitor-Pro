@@ -9,3 +9,7 @@ Demo Version
 Basis version 
 
 Full Version mit KI Funktionen zusätzlich
+
+Wenn noch kein Email Dienst installiert, muss packages für die Email Benachrichtigung in configuration.yaml unter Homeassistant eingebunden sein:
+homeassistant:
+  packages: !include_dir_named packages
