@@ -2,7 +2,7 @@
 set -eu
 
 OPTIONS_FILE="/data/options.json"
-mkdir -p /config/scripts /config/www /config/scripts/import
+mkdir -p /config/scripts /config/www /config/scripts/import /config/packages
 
 echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
@@ -22,6 +22,51 @@ fi
 if [ -n "$NTFY_TOPIC" ]; then
   echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
 fi
+
+python3 - <<'PY'
+import json, os
+
+opts = {}
+if os.path.exists("/data/options.json"):
+    with open("/data/options.json", "r", encoding="utf-8") as f:
+        opts = json.load(f) or {}
+
+server = str(opts.get("smtp_server") or "").strip()
+port = int(opts.get("smtp_port") or 587)
+sender = str(opts.get("smtp_sender") or "").strip()
+username = str(opts.get("smtp_username") or "").strip()
+password = str(opts.get("smtp_password") or "").strip()
+encryption = str(opts.get("smtp_encryption") or "starttls").strip().lower()
+sender_name = str(opts.get("smtp_sender_name") or "Home Assistant Aktien-Cockpit").strip()
+recipient = str(opts.get("smtp_recipient") or "").strip()
+
+pkg_path = "/config/packages/stockmonitor_pro_mail.yaml"
+
+if server and sender and username and password and recipient:
+    tls_line = "  tls: true" if encryption == "starttls" else "  tls: false"
+    content = (
+        "notify:\n"
+        "  - name: stock_email_service\n"
+        "    platform: smtp\n"
+        f"    server: {json.dumps(server)}\n"
+        f"    port: {port}\n"
+        "    timeout: 15\n"
+        f"    sender: {json.dumps(sender)}\n"
+        f"{tls_line}\n"
+        f"    username: {json.dumps(username)}\n"
+        f"    password: {json.dumps(password)}\n"
+        f"    sender_name: {json.dumps(sender_name)}\n"
+        "    recipient:\n"
+        f"      - {json.dumps(recipient)}\n"
+    )
+    with open(pkg_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    print("[OK] SMTP-Package /config/packages/stockmonitor_pro_mail.yaml aktualisiert")
+else:
+    if os.path.exists(pkg_path):
+        os.remove(pkg_path)
+    print("[INFO] SMTP-Konfiguration unvollständig – kein SMTP-Package geschrieben")
+PY
 
 if [ -n "${SUPERVISOR_TOKEN:-}" ]; then
   python3 - <<'PY'
