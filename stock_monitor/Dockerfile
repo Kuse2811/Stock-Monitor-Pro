@@ -23,6 +23,7 @@ RUN apk add --no-cache \
         cryptography \
         requests \
         pyyaml \
+        websockets \
     && apk del gcc g++ musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran patch
 
 WORKDIR /app
