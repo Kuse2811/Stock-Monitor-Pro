@@ -212,6 +212,24 @@ script:
           buy_in: "{{ states('input_number.stock_buy_in_input') | float(0) }}"
           shares: "{{ states('input_number.stock_shares_input') | float(0) }}"
           strategy: "{{ states('input_select.stock_strategy_input') }}"
+  stock_watchlist_info:
+    alias: Detailansicht für Ticker öffnen
+    sequence:
+      - event: stock_monitor_info
+        event_data:
+          ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
+  stock_watchlist_edit:
+    alias: Position zum Bearbeiten laden
+    sequence:
+      - event: stock_monitor_edit
+        event_data:
+          ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
+  stock_watchlist_remove:
+    alias: Position entfernen
+    sequence:
+      - event: stock_monitor_remove
+        event_data:
+          ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
   stock_opportunity_scan:
     alias: Scanner jetzt starten
     sequence:
