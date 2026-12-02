@@ -13,4 +13,5 @@ Full Version mit KI Funktionen zusätzlich
 Für die automatische Anlage aller Helfer & Skripte, sowie den Emaildienst muss packages in configuration.yaml unter Homeassistant eingebunden werden:
 
 homeassistant:
+
   packages: !include_dir_named packages
