@@ -338,6 +338,12 @@ def main():
         if isinstance(cur_val, str) and cur_val.startswith("/homeassistant/"):
             setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
 
+    raw_www = str(getattr(app, "www_dir", "") or "").strip()
+    if not raw_www or raw_www == "www":
+        setattr(app, "www_dir", "/config/www")
+    elif raw_www.startswith("/homeassistant/"):
+        setattr(app, "www_dir", raw_www.replace("/homeassistant/", "/config/", 1))
+
     for env_key in (
         "ntfy_click_url",
         "ha_notify_click_url",
