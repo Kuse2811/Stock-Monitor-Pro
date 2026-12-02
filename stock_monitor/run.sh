@@ -31,7 +31,6 @@ if os.path.exists("/data/options.json"):
     with open("/data/options.json", "r", encoding="utf-8") as f:
         opts = json.load(f) or {}
 
-# 1. Alle Helfer und Skripte als Package schreiben (idempotent)
 entities_yaml = """input_text:
   stock_license_key:
     name: Lizenzschlüssel
@@ -228,7 +227,6 @@ with open(entities_path, "w", encoding="utf-8") as f:
     f.write(entities_yaml)
 print("[OK] Helfer- & Skript-Package /config/packages/stockmonitor_pro_entities.yaml geschrieben")
 
-# 2. Optionales SMTP-Package schreiben, wenn alle Felder gesetzt sind
 server = str(opts.get("smtp_server") or "").strip()
 port = int(opts.get("smtp_port") or 587)
 sender = str(opts.get("smtp_sender") or "").strip()
