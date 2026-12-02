@@ -1478,6 +1478,24 @@ class StockMonitor(hass.Hass):
                     )
             except Exception as e:
                 self.log(f"Dropdown-Update fehlgeschlagen: {e}", level="WARNING")
+
+    def _get_ha_notify_click_url(self) -> str:
+        raw_args = getattr(self, "args", {}) or {}
+        url = str(
+            raw_args.get("ha_notify_click_url")
+            or os.environ.get("STOCKMONITOR_HA_NOTIFY_CLICK_URL")
+            or ""
+        ).strip()
+        return url
+
+    def _build_mobile_push_data(self, extra_data: dict | None = None) -> dict:
+        data = dict(extra_data or {})
+        click_url = self._get_ha_notify_click_url()
+        if click_url:
+            # Unterstützt iOS/Android Companion App (url / clickAction)
+            data.setdefault("url", click_url)
+            data.setdefault("clickAction", click_url)
+        return data
                 
     # ==========================================
     # DATEI-VERWALTUNG & SCANNER-POOL-INIT
@@ -5511,7 +5529,11 @@ class StockMonitor(hass.Hass):
                         [self.detected_mobile_services[sel]] if sel in self.detected_mobile_services else []
                     )
 
-            eff_ha_click = click_url or "/dashboard-aktien/mobil"
+            eff_ha_click = (
+                click_url
+                or self._get_ha_notify_click_url()
+                or "/dashboard-aktien/mobil"
+            )
             push_data: dict = {
                 "push": {"interruption-level": "active"},
                 "url": eff_ha_click,
@@ -5528,6 +5550,12 @@ class StockMonitor(hass.Hass):
                     self.log(f"Push-Fehler ({svc}): {e}", level="WARNING")
 
         raw_emails = str(self.get_state("input_text.stock_notify_email") or "").strip()
+        if not raw_emails or raw_emails in ("unknown", "unavailable"):
+            raw_emails = str(
+                self.args.get("smtp_recipient")
+                or os.environ.get("STOCKMONITOR_SMTP_RECIPIENT")
+                or ""
+            ).strip()
         recipients = [e.strip() for e in raw_emails.replace(";", ",").split(",") if "@" in e]
         if not recipients:
             return
