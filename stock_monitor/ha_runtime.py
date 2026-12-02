@@ -229,17 +229,44 @@ def _install_appdaemon_module_shims(runtime_cls):
     return mod_hassapi
 
 
+DEFAULT_ADDON_OPTIONS = {
+    "license_key": "",
+    "ntfy_topic": "",
+    "ntfy_click_url": "",
+    "ha_notify_click_url": "",
+    "smtp_server": "smtp.gmail.com",
+    "smtp_port": 587,
+    "smtp_sender": "",
+    "smtp_username": "",
+    "smtp_password": "",
+    "smtp_encryption": "starttls",
+    "smtp_sender_name": "Home Assistant Aktien-Cockpit",
+    "smtp_recipient": "",
+    # Feste interne Werte (nicht über Add-on-UI sichtbar)
+    "interval_seconds": 300,
+    "off_hours_interval_seconds": 1800,
+    "license_server_url": "https://stockmonitor-licenses.duckdns.org",
+    "license_ed25519_public_key_hex": "c985a862cd2225b8af266853ae98793c998bec31e56b32a594b31d33f9fe6122",
+    "license_grace_hours": 72,
+}
+
+
 def _load_addon_options() -> dict:
+    merged = dict(DEFAULT_ADDON_OPTIONS)
     opts_path = "/data/options.json"
     if os.path.exists(opts_path):
         try:
             with open(opts_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                return data
+                for k, v in data.items():
+                    # Leere Strings bei Pflicht-/Default-Feldern nicht über Default-SMTP/Fixwerte bügeln
+                    if k in DEFAULT_ADDON_OPTIONS and isinstance(v, str) and v.strip() == "" and DEFAULT_ADDON_OPTIONS[k] != "":
+                        continue
+                    merged[k] = v
         except Exception:
             pass
-    return {}
+    return merged
 
 
 def main():
@@ -250,24 +277,30 @@ def main():
     sm_mod.hass = hassapi_mod
 
     app = sm_mod.StockMonitor()
-    app.args = opts or {}
+    app.args = opts
     app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
     app.base_url = "http://supervisor/core/api"
 
-    for attr_name in (
-        "license_cache_file",
-        "watchlist_file",
-        "state_file",
-        "signals_file",
-        "trades_file",
-        "scanner_file",
-        "scanner_pool_file",
-        "import_dir",
-        "www_dir",
+    for env_key in (
+        "ntfy_click_url",
+        "ha_notify_click_url",
+        "smtp_server",
+        "smtp_port",
+        "smtp_sender",
+        "smtp_username",
+        "smtp_password",
+        "smtp_encryption",
+        "smtp_sender_name",
+        "smtp_recipient",
+        "interval_seconds",
+        "off_hours_interval_seconds",
+        "license_server_url",
+        "license_ed25519_public_key_hex",
+        "license_grace_hours",
     ):
-        cur_val = getattr(app, attr_name, "")
-        if isinstance(cur_val, str) and cur_val.startswith("/homeassistant/"):
-            setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
+        val = opts.get(env_key)
+        if val is not None:
+            os.environ[f"STOCKMONITOR_{env_key.upper()}"] = str(val)
 
     app.initialize()
     app.run_loop()
