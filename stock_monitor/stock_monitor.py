@@ -4280,17 +4280,36 @@ class StockMonitor(hass.Hass):
         )
 
     def _on_ui_action(self, entity, attribute, old, new, kwargs):
-        val = str(new or "").strip()
-        if not val:
+        val = str(new or "").strip().lstrip("#")
+        if not val or val in ("unknown", "unavailable"):
             return
 
-        if val in ("#info-CLOSE", "info-CLOSE"):
+        if val == "info-CLOSE":
             self.selected_info_ticker = None
             self.selected_chart_url = ""
             self.refresh_summary_sensor()
-        elif val in ("#briefing-CLOSE", "briefing-CLOSE"):
+        elif val.startswith("info-GEMINI_REFRESH_"):
+            self.handle_info_stock("stock_monitor_info", {"ticker": val[len("info-"):]}, {})
+        elif val.startswith("info-"):
+            ticker = val[len("info-"):].strip().upper()
+            self.handle_info_stock("stock_monitor_info", {"ticker": ticker}, {})
+        elif val.startswith("edit-"):
+            ticker = val[len("edit-"):].strip().upper()
+            self.handle_edit_stock("stock_monitor_edit", {"ticker": ticker}, {})
+        elif val.startswith("remove-"):
+            ticker = val[len("remove-"):].strip().upper()
+            self.handle_remove_stock("stock_monitor_remove", {"ticker": ticker}, {})
+        elif val == "briefing-CLOSE":
             if self.entity_exists("input_boolean.stock_show_briefing"):
                 self.call_service("input_boolean/turn_off", entity_id="input_boolean.stock_show_briefing")
+        elif val == "gemini-qa-CLOSE":
+            self.handle_clear_qa_event("stock_monitor_clear_qa", {}, {})
+        elif val == "scanner-core-TOGGLE":
+            if self.entity_exists("input_boolean.stock_show_scanner_core_rank"):
+                self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_scanner_core_rank")
+        elif val == "scanner-swing-TOGGLE":
+            if self.entity_exists("input_boolean.stock_show_scanner_swing_rank"):
+                self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_scanner_swing_rank")
 
         self.set_state("input_text.stock_ui_action", state="")
 
@@ -4568,16 +4587,30 @@ class StockMonitor(hass.Hass):
             self.log(f"Formular-Vorbelegung fehlgeschlagen ({ticker}): {e}", level="WARNING")
 
     def handle_info_stock(self, event_name, data, kwargs):
-        raw_t = str(data.get("ticker", "")).strip().upper()
+        data = data or {}
+        raw_t = str(data.get("ticker") or data.get("symbol") or "").strip().upper()
+        if not raw_t and data.get("entity_id"):
+            ent = str(data.get("entity_id")).strip().lower()
+            if ent.startswith("sensor.stock_"):
+                raw_t = ent.replace("sensor.stock_", "", 1).upper()
+        if raw_t.startswith("#INFO-"):
+            raw_t = raw_t[6:]
+        elif raw_t.startswith("INFO-"):
+            raw_t = raw_t[5:]
+
         force_gemini = False
         if raw_t.startswith("GEMINI_REFRESH_"):
-            ticker = raw_t.replace("GEMINI_REFRESH_", "")
+            ticker = raw_t.replace("GEMINI_REFRESH_", "", 1).strip()
             force_gemini = True
         else:
-            ticker = raw_t
+            ticker = raw_t.strip()
+
+        if not ticker:
+            return
 
         if ticker == "CLOSE" or (ticker == self.selected_info_ticker and not force_gemini):
             self.selected_info_ticker = None
+            self.selected_chart_url = ""
             self.refresh_summary_sensor()
             return
 
@@ -4716,7 +4749,24 @@ class StockMonitor(hass.Hass):
                 total_val += item["pos_value"]
 
         if total_val <= 0 or not sector_totals:
-            return ""
+            if plt is None:
+                return ""
+            try:
+                fig, ax = plt.subplots(figsize=(5.2, 2.4), dpi=130)
+                fig.patch.set_facecolor("#1c1c1c")
+                ax.set_facecolor("#1c1c1c")
+                ax.axis("off")
+                ax.text(
+                    0.5, 0.5,
+                    "Noch keine Depot-Positionen mit Stückzahl vorhanden",
+                    color="#9ca3af", fontsize=9.5, ha="center", va="center",
+                )
+                plt.tight_layout()
+                plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+                plt.close(fig)
+                return f"/local/depot_pie.png?v={int(time.time())}"
+            except Exception:
+                return ""
 
         sorted_sectors = sorted(sector_totals.items(), key=lambda x: x[1], reverse=True)
         labels = [f"{sec} ({(val / total_val) * 100.0:.1f}%)" for sec, val in sorted_sectors]
