@@ -11,6 +11,27 @@ if [ -f /app/stock_monitor_click.js ]; then
 fi
 
 python3 - <<'PY'
+import glob, os
+
+js_path = "/app/stock_monitor_click.js"
+if os.path.exists(js_path):
+    with open(js_path, "r", encoding="utf-8") as f:
+        click_code = f.read().strip()
+
+    marker = "window.__stockClickHandlerBound"
+    for target in glob.glob("/homeassistant/www/stock_table_action*.js"):
+        try:
+            with open(target, "r", encoding="utf-8") as tf:
+                cur = tf.read()
+            if marker not in cur:
+                with open(target, "w", encoding="utf-8") as tf:
+                    tf.write(cur.rstrip() + "\n\n" + click_code + "\n")
+                print(f"[OK] Klick-Handler in {target} eingebunden")
+        except Exception as e:
+            print(f"[WARN] Konnte {target} nicht erweitern: {e}")
+PY
+
+python3 - <<'PY'
 import json, os, uuid
 
 target_url = "/local/stock_monitor_click.js"
