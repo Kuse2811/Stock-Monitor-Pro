@@ -11,6 +11,38 @@ if [ -f /app/stock_monitor_click.js ]; then
   echo "[OK] Frontend-Klick-Skript nach /config/www/stock_monitor_click.js kopiert"
 fi
 
+python3 - <<'PY'
+import json, os, uuid
+
+res_path = "/config/.storage/lovelace_resources"
+target_url = "/local/stock_monitor_click.js"
+
+if os.path.exists(res_path):
+    try:
+        with open(res_path, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        data = store.get("data") if isinstance(store, dict) else None
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list):
+            already_present = any(
+                isinstance(item, dict) and str(item.get("url") or "").split("?")[0] == target_url
+                for item in items
+            )
+            if not already_present:
+                items.append({
+                    "id": uuid.uuid4().hex,
+                    "type": "module",
+                    "url": target_url,
+                })
+                with open(res_path, "w", encoding="utf-8") as f:
+                    json.dump(store, f, indent=2, ensure_ascii=False)
+                print("[OK] Lovelace-Ressource /local/stock_monitor_click.js automatisch registriert")
+            else:
+                print("[OK] Lovelace-Ressource /local/stock_monitor_click.js bereits vorhanden")
+    except Exception as e:
+        print(f"[WARN] Automatische Registrierung der Lovelace-Ressource fehlgeschlagen: {e}")
+PY
+
 echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
 echo "============================================================"
