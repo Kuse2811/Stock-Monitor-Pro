@@ -2,7 +2,7 @@
 set -eu
 
 OPTIONS_FILE="/data/options.json"
-mkdir -p /config/scripts /config/www /config/scripts/import /config/packages
+mkdir -p /config/scripts /config/www /config/scripts/import /homeassistant/packages
 
 echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
@@ -228,10 +228,10 @@ script:
       - event: stock_monitor_briefing
 """
 
-entities_path = "/config/packages/stockmonitor_pro_entities.yaml"
+entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
 with open(entities_path, "w", encoding="utf-8") as f:
     f.write(entities_yaml)
-print("[OK] Helfer- & Skript-Package /config/packages/stockmonitor_pro_entities.yaml geschrieben")
+print("[OK] Helfer- & Skript-Package /homeassistant/packages/stockmonitor_pro_entities.yaml geschrieben")
 
 server = str(opts.get("smtp_server") or "").strip()
 port = int(opts.get("smtp_port") or 587)
@@ -242,7 +242,7 @@ encryption = str(opts.get("smtp_encryption") or "starttls").strip().lower()
 sender_name = str(opts.get("smtp_sender_name") or "Home Assistant Aktien-Cockpit").strip()
 recipient = str(opts.get("smtp_recipient") or "").strip()
 
-mail_path = "/config/packages/stockmonitor_pro_mail.yaml"
+mail_path = "/homeassistant/packages/stockmonitor_pro_mail.yaml"
 if server and sender and username and password and recipient:
     tls_line = "  tls: true" if encryption == "starttls" else "  tls: false"
     mail_yaml = (
@@ -262,7 +262,7 @@ if server and sender and username and password and recipient:
     )
     with open(mail_path, "w", encoding="utf-8") as f:
         f.write(mail_yaml)
-    print("[OK] SMTP-Package /config/packages/stockmonitor_pro_mail.yaml aktualisiert")
+    print("[OK] SMTP-Package /homeassistant/packages/stockmonitor_pro_mail.yaml aktualisiert")
 else:
     if os.path.exists(mail_path):
         os.remove(mail_path)
