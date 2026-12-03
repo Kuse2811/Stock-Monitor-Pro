@@ -323,19 +323,22 @@ def main():
     app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
     app.base_url = "http://supervisor/core/api"
 
-    for attr_name in (
-        "license_cache_file",
-        "watchlist_file",
-        "state_file",
-        "signals_file",
-        "trades_file",
-        "scanner_file",
-        "scanner_pool_file",
-        "import_dir",
-        "www_dir",
-    ):
-        cur_val = getattr(app, attr_name, "")
-        if isinstance(cur_val, str) and cur_val.startswith("/homeassistant/"):
+    path_defaults = {
+        "license_cache_file": "/config/scripts/stock_monitor_license.json",
+        "watchlist_file": "/config/scripts/watchlist.json",
+        "state_file": "/config/scripts/stock_monitor_state.json",
+        "signals_file": "/config/scripts/signals_history.json",
+        "trades_file": "/config/scripts/trade_history.json",
+        "scanner_file": "/config/scripts/scanner_results.json",
+        "scanner_pool_file": "/config/scripts/scanner_pool.json",
+        "import_dir": "/config/scripts/import",
+        "www_dir": "/config/www",
+    }
+    for attr_name, default_path in path_defaults.items():
+        cur_val = str(getattr(app, attr_name, "") or "").strip()
+        if not cur_val:
+            setattr(app, attr_name, default_path)
+        elif cur_val.startswith("/homeassistant/"):
             setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
 
     raw_www = str(getattr(app, "www_dir", "") or "").strip()
@@ -343,6 +346,11 @@ def main():
         setattr(app, "www_dir", "/config/www")
     elif raw_www.startswith("/homeassistant/"):
         setattr(app, "www_dir", raw_www.replace("/homeassistant/", "/config/", 1))
+
+    if getattr(app, "license_client", None) is not None and getattr(app, "license_cache_file", ""):
+        app.license_client.cache_file = app.license_cache_file
+        if hasattr(app.license_client, "_load_or_init_state"):
+            app.license_client.state = app.license_client._load_or_init_state()
 
     for env_key in (
         "ntfy_click_url",
