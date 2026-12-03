@@ -2,22 +2,21 @@
 set -eu
 
 OPTIONS_FILE="/data/options.json"
-mkdir -p /config/scripts /config/www /config/scripts/import /homeassistant/packages
+mkdir -p /homeassistant/scripts /homeassistant/www /homeassistant/scripts/import /homeassistant/packages /config/scripts /config/www
+
 if [ -f /app/stock_monitor_click.js ]; then
+  cp /app/stock_monitor_click.js /homeassistant/www/stock_monitor_click.js
   cp /app/stock_monitor_click.js /config/www/stock_monitor_click.js
-  if [ -d /homeassistant/www ]; then
-    cp /app/stock_monitor_click.js /homeassistant/www/stock_monitor_click.js
-  fi
-  echo "[OK] Frontend-Klick-Skript nach /config/www/stock_monitor_click.js kopiert"
+  echo "[OK] Frontend-Klick-Skript nach /homeassistant/www/stock_monitor_click.js kopiert"
 fi
 
 python3 - <<'PY'
 import json, os, uuid
 
-res_path = "/config/.storage/lovelace_resources"
 target_url = "/local/stock_monitor_click.js"
-
-if os.path.exists(res_path):
+for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage/lovelace_resources"):
+    if not os.path.exists(res_path):
+        continue
     try:
         with open(res_path, "r", encoding="utf-8") as f:
             store = json.load(f)
@@ -36,11 +35,11 @@ if os.path.exists(res_path):
                 })
                 with open(res_path, "w", encoding="utf-8") as f:
                     json.dump(store, f, indent=2, ensure_ascii=False)
-                print("[OK] Lovelace-Ressource /local/stock_monitor_click.js automatisch registriert")
+                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} registriert")
             else:
-                print("[OK] Lovelace-Ressource /local/stock_monitor_click.js bereits vorhanden")
+                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} bereits vorhanden")
     except Exception as e:
-        print(f"[WARN] Automatische Registrierung der Lovelace-Ressource fehlgeschlagen: {e}")
+        print(f"[WARN] Registrierung in {res_path} fehlgeschlagen: {e}")
 PY
 
 echo "============================================================"
