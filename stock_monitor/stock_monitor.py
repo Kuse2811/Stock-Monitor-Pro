@@ -4937,6 +4937,8 @@ class StockMonitor(hass.Hass):
             if self.entity_exists("input_boolean.stock_show_briefing"):
                 self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_briefing")
             self.refresh_summary_sensor()
+        else:
+            self.send_morning_briefing(kwargs or {})
 
     def generate_stock_chart(self, ticker: str, item: dict, period_label: str) -> str:
         target_www = str(getattr(self, "www_dir", "") or "/config/www").strip()
