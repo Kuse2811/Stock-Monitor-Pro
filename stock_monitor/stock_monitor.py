@@ -429,6 +429,7 @@ class StockMonitor(hass.Hass):
         self.listen_event(self.handle_csv_upload_event, "stock_monitor_csv_upload")
         self.listen_event(self.handle_refresh_license_event, "stock_monitor_refresh_license")
         self.listen_event(self.handle_test_ntfy_event, "stock_monitor_test_ntfy")
+        self.listen_event(self._on_ui_action_event, "stock_monitor_ui_action")
 
         self.selected_info_ticker = None
         self.selected_chart_url = ""
@@ -4614,6 +4615,11 @@ class StockMonitor(hass.Hass):
             click_url=web_app_url,
             email_message=full_briefing,
         )
+
+    def _on_ui_action_event(self, event_name, data, kwargs):
+        act = str((data or {}).get("action") or (data or {}).get("ticker") or "").strip()
+        if act:
+            self._on_ui_action("stock_monitor_ui_action", "event", "", act, kwargs)
 
     def _on_ui_action(self, entity, attribute, old, new, kwargs):
         val = str(new or "").strip().lstrip("#")
