@@ -235,11 +235,35 @@ class StockMonitor(hass.Hass):
         # Lizenzserver- & Abo-Konfiguration
         self.license_server_url = str(self.args.get("license_server_url", "https://stockmonitor-licenses.duckdns.org")).strip()
         self.license_key = str(self.args.get("license_key", "")).strip()
-        self.license_cache_file = str(self.args.get("license_cache_file", "/homeassistant/scripts/stock_monitor_license.json")).strip()
         self.ai_daily_limit = int(self.args.get("ai_daily_limit", 40) or 40)
         self.license_grace_hours = int(self.args.get("license_grace_hours", 72) or 72)
         self.license_hmac_secret = str(self.args.get("license_hmac_secret", "")).strip()
         self.license_ed25519_public_key_hex = str(self.args.get("license_ed25519_public_key_hex", "")).strip()
+
+        def _resolve_cfg_path(attr_name: str, arg_key: str, default_path: str) -> str:
+            cur = str(getattr(self, attr_name, "") or "").strip()
+            if cur.startswith("/config/"):
+                return cur
+            arg_val = str(self.args.get(arg_key, "") or "").strip()
+            if arg_val.startswith("/config/"):
+                return arg_val
+            if arg_val.startswith("/homeassistant/"):
+                return arg_val.replace("/homeassistant/", "/config/", 1)
+            if arg_val:
+                return arg_val
+            if cur.startswith("/homeassistant/"):
+                return cur.replace("/homeassistant/", "/config/", 1)
+            return default_path.replace("/homeassistant/", "/config/", 1)
+
+        self.license_cache_file = _resolve_cfg_path("license_cache_file", "license_cache_file", "/config/scripts/stock_monitor_license.json")
+        self.watchlist_file = _resolve_cfg_path("watchlist_file", "watchlist_file", "/config/scripts/watchlist.json")
+        self.state_file = _resolve_cfg_path("state_file", "state_file", "/config/scripts/stock_monitor_state.json")
+        self.signals_file = _resolve_cfg_path("signals_file", "signals_file", "/config/scripts/signals_history.json")
+        self.trades_file = _resolve_cfg_path("trades_file", "trades_file", "/config/scripts/trade_history.json")
+        self.scanner_file = _resolve_cfg_path("scanner_file", "scanner_file", "/config/scripts/scanner_results.json")
+        self.scanner_pool_file = _resolve_cfg_path("scanner_pool_file", "scanner_pool_file", "/config/scripts/scanner_pool.json")
+        self.import_dir = _resolve_cfg_path("import_dir", "import_dir", "/config/scripts/import")
+        self.www_dir = _resolve_cfg_path("www_dir", "www_dir", "/config/www")
 
         self.license_client = LicenseClient(
             license_server_url=self.license_server_url,
@@ -265,14 +289,6 @@ class StockMonitor(hass.Hass):
         )
         self.last_license_status = self.license_client.verify_with_server(force=True)
 
-        self.watchlist_file = str(self.args.get("watchlist_file", "/homeassistant/scripts/watchlist.json")).strip()
-        self.state_file = str(self.args.get("state_file", "/homeassistant/scripts/stock_monitor_state.json")).strip()
-        self.signals_file = str(self.args.get("signals_file", "/homeassistant/scripts/signals_history.json")).strip()
-        self.trades_file = str(self.args.get("trades_file", "/homeassistant/scripts/trade_history.json")).strip()
-        self.scanner_file = str(self.args.get("scanner_file", "/homeassistant/scripts/scanner_results.json")).strip()
-        self.scanner_pool_file = str(self.args.get("scanner_pool_file", "/homeassistant/scripts/scanner_pool.json")).strip()
-        self.import_dir = str(self.args.get("import_dir", "/homeassistant/scripts/import")).strip()
-        self.www_dir = str(self.args.get("www_dir", "/homeassistant/www")).strip()
         if not self.ntfy_click_url:
             self.ntfy_click_url = "/dashboard-aktien/mobil"
 
