@@ -218,18 +218,6 @@ script:
       - event: stock_monitor_info
         event_data:
           ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
-  stock_watchlist_edit:
-    alias: Position zum Bearbeiten laden
-    sequence:
-      - event: stock_monitor_edit
-        event_data:
-          ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
-  stock_watchlist_remove:
-    alias: Position entfernen
-    sequence:
-      - event: stock_monitor_remove
-        event_data:
-          ticker: "{{ ticker | default(states('input_text.stock_ticker_input')) }}"
   stock_opportunity_scan:
     alias: Scanner jetzt starten
     sequence:
