@@ -534,7 +534,6 @@ class StockMonitor(hass.Hass):
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())})."
         )
-        self._restore_ui_and_license_from_cache()
         for _pref_ent in (
             "input_text.stock_license_key",
             "input_text.stock_ntfy_topic",
@@ -563,7 +562,8 @@ class StockMonitor(hass.Hass):
 
         self.run_every(self._periodic_license_tick, "now+15", 900)
         self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+30", 300)
-        self.run_in(lambda kw: self.refresh_summary_sensor(), 2)
+        self.run_in(lambda kw: self._restore_ui_and_license_from_cache(), 5)
+        self.run_in(lambda kw: self.refresh_summary_sensor(), 6)
 
     def _has_ai_access_configured(self) -> bool:
         return bool(self.gemini_api_key or (self.license_server_url and self.license_key))
