@@ -406,6 +406,7 @@ class StockMonitor(hass.Hass):
         self.listen_event(self.handle_add_stock, "stock_monitor_add")
         self.listen_event(self.handle_remove_stock, "stock_monitor_remove")
         self.listen_event(self.handle_briefing_stock, "stock_monitor_briefing")
+        self.listen_event(self.send_morning_briefing, "stock_monitor_briefing")
         self.listen_event(self.handle_edit_stock, "stock_monitor_edit")
         self.listen_event(self.handle_info_stock, "stock_monitor_info")
         self.listen_event(self.run_opportunity_scanner, "stock_monitor_scan")
@@ -1925,7 +1926,11 @@ class StockMonitor(hass.Hass):
                 self.alert_state[ticker]["fixed_role"] = prev_role
 
     def save_watchlist(self):
-        self._atomic_write_json(self.watchlist_file, self.watchlist)
+        try:
+            self._atomic_write_json(self.watchlist_file, self.watchlist)
+            self.log(f"Watchlist-Datei geschrieben nach: {self.watchlist_file} ({len(self.watchlist)} Einträge)")
+        except Exception as e:
+            self.log(f"FEHLER beim Schreiben der Watchlist ({self.watchlist_file}): {e}", level="ERROR")
 
     def load_state(self) -> dict:
         saved = self._load_typed_json(self.state_file, dict, {})
@@ -4937,8 +4942,6 @@ class StockMonitor(hass.Hass):
             if self.entity_exists("input_boolean.stock_show_briefing"):
                 self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_briefing")
             self.refresh_summary_sensor()
-        else:
-            self.send_morning_briefing(kwargs or {})
 
     def generate_stock_chart(self, ticker: str, item: dict, period_label: str) -> str:
         target_www = str(getattr(self, "www_dir", "") or "/config/www").strip()
