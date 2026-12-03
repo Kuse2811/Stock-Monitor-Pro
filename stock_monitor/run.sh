@@ -3,6 +3,13 @@ set -eu
 
 OPTIONS_FILE="/data/options.json"
 mkdir -p /config/scripts /config/www /config/scripts/import /homeassistant/packages
+if [ -f /app/stock_monitor_click.js ]; then
+  cp /app/stock_monitor_click.js /config/www/stock_monitor_click.js
+  if [ -d /homeassistant/www ]; then
+    cp /app/stock_monitor_click.js /homeassistant/www/stock_monitor_click.js
+  fi
+  echo "[OK] Frontend-Klick-Skript nach /config/www/stock_monitor_click.js kopiert"
+fi
 
 echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
