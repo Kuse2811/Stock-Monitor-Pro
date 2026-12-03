@@ -443,7 +443,7 @@ class StockMonitor(hass.Hass):
         self.last_sp500_30d_pct = None
         self.last_market_check_ts = 0.0
         self.briefing_timer_handle = None
-        self.last_morning_briefing_md = ""
+        self.last_morning_briefing_md = self._load_last_briefing()
 
         # Gespeicherte Scanner-Einträge direkt beim Start wiederherstellen (ohne neuen Scan)
         for _r_key in ("core_ranking", "swing_ranking", "top_picks"):
@@ -4546,13 +4546,34 @@ class StockMonitor(hass.Hass):
             "\n".join(s7),
         ])
 
-    def send_morning_briefing(self, kwargs):
+    def _get_briefing_cache_path(self) -> str:
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        return os.path.join(base_dir or "/config/scripts", "morning_briefing.json")
+
+    def _save_last_briefing(self, md_text: str):
+        try:
+            self._atomic_write_json(
+                self._get_briefing_cache_path(),
+                {
+                    "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
+                    "markdown": md_text or "",
+                },
+            )
+        except Exception as e:
+            self.log(f"Briefing-Cache konnte nicht gespeichert werden: {e}", level="WARNING")
+
+    def _load_last_briefing(self) -> str:
+        data = self._load_typed_json(self._get_briefing_cache_path(), dict, {}) or {}
+        return str(data.get("markdown") or "").strip()
+
+    def send_morning_briefing(self, event_name=None, data=None, kwargs=None):
         if not self.last_evaluated_items:
             self._execute_market_check()
 
         scanner_opps = self.scanner_results.get("top_picks", [])
         full_briefing = self.build_morning_briefing(self.last_evaluated_items, scanner_opps)
         self.last_morning_briefing_md = full_briefing
+        self._save_last_briefing(full_briefing)
 
         if self.entity_exists("input_boolean.stock_show_briefing"):
             self.call_service("input_boolean/turn_on", entity_id="input_boolean.stock_show_briefing")
