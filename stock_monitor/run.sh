@@ -202,6 +202,33 @@ script:
     alias: KI-Antwort ausblenden
     sequence:
       - event: stock_monitor_clear_qa
+  stock_briefing_close:
+    alias: Briefing schließen
+    sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.stock_show_briefing
+      - event: stock_monitor_ui_action
+        event_data:
+          action: briefing-CLOSE
+  stock_scanner_core_toggle:
+    alias: Core-Rangliste ein-/ausblenden
+    sequence:
+      - action: input_boolean.toggle
+        target:
+          entity_id: input_boolean.stock_show_scanner_core_rank
+      - event: stock_monitor_ui_action
+        event_data:
+          action: scanner-core-TOGGLE
+  stock_scanner_swing_toggle:
+    alias: Swing-Rangliste ein-/ausblenden
+    sequence:
+      - action: input_boolean.toggle
+        target:
+          entity_id: input_boolean.stock_show_scanner_swing_rank
+      - event: stock_monitor_ui_action
+        event_data:
+          action: scanner-swing-TOGGLE
   stock_watchlist_add:
     alias: Position speichern
     sequence:
