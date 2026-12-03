@@ -428,6 +428,82 @@ class StockMonitor(hass.Hass):
         self.briefing_timer_handle = None
         self.last_morning_briefing_md = ""
 
+        # Gespeicherte Scanner-Einträge direkt beim Start wiederherstellen (ohne neuen Scan)
+        for _r_key in ("core_ranking", "swing_ranking", "top_picks"):
+            for _entry in (self.scanner_results.get(_r_key) or []):
+                if not isinstance(_entry, dict):
+                    continue
+                _sym = str(_entry.get("ticker") or "").strip().upper()
+                _px = _entry.get("price")
+                if _sym and _px is not None and _sym not in self.scanner_evaluated_items:
+                    _role = _entry.get("mode") or ("Swing" if _r_key == "swing_ranking" else "Core")
+                    _b1 = round(float(_px) * 0.94, 2)
+                    _s1 = round(float(_px) * 1.15, 2)
+                    _sc = int(_entry.get("score") or 50)
+                    self.scanner_evaluated_items[_sym] = {
+                        "name": _entry.get("name") or _sym,
+                        "price": float(_px),
+                        "day_chg_pct": None,
+                        "fx": 1.0,
+                        "rsi": _entry.get("rsi"),
+                        "sma50": None,
+                        "sma200": None,
+                        "sma200_slope": None,
+                        "sma200_slope_60d": None,
+                        "macd_bullish": None,
+                        "perf_30d_pct": None,
+                        "perf_90d_pct": None,
+                        "perf_180d_pct": None,
+                        "rel_strength_30d": None,
+                        "atr": None,
+                        "support": None,
+                        "rvol": None,
+                        "days_to_earnings": None,
+                        "fundamentals": {},
+                        "deep_fin": {},
+                        "fair_value": None,
+                        "pillars": {
+                            "quality": int(_entry.get("quality") or 50),
+                            "valuation": int(_entry.get("valuation") or 50),
+                            "momentum": int(_entry.get("momentum") or 50),
+                            "risk": int(_entry.get("risk") or 50),
+                            "role_weight": _role,
+                            "total": _sc,
+                        },
+                        "total_score": _sc,
+                        "zones": {
+                            "buy_1": _b1,
+                            "buy_2": round(_b1 * 0.92, 2),
+                            "buy_3": round(_b1 * 0.85, 2),
+                            "sell_1": _s1,
+                            "sell_2": round(_s1 * 1.12, 2),
+                            "sell_3": round(_s1 * 1.25, 2),
+                        },
+                        "buy_zone": _b1,
+                        "sell_zone": _s1,
+                        "rr_ratio": float(_entry.get("rr_ratio") or 2.0),
+                        "vol_profile": {
+                            "role": _role,
+                            "label": "Standard",
+                            "atr_sl_mult": 2.5,
+                            "tsl_activate_pct": 12.0,
+                            "tsl_drop_pct": 9.0,
+                            "target_pcts": (0.14, 0.25, 0.38),
+                        },
+                        "signal": {
+                            "is_buy": False,
+                            "is_actionable": False,
+                            "opp_class": "C",
+                            "text": "Gespeicherter Scanner-Stand (ohne neuen Scan geladen)",
+                        },
+                        "recommendation": "Gespeicherter Scanner-Stand (ohne neuen Scan geladen)",
+                        "action_guide": (
+                            f"### {_entry.get('name') or _sym} (`{_sym}`)\n"
+                            f"Gespeicherter Scanner-Stand vom {self.scanner_results.get('updated') or 'letzten Lauf'}. "
+                            f"Für volle Live-Details bitte Scan ausführen."
+                        ),
+                    }
+
         if self.entity_exists("input_text.stock_ui_action"):
             self.listen_state(self._on_ui_action, "input_text.stock_ui_action")
 
@@ -487,6 +563,7 @@ class StockMonitor(hass.Hass):
 
         self.run_every(self._periodic_license_tick, "now+15", 900)
         self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+30", 300)
+        self.run_in(lambda kw: self.refresh_summary_sensor(), 2)
 
     def _has_ai_access_configured(self) -> bool:
         return bool(self.gemini_api_key or (self.license_server_url and self.license_key))
@@ -4862,11 +4939,18 @@ class StockMonitor(hass.Hass):
             self.refresh_summary_sensor()
 
     def generate_stock_chart(self, ticker: str, item: dict, period_label: str) -> str:
-        os.makedirs(self.www_dir, exist_ok=True)
-        chart_path = os.path.join(self.www_dir, "stock_chart.png")
+        target_www = str(getattr(self, "www_dir", "") or "/config/www").strip()
+        if not target_www or target_www.startswith("/homeassistant/"):
+            target_www = (target_www or "/config/www").replace("/homeassistant/", "/config/", 1)
+        os.makedirs(target_www, exist_ok=True)
+        chart_path = os.path.join(target_www, "stock_chart.png")
+
+        if plt is None:
+            self.log("Chart-Grafik übersprungen: matplotlib/pyplot ist nicht verfügbar.", level="WARNING")
+            return ""
 
         try:
-            fx = item.get("fx", 1.0)
+            fx = float(item.get("fx") or 1.0)
             yf_ticker = yf.Ticker(ticker)
 
             if period_label == "1 Tag":
@@ -4881,31 +4965,43 @@ class StockMonitor(hass.Hass):
             if df.empty or "Close" not in df.columns:
                 df = yf_ticker.history(period="1mo", interval="1d")
             if df.empty or "Close" not in df.columns:
+                self.log(f"Chart-Fehler ({ticker}): Keine Kursdaten von yfinance erhalten.", level="WARNING")
                 return ""
 
             closes = df["Close"].dropna() * fx
+            if closes.empty:
+                self.log(f"Chart-Fehler ({ticker}): Leere Close-Serie.", level="WARNING")
+                return ""
+
             sma50_series = closes.rolling(50).mean() if period_label != "1 Tag" else None
             sma200_series = closes.rolling(200).mean() if period_label != "1 Tag" else None
 
             if period_label == "30 Tage":
                 closes = closes.tail(30)
-                sma50_series = sma50_series.tail(30)
-                sma200_series = sma200_series.tail(30)
+                if sma50_series is not None:
+                    sma50_series = sma50_series.tail(30)
+                if sma200_series is not None:
+                    sma200_series = sma200_series.tail(30)
             elif period_label == "90 Tage":
                 closes = closes.tail(90)
-                sma50_series = sma50_series.tail(90)
-                sma200_series = sma200_series.tail(90)
+                if sma50_series is not None:
+                    sma50_series = sma50_series.tail(90)
+                if sma200_series is not None:
+                    sma200_series = sma200_series.tail(90)
             elif period_label == "1 Jahr":
                 closes = closes.tail(252)
-                sma50_series = sma50_series.tail(252)
-                sma200_series = sma200_series.tail(252)
+                if sma50_series is not None:
+                    sma50_series = sma50_series.tail(252)
+                if sma200_series is not None:
+                    sma200_series = sma200_series.tail(252)
 
             fig, ax = plt.subplots(figsize=(8.0, 3.4), dpi=130)
             fig.patch.set_facecolor("#1c1c1c")
             ax.set_facecolor("#1c1c1c")
 
             x_vals = closes.index
-            ax.plot(x_vals, closes.values, color="#38bdf8", linewidth=2.0, label=f"Kurs ({item['price']:.2f} €)")
+            cur_px = float(item.get("price") or closes.iloc[-1])
+            ax.plot(x_vals, closes.values, color="#38bdf8", linewidth=2.0, label=f"Kurs ({cur_px:.2f} €)")
 
             c_min, c_max = float(closes.min()), float(closes.max())
             band_low, band_high = c_min * 0.72, c_max * 1.28
@@ -4916,24 +5012,24 @@ class StockMonitor(hass.Hass):
                 if sma200_series is not None and sma200_series.notna().any():
                     ax.plot(x_vals, sma200_series.values, color="#a855f7", linewidth=1.3, label="SMA 200")
 
-                buy_z = item["buy_zone"]
-                sell_z = item["sell_zone"]
-                if band_low <= buy_z <= band_high:
-                    ax.axhline(buy_z, color="#22c55e", linestyle="--", linewidth=1.2, label=f"Kaufzone 1 ({buy_z:.2f} €)")
-                if band_low <= sell_z <= band_high:
-                    ax.axhline(sell_z, color="#ef4444", linestyle="--", linewidth=1.2, label=f"Ziel 1 ({sell_z:.2f} €)")
+                buy_z = item.get("buy_zone")
+                sell_z = item.get("sell_zone")
+                if buy_z is not None and band_low <= float(buy_z) <= band_high:
+                    ax.axhline(float(buy_z), color="#22c55e", linestyle="--", linewidth=1.2, label=f"Kaufzone 1 ({float(buy_z):.2f} €)")
+                if sell_z is not None and band_low <= float(sell_z) <= band_high:
+                    ax.axhline(float(sell_z), color="#ef4444", linestyle="--", linewidth=1.2, label=f"Ziel 1 ({float(sell_z):.2f} €)")
 
                 if item.get("fair_value") and item["fair_value"].get("has_intrinsic_fv") and item["fair_value"].get("base"):
-                    fv_b = item["fair_value"]["base"]
+                    fv_b = float(item["fair_value"]["base"])
                     if band_low <= fv_b <= band_high:
                         ax.axhline(fv_b, color="#eab308", linestyle=":", linewidth=1.2, label=f"DCF-FV ({fv_b:.2f} €)")
             else:
                 day_chg = item.get("day_chg_pct")
-                if day_chg is not None and (1.0 + day_chg / 100.0) > 0:
-                    prev_close_eur = round(item["price"] / (1.0 + day_chg / 100.0), 2)
+                if day_chg is not None and (1.0 + float(day_chg) / 100.0) > 0:
+                    prev_close_eur = round(cur_px / (1.0 + float(day_chg) / 100.0), 2)
                     ax.axhline(prev_close_eur, color="#9ca3af", linestyle="--", linewidth=1.0, label=f"Vortag ({prev_close_eur:.2f} €)")
 
-            ax.set_title(f"{item['name']} ({ticker}) – {period_label}", color="#f3f4f6", fontsize=11, fontweight="bold")
+            ax.set_title(f"{item.get('name') or ticker} ({ticker}) – {period_label}", color="#f3f4f6", fontsize=11, fontweight="bold")
             ax.tick_params(colors="#9ca3af", labelsize=8)
             ax.grid(True, color="#374151", linestyle=":", linewidth=0.6)
             for spine in ax.spines.values():
