@@ -42,33 +42,44 @@
     return "";
   }
 
-  function triggerAction(rawKey) {
-    const key = String(rawKey || "").replace(/^#/, "").trim();
-    const cfg = map[key];
-    if (!cfg) return false;
-
-    const hass = getHass();
-    if (!hass || typeof hass.callService !== "function") return false;
-
-    hass.callService(cfg.domain, cfg.service, { entity_id: cfg.entity_id });
-    if (window.location.hash && window.location.hash.replace(/^#/, "") === key) {
+  function clearMatchingHash(key) {
+    if (window.location.hash && window.location.hash.replace(/^#/, "").trim() === key) {
       try {
         history.replaceState(null, "", window.location.pathname + window.location.search);
       } catch (_) {
         window.location.hash = "";
       }
     }
+  }
+
+  function triggerAction(rawKey, attempt = 0) {
+    const key = String(rawKey || "").replace(/^#/, "").trim();
+    const cfg = map[key];
+    if (!cfg) return false;
+
+    const hass = getHass();
+    if (!hass || typeof hass.callService !== "function") {
+      if (attempt < 8) {
+        setTimeout(() => triggerAction(key, attempt + 1), 100);
+      }
+      return false;
+    }
+
+    hass.callService(cfg.domain, cfg.service, { entity_id: cfg.entity_id });
+    clearMatchingHash(key);
     return true;
   }
 
-  document.addEventListener("click", (ev) => {
+  function handleTouchOrClick(ev) {
     const href = findHashLinkInPath(ev);
     if (!href) return;
     const key = href.replace(/^#/, "").trim();
     if (!map[key]) return;
 
     ev.preventDefault();
-    ev.stopPropagation();
     triggerAction(key);
-  }, true);
+  }
+
+  document.addEventListener("touchend", handleTouchOrClick, { passive: false, capture: true });
+  document.addEventListener("click", handleTouchOrClick, true);
 })();
