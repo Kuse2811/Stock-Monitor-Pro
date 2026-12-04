@@ -1,3 +1,226 @@
+#!/usr/bin/with-contenv bash
+set -eu
+
+OPTIONS_FILE="/data/options.json"
+mkdir -p /homeassistant/scripts /homeassistant/www /homeassistant/scripts/import /homeassistant/packages /config/scripts /config/www
+
+if [ -f /app/stock_monitor_click.js ]; then
+  cp /app/stock_monitor_click.js /homeassistant/www/stock_monitor_click.js
+  cp /app/stock_monitor_click.js /config/www/stock_monitor_click.js
+  echo "[OK] Frontend-Klick-Skript nach /homeassistant/www/stock_monitor_click.js kopiert"
+fi
+
+python3 - <<'PY'
+import json, os, uuid
+
+target_url = "/local/stock_monitor_click.js"
+for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage/lovelace_resources"):
+    if not os.path.exists(res_path):
+        continue
+    try:
+        with open(res_path, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        data = store.get("data") if isinstance(store, dict) else None
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list):
+            already_present = any(
+                isinstance(item, dict) and str(item.get("url") or "").split("?")[0] == target_url
+                for item in items
+            )
+            if not already_present:
+                items.append({
+                    "id": uuid.uuid4().hex,
+                    "type": "module",
+                    "url": target_url,
+                })
+                with open(res_path, "w", encoding="utf-8") as f:
+                    json.dump(store, f, indent=2, ensure_ascii=False)
+                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} registriert")
+            else:
+                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} bereits vorhanden")
+    except Exception as e:
+        print(f"[WARN] Registrierung in {res_path} fehlgeschlagen: {e}")
+PY
+
+echo "============================================================"
+echo " StockMonitor Pro Add-on – Geführter Start"
+echo "============================================================"
+
+LICENSE_KEY="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
+NTFY_TOPIC="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
+SERVER_URL="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
+
+if [ -z "$LICENSE_KEY" ]; then
+  echo "[HINWEIS] Kein Lizenzschlüssel hinterlegt -> Startet im Demo-Modus (max. 2 Depot / 2 Watchlist)."
+  echo "          Du kannst den Schlüssel später in der Add-on-Konfiguration oder im Setup-Assistenten eintragen."
+else
+  echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen ${SERVER_URL}"
+fi
+
+if [ -n "$NTFY_TOPIC" ]; then
+  echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
+fi
+
+python3 - <<'PY'
+import json, os
+
+opts = {}
+if os.path.exists("/data/options.json"):
+    with open("/data/options.json", "r", encoding="utf-8") as f:
+        opts = json.load(f) or {}
+
+entities_yaml = """input_text:
+  stock_license_key:
+    name: Lizenzschlüssel
+    initial: ""
+    mode: text
+  stock_ntfy_topic:
+    name: ntfy.sh Topic
+    initial: ""
+    mode: text
+  stock_gemini_prompt:
+    name: KI-Frage
+    initial: ""
+    mode: text
+  stock_ticker_input:
+    name: Ticker
+    initial: ""
+    mode: text
+  stock_name_input:
+    name: Name
+    initial: ""
+    mode: text
+  stock_push_devices:
+    name: Aktive Push-Geräte
+    initial: ""
+    mode: text
+  stock_notify_email:
+    name: Empfänger-E-Mails
+    initial: ""
+    mode: text
+  stock_ui_action:
+    name: UI-Aktion
+    initial: ""
+    mode: text
+
+input_number:
+  stock_available_budget:
+    name: Verfügbares Budget (€)
+    min: 0
+    max: 10000000
+    step: 100
+    initial: 0
+    mode: box
+  stock_buy_tranche:
+    name: Max. Kauftranche (€)
+    min: 0
+    max: 1000000
+    step: 50
+    initial: 0
+    mode: box
+  stock_cash_reserve_pct:
+    name: Cash-Reserve (%)
+    min: 0
+    max: 90
+    step: 1
+    initial: 25
+    mode: slider
+  stock_buy_in_input:
+    name: Buy-In (€)
+    min: 0
+    max: 1000000
+    step: 0.01
+    initial: 0
+    mode: box
+  stock_shares_input:
+    name: Stückzahl / Coins
+    min: 0
+    max: 1000000
+    step: 0.001
+    initial: 0
+    mode: box
+
+input_select:
+  stock_strategy_input:
+    name: Strategie
+    options:
+      - Auto
+      - Core
+      - Swing
+    initial: Auto
+  stock_chart_period:
+    name: Chart-Zeitraum
+    options:
+      - 1 Tag
+      - 30 Tage
+      - 90 Tage
+      - 1 Jahr
+    initial: 90 Tage
+  stock_push_device:
+    name: Push-Gerät
+    options:
+      - Alle Mobilgeräte
+      - Aus
+    initial: Alle Mobilgeräte
+
+input_datetime:
+  stock_briefing_time:
+    name: Briefing-Zeit
+    has_date: false
+    has_time: true
+    initial: "08:05:00"
+
+input_boolean:
+  stock_depot_only_actionable:
+    name: Nur Depot-Titel mit Signal
+    initial: false
+  stock_only_actionable:
+    name: Nur Watchlist-Titel mit Signal
+    initial: false
+  stock_show_briefing:
+    name: Morgen-Briefing einblenden
+    initial: false
+  stock_show_scanner_core_rank:
+    name: Core-Rangliste einblenden
+    initial: false
+  stock_show_scanner_swing_rank:
+    name: Swing-Rangliste einblenden
+    initial: false
+  stock_show_push_settings:
+    name: Push-Einstellungen anzeigen
+    initial: false
+  stock_show_email_settings:
+    name: E-Mail-Einstellungen anzeigen
+    initial: false
+  stock_push_briefing:
+    name: Push · Tagesbriefing
+    initial: true
+  stock_push_buy:
+    name: Push · Kaufzonen & RSI
+    initial: true
+  stock_push_sell:
+    name: Push · Verkaufszonen & Stop-Loss
+    initial: true
+  stock_push_general:
+    name: Push · System & CSV-Import
+    initial: true
+  stock_email_briefing:
+    name: E-Mail · Tagesbriefing
+    initial: true
+  stock_email_buy:
+    name: E-Mail · Kaufzonen & RSI
+    initial: true
+  stock_email_sell:
+    name: E-Mail · Verkaufszonen & Stop-Loss
+    initial: true
+  stock_email_general:
+    name: E-Mail · System & CSV-Import
+    initial: true
+  stock_setup_assistent_ausgeblendet:
+    name: Setup-Assistent ausgeblendet
+    icon: mdi:check-circle-outline
+    initial: false
+
 script:
   stock_refresh_license:
     alias: Lizenz & Abo prüfen
@@ -68,3 +291,47 @@ script:
     alias: Morgen-Briefing jetzt erstellen
     sequence:
       - event: stock_monitor_briefing
+"""
+
+entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
+with open(entities_path, "w", encoding="utf-8") as f:
+    f.write(entities_yaml)
+print("[OK] Helfer- & Skript-Package /homeassistant/packages/stockmonitor_pro_entities.yaml geschrieben")
+
+server = str(opts.get("smtp_server") or "").strip()
+port = int(opts.get("smtp_port") or 587)
+sender = str(opts.get("smtp_sender") or "").strip()
+username = str(opts.get("smtp_username") or "").strip()
+password = str(opts.get("smtp_password") or "").strip()
+encryption = str(opts.get("smtp_encryption") or "starttls").strip().lower()
+sender_name = str(opts.get("smtp_sender_name") or "Home Assistant Aktien-Cockpit").strip()
+recipient = str(opts.get("smtp_recipient") or "").strip()
+
+mail_path = "/homeassistant/packages/stockmonitor_pro_mail.yaml"
+if server and sender and username and password and recipient:
+    tls_line = "  tls: true" if encryption == "starttls" else "  tls: false"
+    mail_yaml = (
+        "notify:\n"
+        "  - name: stock_email_service\n"
+        "    platform: smtp\n"
+        f"    server: {json.dumps(server)}\n"
+        f"    port: {port}\n"
+        "    timeout: 15\n"
+        f"    sender: {json.dumps(sender)}\n"
+        f"{tls_line}\n"
+        f"    username: {json.dumps(username)}\n"
+        f"    password: {json.dumps(password)}\n"
+        f"    sender_name: {json.dumps(sender_name)}\n"
+        "    recipient:\n"
+        f"      - {json.dumps(recipient)}\n"
+    )
+    with open(mail_path, "w", encoding="utf-8") as f:
+        f.write(mail_yaml)
+    print("[OK] SMTP-Package /homeassistant/packages/stockmonitor_pro_mail.yaml aktualisiert")
+else:
+    if os.path.exists(mail_path):
+        os.remove(mail_path)
+    print("[INFO] SMTP-Konfiguration unvollständig – kein SMTP-Package geschrieben")
+PY
+
+exec python3 /app/ha_runtime.py
