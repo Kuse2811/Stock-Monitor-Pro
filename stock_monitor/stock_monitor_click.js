@@ -2,7 +2,7 @@
   if (window.__stockClickHandlerBound) return;
   window.__stockClickHandlerBound = true;
 
-  const map = {
+  const toggleMap = {
     "briefing-CLOSE": {
       domain: "input_boolean",
       service: "turn_off",
@@ -42,7 +42,7 @@
     return "";
   }
 
-  function clearMatchingHash(key) {
+  function clearHashIfMatches(key) {
     if (window.location.hash && window.location.hash.replace(/^#/, "").trim() === key) {
       try {
         history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -52,31 +52,54 @@
     }
   }
 
-  function triggerAction(rawKey, attempt = 0) {
+  function dispatchAction(rawKey, attempt = 0) {
     const key = String(rawKey || "").replace(/^#/, "").trim();
-    const cfg = map[key];
-    if (!cfg) return false;
+    if (!key) return false;
 
     const hass = getHass();
     if (!hass || typeof hass.callService !== "function") {
       if (attempt < 10) {
-        setTimeout(() => triggerAction(key, attempt + 1), 100);
+        setTimeout(() => dispatchAction(key, attempt + 1), 100);
       }
       return false;
     }
 
-    hass.callService(cfg.domain, cfg.service, { entity_id: cfg.entity_id });
-    clearMatchingHash(key);
-    return true;
+    if (toggleMap[key]) {
+      const cfg = toggleMap[key];
+      hass.callService(cfg.domain, cfg.service, { entity_id: cfg.entity_id });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key.startsWith("info-")) {
+      const ticker = key.slice(5).trim();
+      hass.callService("script", "stock_watchlist_info", { ticker });
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: key,
+      });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    return false;
   }
 
-  document.addEventListener("click", (ev) => {
+  function onInteract(ev) {
     const href = findHashLinkInPath(ev);
     if (!href) return;
     const key = href.replace(/^#/, "").trim();
-    if (!map[key]) return;
+    if (!toggleMap[key] && !key.startsWith("info-")) return;
 
     ev.preventDefault();
-    triggerAction(key);
-  }, true);
+    dispatchAction(key);
+  }
+
+  document.addEventListener("click", onInteract, true);
+  window.addEventListener("hashchange", () => {
+    const key = (window.location.hash || "").replace(/^#/, "").trim();
+    if (toggleMap[key] || key.startsWith("info-")) {
+      dispatchAction(key);
+    }
+  });
 })();
