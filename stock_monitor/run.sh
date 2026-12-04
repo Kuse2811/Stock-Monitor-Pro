@@ -46,19 +46,19 @@ echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
 echo "============================================================"
 
-LICENSE_KEY="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
-NTFY_TOPIC="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
-SERVER_URL="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
+LICENSE_KEY="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
+NTFY_TOPIC="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
+SERVER_URL="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
 
-if [ -z "\$LICENSE_KEY" ]; then
+if [ -z "$LICENSE_KEY" ]; then
   echo "[HINWEIS] Kein Lizenzschlüssel hinterlegt -> Startet im Demo-Modus (max. 2 Depot / 2 Watchlist)."
   echo "          Du kannst den Schlüssel später in der Add-on-Konfiguration oder im Setup-Assistenten eintragen."
 else
-  echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen \${SERVER_URL}"
+  echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen ${SERVER_URL}"
 fi
 
-if [ -n "\$NTFY_TOPIC" ]; then
-  echo "[OK] ntfy-Topic gesetzt: \${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
+if [ -n "$NTFY_TOPIC" ]; then
+  echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
 fi
 
 python3 - <<'PY'
@@ -334,4 +334,33 @@ sender_name = str(opts.get("smtp_sender_name") or "Home Assistant Aktien-Cockpit
 recipient = str(opts.get("smtp_recipient") or "").strip()
 
 for pkg_dir in target_dirs:
-    mail_path = os.path.join(pkg_dir, "stockmonitor_pro
+    mail_path = os.path.join(pkg_dir, "stockmonitor_pro_mail.yaml")
+    if server and sender and username and password and recipient:
+        tls_line = "  tls: true" if encryption == "starttls" else "  tls: false"
+        mail_yaml = (
+            "notify:\n"
+            "  - name: stock_email_service\n"
+            "    platform: smtp\n"
+            f"    server: {json.dumps(server)}\n"
+            f"    port: {port}\n"
+            "    timeout: 15\n"
+            f"    sender: {json.dumps(sender)}\n"
+            f"{tls_line}\n"
+            f"    username: {json.dumps(username)}\n"
+            f"    password: {json.dumps(password)}\n"
+            f"    sender_name: {json.dumps(sender_name)}\n"
+            "    recipient:\n"
+            f"      - {json.dumps(recipient)}\n"
+        )
+        with open(mail_path, "w", encoding="utf-8") as f:
+            f.write(mail_yaml)
+            f.flush()
+            os.fsync(f.fileno())
+        print(f"[OK] SMTP-Package {mail_path} aktualisiert")
+    else:
+        if os.path.exists(mail_path):
+            os.remove(mail_path)
+        print(f"[INFO] SMTP-Konfiguration unvollständig – {mail_path} nicht geschrieben/entfernt")
+PY
+
+exec python3 /app/ha_runtime.py
