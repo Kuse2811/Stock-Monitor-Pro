@@ -10,10 +10,10 @@ if [ -f /app/stock_monitor_click.js ]; then
   echo "[OK] Frontend-Klick-Skript nach /homeassistant/www/stock_monitor_click.js kopiert"
 fi
 
-if [ -f /app/csv_upload_card.js ]; then
-  cp /app/csv-upload-card.js /homeassistant/www/csv-upload-card.js
-  cp /app/csv-upload-card.js /config/www/csv-upload-card.js
-  echo "[OK] CSV-Upload-Karte nach /homeassistant/www/csv-upload-card.js kopiert"
+if [ -f /app/csv-upload-card.js ]; then
+  cp /app/csv-upload-card.js /homeassistant/www/csv_upload_card.js
+  cp /app/csv-upload-card.js /config/www/csv_upload_card.js
+  echo "[OK] CSV-Upload-Karte nach /homeassistant/www/csv_upload_card.js kopiert"
 fi
 
 python3 - <<'PY'
