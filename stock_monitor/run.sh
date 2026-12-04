@@ -316,17 +316,12 @@ script:
 """
 
 entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
-if os.path.exists(entities_path):
-  os.remove(entities_path)
-
 with open(entities_path, "w", encoding="utf-8") as f:
   f.write(entities_yaml)
-  f.flush()
-  os.fsync(f.fileno())
 
 print(
     "[OK] Helfer- & Skript-Package"
-    " /homeassistant/packages/stockmonitor_pro_entities.yaml neu erstellt"
+    " /homeassistant/packages/stockmonitor_pro_entities.yaml geschrieben"
 )
 server = str(opts.get("smtp_server") or "").strip()
 port = int(opts.get("smtp_port") or 587)
