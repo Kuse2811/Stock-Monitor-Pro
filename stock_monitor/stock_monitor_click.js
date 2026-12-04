@@ -27,6 +27,21 @@
     return main && main.hass ? main.hass : null;
   }
 
+  function findHashLinkInPath(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    for (const el of path) {
+      if (el && el.tagName === "A" && typeof el.getAttribute === "function") {
+        const href = el.getAttribute("href") || "";
+        if (href.startsWith("#")) return href;
+      }
+    }
+    if (ev.target && typeof ev.target.closest === "function") {
+      const a = ev.target.closest("a[href^='#']");
+      if (a) return a.getAttribute("href") || "";
+    }
+    return "";
+  }
+
   function triggerAction(rawKey) {
     const key = String(rawKey || "").replace(/^#/, "").trim();
     const cfg = map[key];
@@ -46,21 +61,6 @@
     return true;
   }
 
-  function findHashLinkInPath(ev) {
-    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
-    for (const el of path) {
-      if (el && el.tagName === "A" && typeof el.getAttribute === "function") {
-        const href = el.getAttribute("href") || "";
-        if (href.startsWith("#")) return href;
-      }
-    }
-    if (ev.target && typeof ev.target.closest === "function") {
-      const a = ev.target.closest("a[href^='#']");
-      if (a) return a.getAttribute("href") || "";
-    }
-    return "";
-  }
-
   document.addEventListener("click", (ev) => {
     const href = findHashLinkInPath(ev);
     if (!href) return;
@@ -71,11 +71,4 @@
     ev.stopPropagation();
     triggerAction(key);
   }, true);
-
-  window.addEventListener("hashchange", () => {
-    const key = (window.location.hash || "").replace(/^#/, "").trim();
-    if (map[key]) {
-      triggerAction(key);
-    }
-  });
 })();
