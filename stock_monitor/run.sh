@@ -317,7 +317,7 @@ script:
 
 entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
 with open(entities_path, "w", encoding="utf-8") as f:
-    f.write(entities_yaml)
+  f.write(entities_yaml)
 print("[OK] Helfer- & Skript-Package /homeassistant/packages/stockmonitor_pro_entities.yaml geschrieben")
 
 server = str(opts.get("smtp_server") or "").strip()
