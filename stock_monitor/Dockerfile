@@ -27,7 +27,7 @@ RUN apk add --no-cache \
     && apk del gcc g++ musl-dev libffi-dev openssl-dev freetype-dev libpng-dev openblas-dev gfortran patch
 
 WORKDIR /app
-COPY ha_runtime.py license_client.py ntfy_notifier.py stock_monitor.py stock_monitor_click.js run.sh /app/
+COPY ha_runtime.py license_client.py ntfy_notifier.py stock_monitor.py stock_monitor_click.js csv-upload-card.js run.sh /app/
 RUN chmod +x /app/run.sh
 
 CMD ["/app/run.sh"]
