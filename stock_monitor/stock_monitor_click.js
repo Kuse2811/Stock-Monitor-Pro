@@ -72,11 +72,10 @@
     }
 
     if (key.startsWith("info-")) {
-      const ticker = key.slice(5).trim();
-      hass.callService("script", "stock_watchlist_info", { ticker });
+      const cleanKey = key === "info-CLOSE" ? "info-CLOSE" : key;
       hass.callService("input_text", "set_value", {
         entity_id: "input_text.stock_ui_action",
-        value: key,
+        value: cleanKey,
       });
       clearHashIfMatches(key);
       return true;
