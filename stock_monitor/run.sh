@@ -46,19 +46,19 @@ echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
 echo "============================================================"
 
-LICENSE_KEY="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
-NTFY_TOPIC="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
-SERVER_URL="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
+LICENSE_KEY="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
+NTFY_TOPIC="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
+SERVER_URL="\$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
 
-if [ -z "$LICENSE_KEY" ]; then
+if [ -z "\$LICENSE_KEY" ]; then
   echo "[HINWEIS] Kein Lizenzschlüssel hinterlegt -> Startet im Demo-Modus (max. 2 Depot / 2 Watchlist)."
   echo "          Du kannst den Schlüssel später in der Add-on-Konfiguration oder im Setup-Assistenten eintragen."
 else
-  echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen ${SERVER_URL}"
+  echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen \${SERVER_URL}"
 fi
 
-if [ -n "$NTFY_TOPIC" ]; then
-  echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
+if [ -n "\$NTFY_TOPIC" ]; then
+  echo "[OK] ntfy-Topic gesetzt: \${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
 fi
 
 python3 - <<'PY'
@@ -184,7 +184,7 @@ input_boolean:
     name: Core-Rangliste einblenden
     initial: false
   stock_show_scanner_swing_rank:
-    name: Swing-Rangliste einblenden
+    name: Swing-Rangliste ein-/ausblenden
     initial: false
   stock_show_push_settings:
     name: Push-Einstellungen anzeigen
@@ -315,14 +315,15 @@ script:
           action: "remove-{{ ticker | default('') }}"
 """
 
-entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
-with open(entities_path, "w", encoding="utf-8") as f:
-  f.write(entities_yaml)
+target_dirs = [d for d in ("/homeassistant/packages", "/config/packages") if os.path.isdir(d)]
+for pkg_dir in target_dirs:
+    entities_path = os.path.join(pkg_dir, "stockmonitor_pro_entities.yaml")
+    with open(entities_path, "w", encoding="utf-8") as f:
+        f.write(entities_yaml)
+        f.flush()
+        os.fsync(f.fileno())
+    print(f"[OK] Helfer- & Skript-Package {entities_path} aktualisiert")
 
-print(
-    "[OK] Helfer- & Skript-Package"
-    " /homeassistant/packages/stockmonitor_pro_entities.yaml geschrieben"
-)
 server = str(opts.get("smtp_server") or "").strip()
 port = int(opts.get("smtp_port") or 587)
 sender = str(opts.get("smtp_sender") or "").strip()
@@ -332,31 +333,5 @@ encryption = str(opts.get("smtp_encryption") or "starttls").strip().lower()
 sender_name = str(opts.get("smtp_sender_name") or "Home Assistant Aktien-Cockpit").strip()
 recipient = str(opts.get("smtp_recipient") or "").strip()
 
-mail_path = "/homeassistant/packages/stockmonitor_pro_mail.yaml"
-if server and sender and username and password and recipient:
-    tls_line = "  tls: true" if encryption == "starttls" else "  tls: false"
-    mail_yaml = (
-        "notify:\n"
-        "  - name: stock_email_service\n"
-        "    platform: smtp\n"
-        f"    server: {json.dumps(server)}\n"
-        f"    port: {port}\n"
-        "    timeout: 15\n"
-        f"    sender: {json.dumps(sender)}\n"
-        f"{tls_line}\n"
-        f"    username: {json.dumps(username)}\n"
-        f"    password: {json.dumps(password)}\n"
-        f"    sender_name: {json.dumps(sender_name)}\n"
-        "    recipient:\n"
-        f"      - {json.dumps(recipient)}\n"
-    )
-    with open(mail_path, "w", encoding="utf-8") as f:
-        f.write(mail_yaml)
-    print("[OK] SMTP-Package /homeassistant/packages/stockmonitor_pro_mail.yaml aktualisiert")
-else:
-    if os.path.exists(mail_path):
-        os.remove(mail_path)
-    print("[INFO] SMTP-Konfiguration unvollständig – kein SMTP-Package geschrieben")
-PY
-
-exec python3 /app/ha_runtime.py
+for pkg_dir in target_dirs:
+    mail_path = os.path.join(pkg_dir, "stockmonitor_pro
