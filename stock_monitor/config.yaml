@@ -10,6 +10,7 @@ hassio_api: true
 homeassistant_api: true
 map:
   - config:rw
+  - homeassistant:rw
 schema:
   license_key: "str?"
   ntfy_topic: "str?"
