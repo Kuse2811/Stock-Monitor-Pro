@@ -2,6 +2,9 @@
   if (window.__stockClickHandlerBound) return;
   window.__stockClickHandlerBound = true;
 
+  let lastHandledAt = 0;
+  let lastHandledKey = "";
+
   const toggleMap = {
     "briefing-CLOSE": {
       domain: "input_boolean",
@@ -27,18 +30,44 @@
     return main && main.hass ? main.hass : null;
   }
 
-  function findHashLinkInPath(ev) {
+  function isSupportedKey(key) {
+    if (!key) return false;
+    return (
+      Boolean(toggleMap[key]) ||
+      key.startsWith("info-") ||
+      key.startsWith("edit-") ||
+      key.startsWith("remove-")
+    );
+  }
+
+  function extractKeyFromPath(ev) {
     const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
     for (const el of path) {
-      if (el && el.tagName === "A" && typeof el.getAttribute === "function") {
+      if (!el || typeof el.getAttribute !== "function") continue;
+
+      if (el.tagName === "A") {
         const href = (el.getAttribute("href") || "").trim();
-        if (href.startsWith("#")) return href;
+        if (href.startsWith("#")) {
+          const key = href.replace(/^#/, "").trim();
+          if (isSupportedKey(key)) return key;
+        }
       }
+
+      const dataAction = (el.getAttribute("data-action") || "").trim();
+      if (isSupportedKey(dataAction)) return dataAction;
+
+      const dataKey = (el.getAttribute("data-key") || "").trim();
+      if (isSupportedKey(dataKey)) return dataKey;
     }
+
     if (ev.target && typeof ev.target.closest === "function") {
       const a = ev.target.closest("a[href^='#']");
-      if (a) return (a.getAttribute("href") || "").trim();
+      if (a) {
+        const key = (a.getAttribute("href") || "").replace(/^#/, "").trim();
+        if (isSupportedKey(key)) return key;
+      }
     }
+
     return "";
   }
 
@@ -52,17 +81,30 @@
     }
   }
 
+  function extractTicker(key, prefix) {
+    return key.slice(prefix.length).trim();
+  }
+
   function dispatchAction(rawKey, attempt = 0) {
     const key = String(rawKey || "").replace(/^#/, "").trim();
-    if (!key) return false;
+    if (!isSupportedKey(key)) return false;
+
+    const now = Date.now();
+    if (key === lastHandledKey && now - lastHandledAt < 350) {
+      clearHashIfMatches(key);
+      return true;
+    }
 
     const hass = getHass();
     if (!hass || typeof hass.callService !== "function") {
-      if (attempt < 10) {
+      if (attempt < 15) {
         setTimeout(() => dispatchAction(key, attempt + 1), 100);
       }
       return false;
     }
+
+    lastHandledKey = key;
+    lastHandledAt = now;
 
     if (toggleMap[key]) {
       const cfg = toggleMap[key];
@@ -80,23 +122,51 @@
       return true;
     }
 
+    if (key.startsWith("edit-")) {
+      const ticker = extractTicker(key, "edit-");
+      if (hass.services && hass.services.script && hass.services.script.stock_watchlist_edit) {
+        hass.callService("script", "stock_watchlist_edit", { ticker });
+      }
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: key,
+      });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key.startsWith("remove-")) {
+      const ticker = extractTicker(key, "remove-");
+      if (hass.services && hass.services.script && hass.services.script.stock_watchlist_remove) {
+        hass.callService("script", "stock_watchlist_remove", { ticker });
+      }
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: key,
+      });
+      clearHashIfMatches(key);
+      return true;
+    }
+
     return false;
   }
 
   function onInteract(ev) {
-    const href = findHashLinkInPath(ev);
-    if (!href) return;
-    const key = href.replace(/^#/, "").trim();
-    if (!toggleMap[key] && !key.startsWith("info-")) return;
+    const key = extractKeyFromPath(ev);
+    if (!isSupportedKey(key)) return;
 
-    ev.preventDefault();
+    if (typeof ev.preventDefault === "function") {
+      ev.preventDefault();
+    }
     dispatchAction(key);
   }
 
   document.addEventListener("click", onInteract, true);
+  document.addEventListener("touchend", onInteract, { capture: true, passive: false });
+
   window.addEventListener("hashchange", () => {
     const key = (window.location.hash || "").replace(/^#/, "").trim();
-    if (toggleMap[key] || key.startsWith("info-")) {
+    if (isSupportedKey(key)) {
       dispatchAction(key);
     }
   });
