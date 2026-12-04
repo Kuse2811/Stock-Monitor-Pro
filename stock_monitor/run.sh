@@ -10,10 +10,20 @@ if [ -f /app/stock_monitor_click.js ]; then
   echo "[OK] Frontend-Klick-Skript nach /homeassistant/www/stock_monitor_click.js kopiert"
 fi
 
+if [ -f /app/csv_upload_card.js ]; then
+  cp /app/csv_upload_card.js /homeassistant/www/csv_upload_card.js
+  cp /app/csv_upload_card.js /config/www/csv_upload_card.js
+  echo "[OK] CSV-Upload-Karte nach /homeassistant/www/csv_upload_card.js kopiert"
+fi
+
 python3 - <<'PY'
 import json, os, uuid
 
-target_url = "/local/stock_monitor_click.js"
+target_urls = [
+    "/local/stock_monitor_click.js",
+    "/local/csv_upload_card.js",
+]
+
 for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage/lovelace_resources"):
     if not os.path.exists(res_path):
         continue
@@ -23,21 +33,25 @@ for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage
         data = store.get("data") if isinstance(store, dict) else None
         items = data.get("items") if isinstance(data, dict) else None
         if isinstance(items, list):
-            already_present = any(
-                isinstance(item, dict) and str(item.get("url") or "").split("?")[0] == target_url
-                for item in items
-            )
-            if not already_present:
-                items.append({
-                    "id": uuid.uuid4().hex,
-                    "type": "module",
-                    "url": target_url,
-                })
+            changed = False
+            for target_url in target_urls:
+                already_present = any(
+                    isinstance(item, dict) and str(item.get("url") or "").split("?")[0] == target_url
+                    for item in items
+                )
+                if not already_present:
+                    items.append({
+                        "id": uuid.uuid4().hex,
+                        "type": "module",
+                        "url": target_url,
+                    })
+                    changed = True
+                    print(f"[OK] Lovelace-Ressource {target_url} in {res_path} registriert")
+                else:
+                    print(f"[OK] Lovelace-Ressource {target_url} in {res_path} bereits vorhanden")
+            if changed:
                 with open(res_path, "w", encoding="utf-8") as f:
                     json.dump(store, f, indent=2, ensure_ascii=False)
-                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} registriert")
-            else:
-                print(f"[OK] Lovelace-Ressource {target_url} in {res_path} bereits vorhanden")
     except Exception as e:
         print(f"[WARN] Registrierung in {res_path} fehlgeschlagen: {e}")
 PY
