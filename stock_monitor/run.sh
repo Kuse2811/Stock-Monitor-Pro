@@ -291,6 +291,28 @@ script:
     alias: Morgen-Briefing jetzt erstellen
     sequence:
       - event: stock_monitor_briefing
+  stock_watchlist_edit:
+    alias: Position zum Bearbeiten laden
+    sequence:
+      - event: stock_monitor_edit
+        event_data:
+          ticker: "{{ ticker | default('') }}"
+          name: "{{ name | default('') }}"
+          buy_in: "{{ buy_in | default(0) | float(0) }}"
+          shares: "{{ shares | default(0) | float(0) }}"
+          strategy: "{{ strategy | default('Auto') }}"
+      - event: stock_monitor_ui_action
+        event_data:
+          action: "edit-{{ ticker | default('') }}"
+  stock_watchlist_remove:
+    alias: Position löschen
+    sequence:
+      - event: stock_monitor_remove
+        event_data:
+          ticker: "{{ ticker | default('') }}"
+      - event: stock_monitor_ui_action
+        event_data:
+          action: "remove-{{ ticker | default('') }}"
 """
 
 entities_path = "/homeassistant/packages/stockmonitor_pro_entities.yaml"
