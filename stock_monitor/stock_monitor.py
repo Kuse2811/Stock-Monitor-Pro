@@ -1809,13 +1809,17 @@ class StockMonitor(hass.Hass):
         return ""
 
     def _resolve_ntfy_click_url(self) -> str:
-        raw_args = getattr(self, "args", {}) or {}
-        explicit = str(
-            raw_args.get("ntfy_click_url")
-            or os.environ.get("STOCKMONITOR_NTFY_CLICK_URL")
-            or ""
-        ).strip()
-        return explicit or "https://<inet-url>/dashboard-<name>/mobil"
+      raw_args = getattr(self, "args", {}) or {}
+      explicit = str(
+          raw_args.get("ntfy_click_url")
+          or os.environ.get("STOCKMONITOR_NTFY_CLICK_URL")
+          or ""
+      ).strip()
+      ext_url = self._get_ha_external_base_url()
+      is_placeholder = (not explicit) or ("<inet-url>" in explicit) or ("<name>" in explicit)
+      if is_placeholder and ext_url:
+          return f"{ext_url}/dashboard-<name>/mobil"
+      return explicit or "https://<inet-url>/dashboard-<name>/mobil"
 
     def _get_ha_notify_click_url(self) -> str:
         raw_args = getattr(self, "args", {}) or {}
