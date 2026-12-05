@@ -179,31 +179,37 @@ class StockMonitor(hass.Hass):
                 cur_str = str(cur_raw).strip() if self._is_valid_ha_state(cur_raw) else ""
 
                 if ent_id.startswith("input_boolean."):
-                    if not cur_str:
-                        svc = "input_boolean/turn_on" if bool(c_val) else "input_boolean/turn_off"
+                    want_on = bool(c_val)
+                    cur_on = cur_str.lower() in ("on", "true", "1")
+                    if not cur_str or cur_on != want_on:
+                        svc = "input_boolean/turn_on" if want_on else "input_boolean/turn_off"
                         self.call_service(svc, entity_id=ent_id)
                 elif ent_id.startswith("input_number."):
                     try:
                         f_c = float(c_val)
                         f_cur = float(cur_str) if cur_str else 0.0
-                        if (not cur_str or f_cur == 0.0) and f_c != 0.0:
+                        if not cur_str or abs(f_cur - f_c) > 1e-6:
                             self.call_service("input_number/set_value", entity_id=ent_id, value=f_c)
                     except (ValueError, TypeError):
                         pass
                 elif ent_id.startswith("input_text."):
-                    if not cur_str and str(c_val).strip():
-                        self.call_service("input_text/set_value", entity_id=ent_id, value=str(c_val).strip())
+                    c_str = str(c_val or "").strip()
+                    if c_str and cur_str != c_str:
+                        self.call_service("input_text/set_value", entity_id=ent_id, value=c_str)
                 elif ent_id.startswith("input_select."):
-                    if not cur_str and str(c_val).strip():
-                        self.call_service("input_select/select_option", entity_id=ent_id, option=str(c_val).strip())
+                    c_str = str(c_val or "").strip()
+                    if c_str and cur_str != c_str:
+                        self.call_service("input_select/select_option", entity_id=ent_id, option=c_str)
                 elif ent_id.startswith("input_datetime."):
-                    if not cur_str and str(c_val).strip():
-                        self.call_service("input_datetime/set_datetime", entity_id=ent_id, time=str(c_val).strip())
+                    c_str = str(c_val or "").strip()
+                    if c_str and cur_str != c_str:
+                        self.call_service("input_datetime/set_datetime", entity_id=ent_id, time=c_str)
             except Exception:
                 continue
 
         if (
             self.entity_exists("input_boolean.stock_setup_assistent_ausgeblendet")
+            and "input_boolean.stock_setup_assistent_ausgeblendet" not in cached_helpers
             and not self.watchlist
             and not self.license_client.has_active_base_license()
         ):
@@ -290,7 +296,7 @@ class StockMonitor(hass.Hass):
         self.last_license_status = self.license_client.verify_with_server(force=True)
 
         if not self.ntfy_click_url:
-            self.ntfy_click_url = "/dashboard-aktien/mobil"
+            self.ntfy_click_url = self._resolve_ntfy_click_url()
 
         # Branchen-Zuordnung
         self.sector_map = {
@@ -1371,6 +1377,7 @@ class StockMonitor(hass.Hass):
         entry_thesis = t_state.get("entry_thesis") or {}
         depot_ctx = self._compute_ticker_depot_context(ticker, item)
         smart_sl_eur = self.calculate_smart_sl(item.get("price", 0.0), item.get("support"), item.get("atr"), vol_prof)
+        active_catalysts = self._get_active_catalysts_for_ticker(ticker, item.get("days_to_earnings"))
 
         total_cash = fund.get("total_cash")
         total_debt = fund.get("total_debt")
@@ -1423,6 +1430,7 @@ class StockMonitor(hass.Hass):
                 "macd_bullish": item.get("macd_bullish"),
                 "rvol_20": item.get("rvol"),
                 "naechste_earnings_in_tagen": item.get("days_to_earnings"),
+                "wichtige_termine_und_katalysatoren": active_catalysts,
             },
             "fundamental_und_liquiditaet": {
                 "forward_kgv": fund.get("forward_pe"),
@@ -1502,10 +1510,9 @@ class StockMonitor(hass.Hass):
             "Lege die Bewertungsmethode, Bear/Base/Bull-Spanne und Modellannahmen offen und weise auf mögliche Modellverzerrungen hin (weder automatisches Kauf- noch Verkaufssignal).\n"
             "5. Herleitung & Begriffstreue bei Kursmarken: Jede genannte Kursmarke (Einstieg, Ziel, Invalidation/Stopp) MUSS in EUR (€) mit ihrer exakten Quelle "
             "begründet werden. Wenn kein DCF-Wert vorliegt, nenne es exakt 'Analysten-Konsensziel', nicht 'Fair Value'.\n"
-            "6. Pflicht-News-Check: Nutze für die Kennzahlen die übergebenen JSON-Daten und recherchiere über die Google-Suche "
-            "gezielt aktuelle News der letzten Tage/Wochen (Quartalszahlen, Guidance, Großaufträge, FDA-/Behördenentscheidungen, "
-            "Insider-/Kapitalmaßnahmen, Branchenmeldungen und Gegenargumente). Lass aktuelle News ausdrücklich in 'opportunity', "
-            "'main_risk', 'counter_argument' und 'thesis_status' einfließen und kennzeichne Fakten vs. offene Punkte/Spekulation. "
+            "6. Pflicht-News- & Termin-Check: Nutze für die Kennzahlen die übergebenen JSON-Daten und recherchiere über die Google-Suche "
+            "gezielt aktuelle News der letzten Tage/Wochen sowie wichtige anstehende Termine/Katalysatoren. Lass aktuelle News und Termine ausdrücklich "
+            "in 'whats_new', 'why_relevant', 'opportunity', 'main_risk', 'counter_argument' und 'thesis_status' einfließen. "
             "Beachte: RSI < 30 ist niedrig (überverkauft), RSI > 70 ist hoch (überkauft).\n\n"
             "Antworte ausschließlich als valides JSON-Objekt mit exakt diesen Schlüsseln (auf Deutsch, ohne Platzhaltertexte zu kopieren):\n"
             "{\n"
@@ -1521,8 +1528,9 @@ class StockMonitor(hass.Hass):
             '  "target_price": "Kursziel in € inkl. exakter Herleitung oder nicht ausreichend bestimmbar",\n'
             '  "invalidation_price": "Technischer Stop-Loss in € + fundamentale Invalidierungsbedingung",\n'
             '  "missing_data": "Welche Daten fehlen oder wirken veraltet/verzerrt",\n'
-            '  "final_measure": "Konkrete Maßnahme inkl. exakter Stückzahl (bei Depotposition) bzw. geplanter Ordergröße im Depot",\n'
-            '  "final_reasoning": "Verdichtete Hauptbegründung aus Fundamentaldaten, Technik und Opportunitätskosten",\n'
+            '  "whats_new": "Konkrete aktuelle Meldungen, Zahlen oder Entwicklungen zu dieser Aktie",\n'
+            '  "why_relevant": "Auswirkung auf These, Bewertung, Marge, Risiko oder anstehenden Katalysator",\n'
+            '  "final_action": "Konkrete Ableitung für diese Position (z. B. halten, abwarten, Teilverkauf/Stopp prüfen – inkl. Stückzahl/Kursmarke, kein automatischer Blindverkauf)",\n'
             '  "final_execution": "Umsetzung: Sofortige oder gestaffelte Ausführung mit Begründung",\n'
             '  "final_reevaluation": "Bedingungen für eine Neubewertung (wann wäre das Urteil wieder hinfällig?)",\n'
             '  "confidence": "Hoch | Mittel | Niedrig",\n'
@@ -1599,8 +1607,9 @@ class StockMonitor(hass.Hass):
                 "",
                 "#### 🎯 Abschließende Handlungsempfehlung",
                 headline_line,
-                f"* **Empfohlene Maßnahme:** {parsed.get('final_measure', '-')}",
-                f"* **Begründung:** {parsed.get('final_reasoning', '-')}",
+                f"* **Was ist neu:** {parsed.get('whats_new', '-')}",
+                f"* **Warum relevant:** {parsed.get('why_relevant', '-')}",
+                f"* **Handlung:** {parsed.get('final_action', parsed.get('final_measure', '-'))}",
                 f"* **Umsetzung:** {parsed.get('final_execution', '-')} *(Keine automatische Orderausführung)*",
                 f"* **Neubewertung:** {parsed.get('final_reevaluation', '-')}",
                 "",
@@ -1791,6 +1800,28 @@ class StockMonitor(hass.Hass):
             except Exception as e:
                 self.log(f"Dropdown-Update fehlgeschlagen: {e}", level="WARNING")
 
+    def _get_ha_external_base_url(self) -> str:
+        cfg = self._api_request("GET", "/config")
+        if isinstance(cfg, dict):
+            ext = str(cfg.get("external_url") or "").strip().rstrip("/")
+            if ext.startswith(("http://", "https://")):
+                return ext
+        return ""
+
+    def _resolve_ntfy_click_url(self) -> str:
+        raw_args = getattr(self, "args", {}) or {}
+        explicit = str(
+            raw_args.get("ntfy_click_url")
+            or os.environ.get("STOCKMONITOR_NTFY_CLICK_URL")
+            or ""
+        ).strip()
+        if explicit:
+            return explicit
+        ext_url = self._get_ha_external_base_url()
+        if ext_url:
+            return f"{ext_url}/dashboard-<name>/mobil"
+        return "https://<inet-url>/dashboard-<name>/mobil"
+
     def _get_ha_notify_click_url(self) -> str:
         raw_args = getattr(self, "args", {}) or {}
         url = str(
@@ -1798,7 +1829,7 @@ class StockMonitor(hass.Hass):
             or os.environ.get("STOCKMONITOR_HA_NOTIFY_CLICK_URL")
             or ""
         ).strip()
-        return url
+        return url or "/dashboard-<name>/mobil"
 
     def _build_mobile_push_data(self, extra_data: dict | None = None) -> dict:
         data = dict(extra_data or {})
@@ -4111,6 +4142,145 @@ class StockMonitor(hass.Hass):
 
         return selected, source_status
 
+    def _get_ticker_intel_cache_path(self) -> str:
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        return os.path.join(base_dir or "/config/scripts", "stock_monitor_ticker_intel.json")
+
+    def _load_ticker_intel_cache(self) -> dict:
+        data = self._load_typed_json(self._get_ticker_intel_cache_path(), dict, {}) or {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_ticker_intel_cache(self, cache_data: dict):
+        try:
+            self._atomic_write_json(self._get_ticker_intel_cache_path(), cache_data)
+        except Exception as e:
+            self.log(f"Ticker-Intel-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
+
+    def _refresh_daily_catalysts_and_news_for_portfolio(self, evaluated_items: dict, force: bool = False):
+        if not self._has_ai_access_configured() or not evaluated_items:
+            return
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        intel_cache = self._load_ticker_intel_cache()
+
+        valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it]
+        if not valid_tickers:
+            return
+
+        if not force and isinstance(intel_cache, dict):
+            already_today = all(
+                isinstance(intel_cache.get(t), dict) and intel_cache[t].get("updated_date") == today_str
+                for t in valid_tickers
+            )
+            if already_today:
+                return
+
+        allowed_ai, _ = self.license_client.consume_ai_quota(units=1, feature_name="daily_catalysts_news")
+        if not allowed_ai:
+            return
+        if self.gemini_api_key:
+            self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts_news", units=1)
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        roster = []
+        valid_tickers = []
+        for t, it in sorted(evaluated_items.items()):
+            if not it:
+                continue
+            valid_tickers.append(t)
+            roster.append(f"- {it.get('name', t)} ({t})")
+        if not roster:
+            return
+
+        prompt = (
+            f"Heutiges Datum: {today_str}.\n"
+            "Recherchiere über die Google-Suche für jede dieser Positionen:\n"
+            "1. 'catalysts': Nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren AB HEUTE (keine abgelaufenen Daten, keine Kleinigkeiten), "
+            "die echten Einfluss auf Kauf/Verkauf haben können (z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, "
+            "Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n"
+            "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen der letzten 7 Tage (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
+            "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
+            "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
+            '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}], '
+            '"news": [{"date": "TT.MM.YYYY", "headline": "Schlagzeile", "summary": "1 Satz Einordnung", "source": "Quelle"}]}}}'
+        )
+        raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+        parsed = self._extract_json_object(raw_txt) if raw_txt else None
+        tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
+        if not isinstance(tickers_obj, dict):
+            return
+
+        intel_cache = self._load_ticker_intel_cache()
+        for tk, payload in tickers_obj.items():
+            tk_u = str(tk or "").strip().upper()
+            if tk_u not in valid_tickers or not isinstance(payload, dict):
+                continue
+            clean_cats = []
+            for c in (payload.get("catalysts") or []):
+                if not isinstance(c, dict):
+                    continue
+                d_str = str(c.get("date") or "").strip()[:10]
+                title_str = str(c.get("title") or "").strip()
+                if not title_str:
+                    continue
+                if len(d_str) == 10 and d_str < today_str:
+                    continue
+                clean_cats.append({
+                    "date": d_str,
+                    "title": title_str,
+                    "impact": str(c.get("impact") or "").strip(),
+                })
+            clean_news = []
+            for n in (payload.get("news") or [])[:2]:
+                if not isinstance(n, dict):
+                    continue
+                hl = str(n.get("headline") or "").strip()
+                if not hl:
+                    continue
+                clean_news.append({
+                    "date": str(n.get("date") or "").strip(),
+                    "headline": hl,
+                    "summary": str(n.get("summary") or "").strip(),
+                    "source": str(n.get("source") or "").strip(),
+                })
+            intel_cache[tk_u] = {
+                "updated_date": today_str,
+                "catalysts": clean_cats[:3],
+                "news": clean_news,
+            }
+        self._save_ticker_intel_cache(intel_cache)
+
+    def _get_active_catalysts_for_ticker(self, ticker: str, days_to_earnings: int | None = None) -> list[dict]:
+        today_dt = datetime.now().date()
+        today_str = today_dt.strftime("%Y-%m-%d")
+        items = []
+
+        if days_to_earnings is not None:
+            e_date = (today_dt + timedelta(days=int(days_to_earnings))).strftime("%Y-%m-%d")
+            e_lbl = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
+            items.append({
+                "date": e_date,
+                "title": f"Quartalszahlen (Earnings) – {e_lbl}",
+                "impact": "Erhöhte Volatilität einplanen",
+            })
+
+        intel_cache = self._load_ticker_intel_cache()
+        cached_entry = intel_cache.get(ticker.upper()) if isinstance(intel_cache, dict) else None
+        if isinstance(cached_entry, dict):
+            for c in (cached_entry.get("catalysts") or []):
+                d_str = str(c.get("date") or "").strip()[:10]
+                if len(d_str) == 10 and d_str < today_str:
+                    continue
+                t_str = str(c.get("title") or "").strip()
+                if t_str and not any(t_str.lower() == x["title"].lower() for x in items):
+                    items.append({
+                        "date": d_str,
+                        "title": t_str,
+                        "impact": str(c.get("impact") or "").strip(),
+                    })
+        items.sort(key=lambda x: x.get("date") or "9999-12-31")
+        return items
+
     def _generate_gemini_portfolio_review(
         self,
         evaluated_items: dict,
@@ -4305,15 +4475,12 @@ class StockMonitor(hass.Hass):
         sell_or_trim = []
         hard_veto_items = []
         soft_warning_items = []
-        earnings_soon = []
         stale_data = []
 
         all_entries = [(t, it, True) for t, it, _, _ in depot_items] + [(t, it, False) for t, it in watchlist_items]
         for t, it, in_depot in all_entries:
             sig = it.get("signal") or {}
             df = it.get("deep_fin") or {}
-            if it.get("days_to_earnings") is not None and it["days_to_earnings"] <= 14:
-                earnings_soon.append((it["days_to_earnings"], it["name"], t, in_depot))
             if not df.get("periods_aligned") and not self._is_crypto_symbol(t):
                 stale_data.append(f"{it['name']} (`{t}`)")
 
@@ -4338,7 +4505,6 @@ class StockMonitor(hass.Hass):
                     soft_warning_items.append((t, it, kind_w))
 
         buy_candidates.sort(key=lambda x: (0 if x[0] == "A" else 1, x[1]))
-        earnings_soon.sort(key=lambda x: x[0])
 
         def _urgency_rank(entry_tuple) -> tuple:
             t_sym, it_obj, kind_lbl = entry_tuple
@@ -4460,15 +4626,13 @@ class StockMonitor(hass.Hass):
         has_pro_sub = self.license_client.has_active_subscription()
 
         if has_pro_sub:
-            news_items, src_st = self._fetch_curated_news_digest(evaluated_items, depot_tickers, watchlist_tickers)
-        else:
-            news_items, src_st = [], {}
+            self._refresh_daily_catalysts_and_news_for_portfolio(evaluated_items)
 
         gemini_review_md = self._generate_gemini_portfolio_review(
             evaluated_items,
             depot_tickers,
             watchlist_tickers,
-            news_items,
+            [],
             depot_val,
             free_cash,
             investable_budget,
@@ -4477,35 +4641,19 @@ class StockMonitor(hass.Hass):
         )
         self.last_gemini_portfolio_review = gemini_review_md
 
-        s6 = ["#### 6. Aktien- & Krypto-News"]
-        if not has_pro_sub:
-            s6.append("🔒 *Aktien- & Krypto-News sind ein Abo-Feature (nur bei aktivem Abo verfügbar).*")
-        else:
-            s6.append(
-                f"- **Quellenstatus:** Feed: *{src_st['feed']}* · Gemini-Websuche: *{src_st['gemini_search']}* · Originalquellenprüfung: *{src_st['source_check']}*"
-            )
-            s6.append("**📰 Relevante Nachrichten (24–48h · gebündelt & gefiltert):**")
-            if news_items:
-                for n in news_items:
-                    upd_tag = " · 🔄 Update" if n.get("is_update") else ""
-                    imp_txt = f" {n['impact']}" if n.get("impact") else ""
-                    t_list_str = ", ".join(n["tickers"])
-                    s6.append(
-                        f"- **{n['title']}** · Relevanz: **{n['relevance']}**{upd_tag} · *Betroffen: {t_list_str}*\n"
-                        f"  Auswirkung:{imp_txt} *(Einordnung: {n['sm_sync']})*\n"
-                        f"  Quelle: {n['source']} · {n['published']} · [Originalartikel]({n['url']})"
-                    )
-            else:
-                s6.append("- Keine neuen, kursrelevanten Unternehmens- oder Krypto-Ereignisse in den letzten 48 Stunden.")
+        s6 = ["#### 6. KI Investmentanalyse", gemini_review_md]
 
-        s6.append("\n#### 7. KI Investmentanalyse")
-        s6.append(gemini_review_md)
-
-        earn_str = (
-            ", ".join(f"**{nm}** (`{tk}` in {d}T)" for d, nm, tk, _ in earnings_soon[:4])
-            if earnings_soon
-            else "Keine Earnings in den nächsten 14 Tagen"
-        )
+        top_catalysts = []
+        for t, it, _ in all_entries:
+            for cat_item in self._get_active_catalysts_for_ticker(t, it.get("days_to_earnings")):
+                d_lbl = f" ({cat_item['date']})" if cat_item.get("date") else ""
+                imp_lbl = f" – *{cat_item['impact']}*" if cat_item.get("impact") else ""
+                top_catalysts.append((
+                    cat_item.get("date") or "9999-12-31",
+                    f"**{it['name']} (`{t}`)**{d_lbl}: {cat_item['title']}{imp_lbl}",
+                ))
+        top_catalysts.sort(key=lambda x: x[0])
+        cat_str = " · ".join(txt for _, txt in top_catalysts[:5]) if top_catalysts else "Keine kritischen Termine/Katalysatoren erfasst"
         dq_str = f"Perioden prüfen bei: {', '.join(stale_data[:4])}" if stale_data else "Alle Bilanzperioden konsistent"
 
         buy_decision = (
@@ -4527,8 +4675,9 @@ class StockMonitor(hass.Hass):
         )
 
         s7 = [
-            "#### 8. Termine & Tagesfazit",
-            f"- **Earnings (≤ 14T):** {earn_str} · **Datenqualität:** {dq_str}",
+            "#### 7. Wichtige Termine & Tagesfazit",
+            f"- **Wichtige Termine & Katalysatoren (Top 5):** {cat_str}",
+            f"- **Datenqualität:** {dq_str}",
             "- **Tagesentscheidung:**",
             f"  - **Kaufen:** {buy_decision}",
             f"  - **Verkaufen:** {sell_decision}",
@@ -4599,7 +4748,7 @@ class StockMonitor(hass.Hass):
         web_app_url = str(
             self.args.get("push_web_app_url")
             or self.args.get("mobile_url")
-            or "/dashboard-aktien/mobil"
+            or self._get_ha_notify_click_url()
         ).strip()
         today_de = datetime.now().strftime("%d.%m.%Y")
         push_summary = (
@@ -5557,9 +5706,28 @@ class StockMonitor(hass.Hass):
         macd_part = f" | **MACD:** {'🟢 Bullish' if macd_bullish else '🔴 Bearish'}" if macd_bullish is not None else ""
         lines.append(f"**Kurs:** {price:.2f} €{day_str_hdr} | **Trend:** {trend_txt}{rsi_part}{macd_part}")
 
-        if days_to_earnings is not None:
+        active_cats = self._get_active_catalysts_for_ticker(ticker, days_to_earnings)
+        if active_cats:
+            cat_parts = []
+            for c_it in active_cats[:4]:
+                d_txt = f" ({c_it['date']})" if c_it.get("date") else ""
+                imp_txt = f" – {c_it['impact']}" if c_it.get("impact") else ""
+                cat_parts.append(f"**{c_it['title']}**{d_txt}{imp_txt}")
+            lines.append("📅 **Wichtige Termine & Katalysatoren:** " + " · ".join(cat_parts))
+        elif days_to_earnings is not None:
             e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
-            lines.append(f"📅 **Termin-Hinweis:** Nächste Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
+            lines.append(f"📅 **Wichtige Termine & Katalysatoren:** Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
+
+        intel_entry = self._load_ticker_intel_cache().get(ticker.upper()) if isinstance(self._load_ticker_intel_cache(), dict) else None
+        ticker_news = (intel_entry.get("news") or []) if isinstance(intel_entry, dict) else []
+        if ticker_news:
+            news_bits = []
+            for n_it in ticker_news[:2]:
+                d_n = f" ({n_it['date']})" if n_it.get("date") else ""
+                src_n = f" [{n_it['source']}]" if n_it.get("source") else ""
+                sum_n = f": {n_it['summary']}" if n_it.get("summary") else ""
+                news_bits.append(f"**{n_it['headline']}**{d_n}{src_n}{sum_n}")
+            lines.append("📰 **Relevante News:** " + " · ".join(news_bits))
 
         radar = fundamentals.get("_radar") if isinstance(fundamentals.get("_radar"), dict) else {}
         if radar.get("insider_summary") or radar.get("analyst_revisions"):
@@ -5922,7 +6090,7 @@ class StockMonitor(hass.Hass):
             eff_ntfy_topic = ntfy_topic_ui or self.ntfy_topic
             clean_push_msg = message.replace("### ", "").replace("#### ", "").replace("**", "")
             if self.ntfy_notifier.is_configured(eff_ntfy_topic):
-                eff_click = click_url if (click_url and click_url.startswith(("http://", "https://"))) else (self.ntfy_click_url or None)
+                eff_click = click_url if (click_url and click_url.startswith(("http://", "https://"))) else (self._resolve_ntfy_click_url() or None)
                 self.ntfy_notifier.send_push(
                     title=title,
                     message=clean_push_msg,
@@ -5951,11 +6119,8 @@ class StockMonitor(hass.Hass):
                         [self.detected_mobile_services[sel]] if sel in self.detected_mobile_services else []
                     )
 
-            eff_ha_click = (
-                click_url
-                or self._get_ha_notify_click_url()
-                or "/dashboard-aktien/mobil"
-            )
+            eff_ha_click = click_url or self._get_ha_notify_click_url()
+
             push_data: dict = {
                 "push": {"interruption-level": "active"},
                 "url": eff_ha_click,
