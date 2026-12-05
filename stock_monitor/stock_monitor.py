@@ -1,7 +1,7 @@
 # StockMonitor v4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
-from datetime import datetime, time as dt_time, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 import hashlib
 import glob
 import html as html_lib
@@ -1815,12 +1815,7 @@ class StockMonitor(hass.Hass):
             or os.environ.get("STOCKMONITOR_NTFY_CLICK_URL")
             or ""
         ).strip()
-        if explicit:
-            return explicit
-        ext_url = self._get_ha_external_base_url()
-        if ext_url:
-            return f"{ext_url}/dashboard-<name>/mobil"
-        return "https://<inet-url>/dashboard-<name>/mobil"
+        return explicit or "https://<inet-url>/dashboard-<name>/mobil"
 
     def _get_ha_notify_click_url(self) -> str:
         raw_args = getattr(self, "args", {}) or {}
