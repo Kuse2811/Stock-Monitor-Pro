@@ -10,19 +10,39 @@ if [ -f /app/stock_monitor_click.js ]; then
   echo "[OK] Frontend-Klick-Skript nach /homeassistant/www/stock_monitor_click.js kopiert"
 fi
 
-if [ -f /app/csv-upload-card.js ]; then
-  cp /app/csv-upload-card.js /homeassistant/www/csv_upload_card.js
-  cp /app/csv-upload-card.js /config/www/csv_upload_card.js
+if [ -f /app/csv_upload_card.js ]; then
+  cp /app/csv_upload_card.js /homeassistant/www/csv_upload_card.js
+  cp /app/csv_upload_card.js /config/www/csv_upload_card.js
   echo "[OK] CSV-Upload-Karte nach /homeassistant/www/csv_upload_card.js kopiert"
 fi
 
 python3 - <<'PY'
-import json, os, uuid
+import json, os, re, uuid
 
 target_urls = [
     "/local/stock_monitor_click.js",
     "/local/csv_upload_card.js",
 ]
+obsolete_paths = {
+    "/local/csv-upload-card.js",
+}
+
+
+def bump_version(url: str) -> str:
+    if not url:
+        return url
+    base = url.split("?", 1)[0]
+    query = url.split("?", 1)[1] if "?" in url else ""
+    match = re.search(r"(?:^|&)v=(\d+)(?:&|$)", query)
+    next_ver = int(match.group(1)) + 1 if match else 1
+    if match:
+        new_query = re.sub(r"(^|&)v=\d+", rf"\g<1>v={next_ver}", query)
+    elif query:
+        new_query = f"{query}&v={next_ver}"
+    else:
+        new_query = f"v={next_ver}"
+    return f"{base}?{new_query}"
+
 
 for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage/lovelace_resources"):
     if not os.path.exists(res_path):
@@ -33,27 +53,44 @@ for res_path in ("/homeassistant/.storage/lovelace_resources", "/config/.storage
         data = store.get("data") if isinstance(store, dict) else None
         items = data.get("items") if isinstance(data, dict) else None
         if isinstance(items, list):
-            changed = False
+            cleaned_items = []
+            seen_targets = set()
+            bumped_count = 0
+
+            for item in items:
+                if not isinstance(item, dict):
+                    cleaned_items.append(item)
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url:
+                    continue
+                base_url = url.split("?", 1)[0]
+                if base_url in obsolete_paths:
+                    continue
+                if base_url in target_urls:
+                    if base_url in seen_targets:
+                        continue
+                    seen_targets.add(base_url)
+                    item["type"] = "module"
+                item["url"] = bump_version(url)
+                bumped_count += 1
+                cleaned_items.append(item)
+
             for target_url in target_urls:
-                already_present = any(
-                    isinstance(item, dict) and str(item.get("url") or "").split("?")[0] == target_url
-                    for item in items
-                )
-                if not already_present:
-                    items.append({
+                if target_url not in seen_targets:
+                    cleaned_items.append({
                         "id": uuid.uuid4().hex,
                         "type": "module",
-                        "url": target_url,
+                        "url": f"{target_url}?v=1",
                     })
-                    changed = True
-                    print(f"[OK] Lovelace-Ressource {target_url} in {res_path} registriert")
-                else:
-                    print(f"[OK] Lovelace-Ressource {target_url} in {res_path} bereits vorhanden")
-            if changed:
-                with open(res_path, "w", encoding="utf-8") as f:
-                    json.dump(store, f, indent=2, ensure_ascii=False)
+                    bumped_count += 1
+
+            data["items"] = cleaned_items
+            with open(res_path, "w", encoding="utf-8") as f:
+                json.dump(store, f, indent=2, ensure_ascii=False)
+            print(f"[OK] {bumped_count} Lovelace-Ressourcen in {res_path} hochgezählt")
     except Exception as e:
-        print(f"[WARN] Registrierung in {res_path} fehlgeschlagen: {e}")
+        print(f"[WARN] Aktualisierung in {res_path} fehlgeschlagen: {e}")
 PY
 
 echo "============================================================"
