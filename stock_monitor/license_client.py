@@ -450,22 +450,39 @@ class LicenseClient:
             "model": model,
             "temperature": temperature,
         }).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.server_url}/api/v1/ai/generate",
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "X-License-Key": self.license_key,
-                "X-Machine-Id": self.get_machine_fingerprint(),
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=80) as resp:
-            raw = resp.read().decode("utf-8")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise RuntimeError("Ungültige Proxy-Antwort vom Lizenzserver.")
-        return data
+
+        last_err = None
+        for attempt in range(2):
+            req = urllib.request.Request(
+                f"{self.server_url}/api/v1/ai/generate",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-License-Key": self.license_key,
+                    "X-Machine-Id": self.get_machine_fingerprint(),
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    raw = resp.read().decode("utf-8")
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise RuntimeError("Ungültige Proxy-Antwort vom Lizenzserver.")
+                return data
+            except urllib.error.HTTPError as he:
+                last_err = he
+                if he.code in (502, 503, 504) and attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise
+            except Exception as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise
+        raise RuntimeError(str(last_err or "Unbekannter Proxy-Fehler"))
 
     def get_status_summary(self) -> dict:
         with self._lock:
