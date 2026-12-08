@@ -114,7 +114,15 @@ class StockMonitor(hass.Hass):
         except Exception as e:
             self.log(f"Konnte UI-Einstellungen nicht im Cache speichern: {e}", level="DEBUG")
 
-    def _restore_ui_and_license_from_cache(self):
+    def _restore_ui_and_license_from_cache(self, retry_count: int = 0):
+        required_ready = (
+            self.entity_exists("input_number.stock_available_budget")
+            and self.entity_exists("input_boolean.stock_show_briefing")
+        )
+        if not required_ready and retry_count < 8:
+            self.run_in(lambda kw: self._restore_ui_and_license_from_cache(retry_count + 1), 8)
+            return
+
         cache_path = self._get_ui_prefs_cache_path()
         cached_prefs = self._load_typed_json(cache_path, dict, {}) or {}
         cached_helpers = cached_prefs.get("helpers") if isinstance(cached_prefs.get("helpers"), dict) else {}
@@ -219,6 +227,7 @@ class StockMonitor(hass.Hass):
                 pass
 
         self.save_ui_prefs_cache()
+        self.refresh_summary_sensor()
 
     def _on_any_pref_changed(self, entity, attribute, old, new, kwargs):
         self.save_ui_prefs_cache()
@@ -585,8 +594,8 @@ class StockMonitor(hass.Hass):
         self._schedule_morning_briefing()
 
         self.run_every(self._periodic_license_tick, "now+15", 900)
-        self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+30", 300)
-        self.run_in(lambda kw: self._restore_ui_and_license_from_cache(), 5)
+        self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+60", 300)
+        self.run_in(lambda kw: self._restore_ui_and_license_from_cache(0), 12)
         self.run_in(lambda kw: self.refresh_summary_sensor(), 6)
 
     def _has_ai_access_configured(self) -> bool:
@@ -6453,10 +6462,10 @@ class StockMonitor(hass.Hass):
     def get_market_data(self, symbol: str, usd_to_eur: float, lightweight: bool = False):
         try:
             ticker = yf.Ticker(symbol)
-            info = ticker.fast_info
-            last_price = info.get("last_price")
-            prev_close = info.get("previous_close")
-            currency = info.get("currency")
+            info = getattr(ticker, "fast_info", None) or {}
+            last_price = info.get("last_price") if hasattr(info, "get") else getattr(info, "last_price", None)
+            prev_close = info.get("previous_close") if hasattr(info, "get") else getattr(info, "previous_close", None)
+            currency = info.get("currency") if hasattr(info, "get") else getattr(info, "currency", None)
             if not currency:
                 currency = "EUR" if (symbol.endswith(".DE") or symbol.endswith("-EUR") or self._is_crypto_symbol(symbol)) else "USD"
 
