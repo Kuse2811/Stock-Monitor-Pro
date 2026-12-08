@@ -204,6 +204,7 @@ class HassRuntime:
 
                         await ws.send(json.dumps({"id": 1, "type": "subscribe_events"}))
                         self.log("HA WebSocket Event-Bridge verbunden.")
+                        self.fire_event("stock_monitor_ha_ready", {})
 
                         while not self._stop_event.is_set():
                             raw_msg = await ws.recv()
