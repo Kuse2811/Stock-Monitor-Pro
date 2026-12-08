@@ -108,19 +108,26 @@ class StockMonitor(hass.Hass):
         return prefs
 
     def save_ui_prefs_cache(self):
+        if not self._is_ha_api_ready():
+            return
         try:
             prefs = self._collect_current_ui_prefs()
-            self._atomic_write_json(self._get_ui_prefs_cache_path(), prefs)
+            if prefs.get("helpers"):
+                self._atomic_write_json(self._get_ui_prefs_cache_path(), prefs)
         except Exception as e:
             self.log(f"Konnte UI-Einstellungen nicht im Cache speichern: {e}", level="DEBUG")
 
+    def _is_ha_api_ready(self) -> bool:
+        try:
+            raw = self.get_state("input_number.stock_available_budget")
+            return raw is not None and str(raw).strip() not in ("", "None")
+        except Exception:
+            return False
+
     def _restore_ui_and_license_from_cache(self, retry_count: int = 0):
-        required_ready = (
-            self.entity_exists("input_number.stock_available_budget")
-            and self.entity_exists("input_boolean.stock_show_briefing")
-        )
-        if not required_ready and retry_count < 8:
-            self.run_in(lambda kw: self._restore_ui_and_license_from_cache(retry_count + 1), 8)
+        if not self._is_ha_api_ready():
+            if retry_count < 36:  # bis zu 6 Minuten warten, bis HA Core nach Reboot oben ist
+                self.run_in(lambda kw: self._restore_ui_and_license_from_cache(retry_count + 1), 10)
             return
 
         cache_path = self._get_ui_prefs_cache_path()
