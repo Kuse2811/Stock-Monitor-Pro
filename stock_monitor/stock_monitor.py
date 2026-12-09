@@ -564,10 +564,11 @@ class StockMonitor(hass.Hass):
 
         c_tot = sum(len(self.scanner_pool.get("core_strategy", {}).get(k, {})) for k in ("base", "dynamic", "gemini"))
         s_tot = sum(len(self.scanner_pool.get("swing_strategy", {}).get(k, {})) for k in ("base", "dynamic", "gemini"))
+        proxy_model_lbl = str(self.args.get("gemini_model") or "Server-Standard").strip()
         ai_mode_status = (
             f"aktiv ({self.gemini_model})"
             if self.gemini_api_key
-            else (f"Proxy über Lizenzserver ({self.gemini_model})" if (self.license_server_url and self.license_key) else "deaktiviert")
+            else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
             f"StockMonitor v4 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
@@ -1155,9 +1156,9 @@ class StockMonitor(hass.Hass):
 
         return ordered if ordered else [self.gemini_model]
 
-    def _get_active_gemini_model(self) -> str:
-        val = str(self.args.get("gemini_model") or self.gemini_model or "gemini-3.8-flash").strip()
-        return val or "gemini-3.8-flash"
+    def _get_proxy_model_override(self) -> str | None:
+        val = str(self.args.get("gemini_model") or "").strip()
+        return val or None
 
     def _call_gemini_api(
         self,
@@ -1167,16 +1168,16 @@ class StockMonitor(hass.Hass):
         enable_search: bool = False,
     ) -> tuple[str | None, str, bool]:
         if not self.gemini_api_key:
-            active_model = self._get_active_gemini_model()
+            override_model = self._get_proxy_model_override()
             if self.license_server_url and self.license_key:
                 try:
                     proxy_res = self.license_client.generate_ai_via_proxy(
                         prompt=prompt,
-                        model=active_model,
+                        model=override_model,
                         temperature=0.25,
                     )
                     txt_out = str(proxy_res.get("text") or "").strip()
-                    mdl_out = str(proxy_res.get("model") or active_model or "gemini-proxy")
+                    mdl_out = str(proxy_res.get("model") or override_model or "server-default")
                     if txt_out:
                         return txt_out, mdl_out, False
                     return None, mdl_out, False
@@ -1639,16 +1640,8 @@ class StockMonitor(hass.Hass):
                 "",
             )
 
-    def _classify_cash_corridor(self, cash_pct: float) -> str:
-        if cash_pct > 60.0:
-            return "Sehr hohe Liquidität (> 60 %)"
-        if cash_pct >= 40.0:
-            return "Hohe Liquidität (40–60 %)"
-        if cash_pct >= 25.0:
-            return "Mittlere Liquidität (25–40 %)"
-        if cash_pct >= 15.0:
-            return "Niedrige Liquidität (15–25 %)"
-        return "Geringe Reserve (< 15 %)"
+
+            footer = f"<small>✨ *Generiert von **{model_label}** · inkl. Web-/News-Check · {ts_str} Uhr*</small>"
 
     def generate_portfolio_morning_review(self) -> str:
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="morning_review")
@@ -3889,12 +3882,6 @@ class StockMonitor(hass.Hass):
             return True, "Beobachten"
         return False, "Beobachten"
 
-    def _news_event_fingerprint(self, ticker: str, title: str) -> str:
-        clean = re.sub(r"[^a-z0-9 ]+", " ", (title or "").lower())
-        tokens = [w for w in clean.split() if len(w) > 3 and w not in ("stock", "shares", "inc", "corp", "news", "says", "announces", "update")]
-        key = "-".join(tokens[:6]) or clean[:40]
-        return f"{ticker}:{key}"
-
     def _fetch_curated_news_digest(self, evaluated_items: dict, depot_tickers: list[str], watchlist_tickers: list[str]) -> tuple[list[dict], dict]:
         now = datetime.now()
         cutoff_ts = now.timestamp() - (48 * 3600)
@@ -6013,7 +6000,7 @@ class StockMonitor(hass.Hass):
         else:
             refresh_link = f"[🔄 Neu bewerten](#info-GEMINI_REFRESH_{ticker})"
             if not self._has_ai_access_configured():
-                lines.append("### 🤖 KI Investmentanalyse\n*Bitte `gemini_api_key` in `apps.yaml` oder Lizenzschlüssel/Server konfigurieren, um die KI-Analyse zu aktivieren.*")
+                lines.append("### 🤖 KI Investmentanalyse\n*Bitte `gemini_api_key` in `config.yaml` oder Lizenzschlüssel/Server konfigurieren, um die KI-Analyse zu aktivieren.*")
             elif ticker in self.gemini_cache:
                 lines.append(f"### 🤖 KI Investmentanalyse &nbsp; <small>{refresh_link}</small>\n{self.gemini_cache[ticker]}")
             else:
