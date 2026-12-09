@@ -921,6 +921,20 @@ class StockMonitor(hass.Hass):
     # GEMINI UNABHÄNGIGER INVESTMENTANALYST
     # ==========================================
 
+    def _get_gemini_cache_path(self) -> str:
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        return os.path.join(base_dir or "/config/scripts", "stock_monitor_gemini_cache.json")
+
+    def _load_gemini_disk_cache(self) -> dict:
+        data = self._load_typed_json(self._get_gemini_cache_path(), dict, {}) or {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_gemini_disk_cache(self, cache_obj: dict):
+        try:
+            self._atomic_write_json(self._get_gemini_cache_path(), cache_obj)
+        except Exception as e:
+            self.log(f"Gemini-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
+
     def handle_ask_gemini_event(self, event_name, data, kwargs):
         q = str((data or {}).get("question") or self.get_state("input_text.stock_gemini_prompt") or "").strip()
         if not q or q in ("unknown", "unavailable"):
@@ -1346,6 +1360,12 @@ class StockMonitor(hass.Hass):
                     self.gemini_verdict_cache[t_u] = str(d_entry["verdict"])
                 self.gemini_cache_ts[t_u] = float(d_entry.get("ts") or time.time())
 
+        if not force:
+            intel_c = self._load_ticker_intel_cache()
+            i_entry = intel_c.get(t_u) if isinstance(intel_c, dict) else None
+            if not isinstance(i_entry, dict) or i_entry.get("updated_date") != today_str:
+                self._refresh_daily_catalysts_and_news_for_portfolio({t_u: item}, force=False)
+
         if not force and t_u in self.gemini_cache:
             disk_c = self._load_gemini_disk_cache()
             d_entry = disk_c.get(t_u) if isinstance(disk_c, dict) else None
@@ -1366,10 +1386,12 @@ class StockMonitor(hass.Hass):
             self.license_client.sync_ai_usage_to_server(feature_name="ticker_second_opinion", units=1)
 
         self.gemini_inflight.add(t_u)
-        threading.Thread(target=self._run_gemini_worker, args=(t_u, item), daemon=True).start()
+        threading.Thread(target=self._run_gemini_worker, args=(t_u, item, force), daemon=True).start()
 
-    def _run_gemini_worker(self, ticker: str, item: dict):
+    def _run_gemini_worker(self, ticker: str, item: dict, force: bool = False):
         try:
+            if force:
+                self._refresh_daily_catalysts_and_news_for_portfolio({ticker: item}, force=True)
             text, verdict = self.get_gemini_second_opinion(ticker, item)
             if text:
                 now_ts = time.time()
@@ -3927,6 +3949,7 @@ class StockMonitor(hass.Hass):
             self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
             for t_p, it_p in sorted(self.last_evaluated_items.items()):
                 if it_p:
+                    self._get_feed_news_7d(t_p)
                     self._request_gemini_async(t_p, it_p, force=False)
                     time.sleep(1.0)
 
@@ -4815,7 +4838,7 @@ class StockMonitor(hass.Hass):
         has_pro_sub = self.license_client.has_active_subscription()
 
         if has_pro_sub:
-            self._refresh_daily_catalysts_for_portfolio(evaluated_items, force=False)
+            self._refresh_daily_catalysts_and_news_for_portfolio(evaluated_items, force=False)
 
         gemini_review_md = self._generate_gemini_portfolio_review(
             evaluated_items,
@@ -4913,6 +4936,7 @@ class StockMonitor(hass.Hass):
             self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
             for t_b, it_b in sorted(self.last_evaluated_items.items()):
                 if it_b:
+                    self._get_feed_news_7d(t_b)
                     self._request_gemini_async(t_b, it_b, force=False)
 
         scanner_opps = self.scanner_results.get("top_picks", [])
@@ -4959,6 +4983,86 @@ class StockMonitor(hass.Hass):
             click_url=web_app_url,
             email_message=full_briefing,
         )
+
+    def _get_feed_news_7d(self, ticker: str) -> list[dict]:
+        """Holt wichtige Nachrichten der letzten 7 Tage ohne KI (max. 1x pro Tag)."""
+        sym = str(ticker or "").strip().upper()
+        if not sym or self._is_crypto_symbol(sym):
+            return []
+
+        today_dt = datetime.now().date()
+        today_str = today_dt.strftime("%Y-%m-%d")
+        cutoff_ts = time.time() - (7 * 86400)
+
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        cache_path = os.path.join(base_dir or "/config/scripts", "stock_monitor_feed_news_7d.json")
+        cache_data = self._load_typed_json(cache_path, dict, {}) or {}
+        if not isinstance(cache_data, dict):
+            cache_data = {}
+
+        cached_entry = cache_data.get(sym)
+        if isinstance(cached_entry, dict) and cached_entry.get("date") == today_str:
+            items = cached_entry.get("items")
+            return items if isinstance(items, list) else []
+
+        news_items = []
+        try:
+            raw_news = getattr(yf.Ticker(sym), "news", None) or []
+            seen_titles = set()
+            for entry in raw_news:
+                if not isinstance(entry, dict):
+                    continue
+                content = entry.get("content") if isinstance(entry.get("content"), dict) else entry
+                title = str(content.get("title") or entry.get("title") or "").strip()
+                if not title:
+                    continue
+                t_key = title.lower()
+                if t_key in seen_titles:
+                    continue
+
+                pub_raw = content.get("pubDate") or entry.get("providerPublishTime")
+                pub_ts = None
+                pub_str = ""
+                if isinstance(pub_raw, (int, float)):
+                    pub_ts = float(pub_raw)
+                    pub_str = datetime.fromtimestamp(pub_ts).strftime("%d.%m.%Y")
+                elif isinstance(pub_raw, str) and pub_raw.strip():
+                    try:
+                        dt_p = datetime.fromisoformat(pub_raw.strip().replace("Z", "+00:00"))
+                        pub_ts = dt_p.timestamp()
+                        pub_str = dt_p.astimezone().strftime("%d.%m.%Y")
+                    except Exception:
+                        pub_str = pub_raw.strip()[:10]
+
+                if pub_ts is not None and pub_ts < cutoff_ts:
+                    continue
+
+                provider = ""
+                if isinstance(content.get("provider"), dict):
+                    provider = str(content["provider"].get("displayName") or "").strip()
+                elif entry.get("publisher"):
+                    provider = str(entry.get("publisher") or "").strip()
+
+                seen_titles.add(t_key)
+                news_items.append({
+                    "date": pub_str,
+                    "headline": title,
+                    "source": provider,
+                })
+                if len(news_items) >= 3:
+                    break
+        except Exception as e:
+            self.log(f"Feed-News (7T) Fehler für {sym}: {e}", level="DEBUG")
+            if isinstance(cached_entry, dict) and isinstance(cached_entry.get("items"), list):
+                return cached_entry["items"]
+            return []
+
+        cache_data[sym] = {
+            "date": today_str,
+            "items": news_items,
+        }
+        self._atomic_write_json(cache_path, cache_data)
+        return news_items
 
     def _on_ui_action_event(self, event_name, data, kwargs):
         act = str((data or {}).get("action") or (data or {}).get("ticker") or "").strip()
@@ -5081,8 +5185,20 @@ class StockMonitor(hass.Hass):
             if not raw_strat and self.entity_exists("input_select.stock_strategy_input"):
                 raw_strat = str(self.get_state("input_select.stock_strategy_input") or "").strip().lower()
 
-            raw_min_p = data.get("min_price") if "min_price" in (data or {}) else old_cfg.get("min_price")
-            raw_max_p = data.get("max_price") if "max_price" in (data or {}) else old_cfg.get("max_price")
+            if "min_price" in (data or {}):
+                raw_min_p = data.get("min_price")
+            elif self.entity_exists("input_number.stock_min_price_input"):
+                raw_min_p = self.get_state("input_number.stock_min_price_input")
+            else:
+                raw_min_p = old_cfg.get("min_price")
+
+            if "max_price" in (data or {}):
+                raw_max_p = data.get("max_price")
+            elif self.entity_exists("input_number.stock_max_price_input"):
+                raw_max_p = self.get_state("input_number.stock_max_price_input")
+            else:
+                raw_max_p = old_cfg.get("max_price")
+
             try:
                 min_p_val = round(float(raw_min_p), 2) if raw_min_p not in (None, "", "None", "null") and float(raw_min_p) > 0 else None
             except (ValueError, TypeError):
@@ -5158,6 +5274,10 @@ class StockMonitor(hass.Hass):
                 cur_strat = str(cfg.get("strategy", "")).strip().lower()
                 opt = "Core" if cur_strat == "core" else ("Swing" if cur_strat == "swing" else "Auto")
                 self.call_service("input_select/select_option", entity_id="input_select.stock_strategy_input", option=opt)
+            if self.entity_exists("input_number.stock_min_price_input"):
+                self.call_service("input_number/set_value", entity_id="input_number.stock_min_price_input", value=float(cfg.get("min_price") or 0.0))
+            if self.entity_exists("input_number.stock_max_price_input"):
+                self.call_service("input_number/set_value", entity_id="input_number.stock_max_price_input", value=float(cfg.get("max_price") or 0.0))
             self.log(f"Lade {ticker} in Eingabefelder zum Bearbeiten.")
 
     def handle_remove_stock(self, event_name, data, kwargs):
@@ -5329,6 +5449,7 @@ class StockMonitor(hass.Hass):
             if item is None and ticker in scanner_tickers:
                 item = self._build_on_demand_scanner_item(ticker)
             if item:
+                self._get_feed_news_7d(ticker)
                 self._prefill_add_stock_form(ticker, item.get("name", ticker), (item.get("vol_profile") or {}).get("role"))
                 self._request_gemini_async(ticker, item, force=force_gemini)
         self.refresh_summary_sensor()
@@ -5928,16 +6049,14 @@ class StockMonitor(hass.Hass):
             e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
             lines.append(f"📅 **Wichtige Termine & Katalysatoren:** Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
 
-        intel_entry = self._load_ticker_intel_cache().get(ticker.upper()) if isinstance(self._load_ticker_intel_cache(), dict) else None
-        ticker_news = (intel_entry.get("news") or []) if isinstance(intel_entry, dict) else []
-        if ticker_news:
-            news_bits = []
-            for n_it in ticker_news[:2]:
+        feed_news = self._get_feed_news_7d(ticker)
+        if feed_news:
+            n_parts = []
+            for n_it in feed_news[:3]:
                 d_n = f" ({n_it['date']})" if n_it.get("date") else ""
                 src_n = f" [{n_it['source']}]" if n_it.get("source") else ""
-                sum_n = f": {n_it['summary']}" if n_it.get("summary") else ""
-                news_bits.append(f"**{n_it['headline']}**{d_n}{src_n}{sum_n}")
-            lines.append("📰 **Relevante News:** " + " · ".join(news_bits))
+                n_parts.append(f"{n_it['headline']}{d_n}{src_n}")
+            lines.append("📰 **Relevante News (7T):** " + " · ".join(n_parts))
 
         radar = fundamentals.get("_radar") if isinstance(fundamentals.get("_radar"), dict) else {}
         if radar.get("insider_summary") or radar.get("analyst_revisions"):
@@ -6037,6 +6156,17 @@ class StockMonitor(hass.Hass):
             else self.calculate_smart_sl(price, support, atr, vol_prof)
         )
         active_sl = trailing_stop_price if trailing_stop_price is not None else smart_sl
+        cfg_cur = self.watchlist.get(ticker, {})
+        min_lim_g = cfg_cur.get("min_price")
+        max_lim_g = cfg_cur.get("max_price")
+        lim_parts = []
+        if min_lim_g is not None and float(min_lim_g) > 0:
+            lim_parts.append(f"Min: **{float(min_lim_g):.2f} €**")
+        if max_lim_g is not None and float(max_lim_g) > 0:
+            lim_parts.append(f"Max: **{float(max_lim_g):.2f} €**")
+        if lim_parts:
+            lines.append("🔔 **Manuelle Preisalarme:** " + " · ".join(lim_parts))
+
         if active_sl is not None:
             sl_label = (
                 f"ATR/Struktur-Trailing-Stopp (-{vol_prof['tsl_drop_pct']:.0f}% / {vol_prof['atr_sl_mult']}×ATR)"
@@ -7587,7 +7717,13 @@ class StockMonitor(hass.Hass):
             price = item["price"]
             day_chg = item["day_chg_pct"]
             day_badge = f"<br><small>({day_chg:+.1f}%)</small>" if day_chg is not None else ""
-            price_disp = f"**{price:.2f}€**{day_badge}"
+            mm_bits = []
+            if cfg.get("min_price") is not None and float(cfg.get("min_price")) > 0:
+                mm_bits.append(f"Min {float(cfg.get('min_price')):.2f}€")
+            if cfg.get("max_price") is not None and float(cfg.get("max_price")) > 0:
+                mm_bits.append(f"Max {float(cfg.get('max_price')):.2f}€")
+            mm_badge = f"<br><small>🔔 {' · '.join(mm_bits)}</small>" if mm_bits else ""
+            price_disp = f"**{price:.2f}€**{day_badge}{mm_badge}"
 
             strat_lbl = (item.get("vol_profile") or {}).get("role", "Core")
             atr_sl_val = self.calculate_smart_sl(price, item.get("support"), item.get("atr"), item.get("vol_profile"))
