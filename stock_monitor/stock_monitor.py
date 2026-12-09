@@ -151,16 +151,14 @@ class StockMonitor(hass.Hass):
             self.license_key = eff_key
             if getattr(self, "license_client", None) is not None:
                 self.license_client.license_key = eff_key
+                with self.license_client._lock:
+                    self.license_client.state["license_key"] = eff_key
+                    self.license_client._save_state_locked()
             if self.entity_exists("input_text.stock_license_key") and helper_key != eff_key:
                 try:
                     self.call_service("input_text/set_value", entity_id="input_text.stock_license_key", value=eff_key)
                 except Exception:
                     pass
-            try:
-                if getattr(self, "license_client", None) is not None and hasattr(self.license_client, "save_cache"):
-                    self.license_client.save_cache()
-            except Exception:
-                pass
             if getattr(self, "license_client", None) is not None:
                 self.last_license_status = self.license_client.verify_with_server(force=True)
 
@@ -235,6 +233,7 @@ class StockMonitor(hass.Hass):
 
         self.save_ui_prefs_cache()
         self.refresh_summary_sensor()
+        self.run_in(self.check_market, 2)
 
     def _on_any_pref_changed(self, entity, attribute, old, new, kwargs):
         self.save_ui_prefs_cache()
@@ -597,14 +596,14 @@ class StockMonitor(hass.Hass):
             if self.entity_exists(_pref_ent):
                 self.listen_state(self._on_any_pref_changed, _pref_ent)
 
-        self.run_every(self.scheduled_market_tick, "now+5", self.interval_sec)
+        self.run_every(self.scheduled_market_tick, "now+20", self.interval_sec)
         self.run_daily(self.run_opportunity_scanner, dt_time(2, 30, 0))
         self._schedule_morning_briefing()
 
         self.run_every(self._periodic_license_tick, "now+15", 900)
         self.run_every(lambda kw: self.save_ui_prefs_cache(), "now+60", 300)
-        self.run_in(lambda kw: self._restore_ui_and_license_from_cache(0), 12)
-        self.run_in(lambda kw: self.refresh_summary_sensor(), 6)
+        self.run_in(lambda kw: self._restore_ui_and_license_from_cache(0), 5)
+        self.run_in(lambda kw: self.refresh_summary_sensor(), 10)
 
     def _has_ai_access_configured(self) -> bool:
         return bool(self.gemini_api_key or (self.license_server_url and self.license_key))
@@ -4843,9 +4842,11 @@ class StockMonitor(hass.Hass):
         self.set_state("input_text.stock_ui_action", state="")
 
     def on_budget_changed(self, entity, attribute, old, new, kwargs):
+        self.save_ui_prefs_cache()
         self.run_in(self.check_market, 1)
 
     def on_filter_changed(self, entity, attribute, old, new, kwargs):
+        self.save_ui_prefs_cache()
         self.refresh_summary_sensor()
 
     def on_chart_period_changed(self, entity, attribute, old, new, kwargs):
