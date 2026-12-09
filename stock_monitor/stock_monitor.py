@@ -4112,10 +4112,11 @@ class StockMonitor(hass.Hass):
         prompt = (
             f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}, News ab {min_news_dt.strftime('%d.%m.%Y')}).\n"
             "Recherchiere über die Google-Suche für jede dieser Positionen:\n"
-            "1. 'catalysts': Nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren IN DEN NÄCHSTEN 30 TAGEN (von heute bis "
-            f"{max_cat_str}, keine abgelaufenen Daten, keine Kleinigkeiten), die echten Einfluss auf Kauf/Verkauf haben können "
-            "(z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) "
-            "mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n"
+            "1. 'catalysts': Nur die WICHTIGSTEN anstehenden Termine, Fristen und Katalysatoren IN DEN NÄCHSTEN 30 TAGEN "
+            f"(von heute bis {max_cat_str}, exaktes Datum YYYY-MM-DD, keine abgelaufenen Daten), die echten Einfluss auf Kurs, "
+            "Aufträge, Margen oder Risiko haben können – darunter ausdrücklich auch politische/gesetzliche Fristen "
+            "(z. B. US-Übergangsfinanzierung / Haushalts- oder Shutdown-Fristen bei Verteidigungswerten, Zölle/Exportkontrollen, "
+            "FDA-/Behördenentscheidungen, Übernahme-/Vertragsfristen sowie anstehende Quartalszahlen/Earnings).\n"
             "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
             "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
             "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
@@ -5834,6 +5835,10 @@ class StockMonitor(hass.Hass):
         macd_part = f" | **MACD:** {'🟢 Bullish' if macd_bullish else '🔴 Bearish'}" if macd_bullish is not None else ""
         lines.append(f"**Kurs:** {price:.2f} €{day_str_hdr} | **Trend:** {trend_txt}{rsi_part}{macd_part}")
 
+        if days_to_earnings is not None:
+            e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
+            lines.append(f"📊 **Earnings:** Quartalszahlen **{e_txt}** (erhöhte Volatilität einplanen).")
+
         active_cats = self._get_active_catalysts_for_ticker(ticker, days_to_earnings)
         if active_cats:
             cat_parts = []
@@ -5842,9 +5847,6 @@ class StockMonitor(hass.Hass):
                 imp_txt = f" – {c_it['impact']}" if c_it.get("impact") else ""
                 cat_parts.append(f"**{c_it['title']}**{d_txt}{imp_txt}")
             lines.append("📅 **Wichtige Termine:** " + " · ".join(cat_parts))
-        elif days_to_earnings is not None:
-            e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
-            lines.append(f"📅 **Wichtige Termine:** Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
         else:
             lines.append("📅 **Wichtige Termine:** Keine wichtigen Termine erfasst.")
 
