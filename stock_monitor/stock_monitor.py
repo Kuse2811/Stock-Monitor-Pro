@@ -252,6 +252,10 @@ class StockMonitor(hass.Hass):
         self.off_hours_interval_sec = int(self.args.get("off_hours_interval_seconds", 1800))
         self.gemini_api_key = str(self.args.get("gemini_api_key", "")).strip()
         self.gemini_model = str(self.args.get("gemini_model", "gemini-3.8-flash")).strip()
+        self.last_market_check_ts = 0.0
+        self.briefing_timer_handle = None
+        self.catalyst_precheck_handle = None
+        self.last_morning_briefing_md = self._load_last_briefing()
 
         # Lizenzserver- & Abo-Konfiguration
         self.license_server_url = str(self.args.get("license_server_url", "https://stockmonitor-licenses.duckdns.org")).strip()
@@ -1993,6 +1997,10 @@ class StockMonitor(hass.Hass):
             "thesis_alert": False,
             "rsi_low": False,
             "rsi_high": False,
+            "min_price_triggered": False,
+            "max_price_triggered": False,
+            "last_min_price": None,
+            "last_max_price": None,
             "sma_price": None,
             "cross": None,
             "stop_loss": False,
@@ -3854,6 +3862,12 @@ class StockMonitor(hass.Hass):
             except Exception:
                 pass
             self.briefing_timer_handle = None
+        if getattr(self, "catalyst_precheck_handle", None) is not None:
+            try:
+                self.cancel_timer(self.catalyst_precheck_handle)
+            except Exception:
+                pass
+            self.catalyst_precheck_handle = None
 
         raw_t = str(self.get_state("input_datetime.stock_briefing_time") or "08:05:00").strip()
         try:
@@ -3862,8 +3876,26 @@ class StockMonitor(hass.Hass):
         except Exception:
             target_t = dt_time(8, 5, 0)
 
+        base_dt = datetime.combine(datetime.now().date(), target_t)
+        pre_dt = base_dt - timedelta(minutes=10)
+        pre_t = pre_dt.time()
+
+        self.catalyst_precheck_handle = self.run_daily(self.run_daily_catalysts_precheck, pre_t)
         self.briefing_timer_handle = self.run_daily(self.send_morning_briefing, target_t)
-        self.log(f"Morgen-Briefing geplant für {target_t.strftime('%H:%M')} Uhr.")
+        self.log(f"Katalysatoren-/News-Vorlauf geplant für {pre_t.strftime('%H:%M')} Uhr; Morgen-Briefing für {target_t.strftime('%H:%M')} Uhr.")
+
+    def run_daily_catalysts_precheck(self, kwargs=None):
+        """Läuft maximal einmal täglich 10 Minuten vor dem Briefing im Hintergrund."""
+        if not self.license_client.has_active_subscription() or not self._has_ai_access_configured():
+            return
+        if not self.last_evaluated_items and self.watchlist:
+            self._execute_market_check()
+        if not self.last_evaluated_items:
+            return
+        threading.Thread(
+            target=lambda: self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False),
+            daemon=True,
+        ).start()
 
     def _extract_json_object(self, raw_txt: str) -> dict | None:
         if not raw_txt:
@@ -4194,7 +4226,10 @@ class StockMonitor(hass.Hass):
         if not self._has_ai_access_configured() or not evaluated_items:
             return
 
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_dt = datetime.now().date()
+        today_str = today_dt.strftime("%Y-%m-%d")
+        max_cat_str = (today_dt + timedelta(days=30)).strftime("%Y-%m-%d")
+        min_news_dt = today_dt - timedelta(days=7)
         intel_cache = self._load_ticker_intel_cache()
 
         valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it]
@@ -4215,24 +4250,21 @@ class StockMonitor(hass.Hass):
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts_news", units=1)
 
-        today_str = datetime.now().strftime("%Y-%m-%d")
         roster = []
-        valid_tickers = []
-        for t, it in sorted(evaluated_items.items()):
-            if not it:
-                continue
-            valid_tickers.append(t)
-            roster.append(f"- {it.get('name', t)} ({t})")
+        for t in valid_tickers:
+            it = evaluated_items.get(t)
+            roster.append(f"- {(it or {}).get('name', t)} ({t})")
         if not roster:
             return
 
         prompt = (
-            f"Heutiges Datum: {today_str}.\n"
+            f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}, News ab {min_news_dt.strftime('%d.%m.%Y')}).\n"
             "Recherchiere über die Google-Suche für jede dieser Positionen:\n"
-            "1. 'catalysts': Nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren AB HEUTE (keine abgelaufenen Daten, keine Kleinigkeiten), "
-            "die echten Einfluss auf Kauf/Verkauf haben können (z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, "
-            "Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n"
-            "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen der letzten 7 Tage (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
+            "1. 'catalysts': Nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren IN DEN NÄCHSTEN 30 TAGEN (von heute bis "
+            f"{max_cat_str}, keine abgelaufenen Daten, keine Kleinigkeiten), die echten Einfluss auf Kauf/Verkauf haben können "
+            "(z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) "
+            "mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n"
+            "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
             "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
             "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
             '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}], '
@@ -4257,7 +4289,7 @@ class StockMonitor(hass.Hass):
                 title_str = str(c.get("title") or "").strip()
                 if not title_str:
                     continue
-                if len(d_str) == 10 and d_str < today_str:
+                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
                     continue
                 clean_cats.append({
                     "date": d_str,
@@ -4271,8 +4303,18 @@ class StockMonitor(hass.Hass):
                 hl = str(n.get("headline") or "").strip()
                 if not hl:
                     continue
+                d_raw = str(n.get("date") or "").strip()
+                parsed_n_dt = None
+                for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+                    try:
+                        parsed_n_dt = datetime.strptime(d_raw[:10], fmt).date()
+                        break
+                    except ValueError:
+                        continue
+                if parsed_n_dt is not None and (parsed_n_dt < min_news_dt or parsed_n_dt > today_dt):
+                    continue
                 clean_news.append({
-                    "date": str(n.get("date") or "").strip(),
+                    "date": d_raw,
                     "headline": hl,
                     "summary": str(n.get("summary") or "").strip(),
                     "source": str(n.get("source") or "").strip(),
@@ -4287,9 +4329,10 @@ class StockMonitor(hass.Hass):
     def _get_active_catalysts_for_ticker(self, ticker: str, days_to_earnings: int | None = None) -> list[dict]:
         today_dt = datetime.now().date()
         today_str = today_dt.strftime("%Y-%m-%d")
+        max_cat_str = (today_dt + timedelta(days=30)).strftime("%Y-%m-%d")
         items = []
 
-        if days_to_earnings is not None:
+        if days_to_earnings is not None and 0 <= int(days_to_earnings) <= 30:
             e_date = (today_dt + timedelta(days=int(days_to_earnings))).strftime("%Y-%m-%d")
             e_lbl = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
             items.append({
@@ -4303,7 +4346,7 @@ class StockMonitor(hass.Hass):
         if isinstance(cached_entry, dict):
             for c in (cached_entry.get("catalysts") or []):
                 d_str = str(c.get("date") or "").strip()[:10]
-                if len(d_str) == 10 and d_str < today_str:
+                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
                     continue
                 t_str = str(c.get("title") or "").strip()
                 if t_str and not any(t_str.lower() == x["title"].lower() for x in items):
@@ -4660,13 +4703,29 @@ class StockMonitor(hass.Hass):
         has_pro_sub = self.license_client.has_active_subscription()
 
         if has_pro_sub:
-            self._refresh_daily_catalysts_and_news_for_portfolio(evaluated_items)
+            self._refresh_daily_catalysts_and_news_for_portfolio(evaluated_items, force=False)
+
+        today_str_b = datetime.now().strftime("%Y-%m-%d")
+        intel_cache_b = self._load_ticker_intel_cache()
+        briefing_news_items = []
+        for t_b in (depot_tickers + watchlist_tickers):
+            it_b = evaluated_items.get(t_b)
+            entry_b = intel_cache_b.get(t_b) if isinstance(intel_cache_b, dict) else None
+            if not it_b or not isinstance(entry_b, dict) or entry_b.get("updated_date") != today_str_b:
+                continue
+            for n_b in (entry_b.get("news") or [])[:2]:
+                if isinstance(n_b, dict) and n_b.get("headline"):
+                    briefing_news_items.append({
+                        "tickers": [t_b],
+                        "relevance": "Hoch",
+                        "title": str(n_b.get("headline") or "").strip(),
+                    })
 
         gemini_review_md = self._generate_gemini_portfolio_review(
             evaluated_items,
             depot_tickers,
             watchlist_tickers,
-            [],
+            briefing_news_items[:5],
             depot_val,
             free_cash,
             investable_budget,
@@ -4920,10 +4979,23 @@ class StockMonitor(hass.Hass):
             if not raw_strat and self.entity_exists("input_select.stock_strategy_input"):
                 raw_strat = str(self.get_state("input_select.stock_strategy_input") or "").strip().lower()
 
+            raw_min_p = data.get("min_price") if "min_price" in (data or {}) else old_cfg.get("min_price")
+            raw_max_p = data.get("max_price") if "max_price" in (data or {}) else old_cfg.get("max_price")
+            try:
+                min_p_val = round(float(raw_min_p), 2) if raw_min_p not in (None, "", "None", "null") and float(raw_min_p) > 0 else None
+            except (ValueError, TypeError):
+                min_p_val = None
+            try:
+                max_p_val = round(float(raw_max_p), 2) if raw_max_p not in (None, "", "None", "null") and float(raw_max_p) > 0 else None
+            except (ValueError, TypeError):
+                max_p_val = None
+
             new_entry = {
                 "name": name,
                 "buy_in": round(buy_in, 2) if buy_in > 0 else 0.0,
                 "shares": round(shares, 4) if shares > 0 else 0.0,
+                "min_price": min_p_val,
+                "max_price": max_p_val,
             }
 
             if raw_strat in ("core", "swing"):
@@ -7769,376 +7841,223 @@ class StockMonitor(hass.Hass):
                 )
                 if z_updated:
                     state_changed = True
-                buy_zone, sell_zone = zones["buy_1"], zones["sell_1"]
-
-                pillars = self.calculate_four_pillars(
-                    price, rsi, sma50, sma200, buy_zone, sell_zone, macd_bullish,
-                    rel_strength_30d, fundamentals, deep_fin, fair_value, mdata["fx"], weight_pct, pnl_pct, vol_prof["role"]
-                )
-                total_score = pillars["total"]
-
-                zones = dict(zones)
-                if vol_prof.get("role") == "Swing":
-                    sw_pre = self.calculate_swing_stop_and_crv(
-                        price=price,
-                        zones=zones,
-                        support=support,
-                        atr=atr,
-                        sma50=sma50,
-                        high_20d=high_20d,
-                        low_10d=mdata.get("low_10d"),
-                        setup_type="pullback",
-                        vol_prof=vol_prof,
-                    )
-                    smart_sl = sw_pre["stop_loss"]
-                    rr_ratio = sw_pre["eval_crv"]
-                else:
-                    smart_sl = self.calculate_smart_sl(price, support, atr, vol_prof)
-                    rr_ratio = self.calculate_rr_ratio(price, sell_zone, smart_sl)
-                zones["smart_sl"] = smart_sl
-
-                if buy_in > 0 and shares > 0:
-                    if t_state.get("initial_shares") is None:
-                        t_state["initial_shares"] = round(shares, 4)
-                        state_changed = True
-                    if t_state.get("entry_thesis") is None:
-                        t_state["entry_thesis"] = {
-                            "date": datetime.now().strftime("%d.%m.%Y"),
-                            "score": total_score,
-                            "role": vol_prof["role"],
-                            "rev_growth": fundamentals.get("revenue_growth"),
-                            "fair_value_base": fair_value["base"] if self._has_intrinsic_fair_value(fair_value) else None,
-                            "analyst_consensus_eur": fair_value.get("analyst_consensus_eur") if fair_value else None,
-                        }
-                        state_changed = True
-                initial_shares = float(t_state.get("initial_shares") or shares)
-                entry_thesis = t_state.get("entry_thesis")
 
                 trailing_stop_price = None
                 trailing_triggered = False
-                drawdown_pct = 0.0
-                if buy_in > 0:
-                    prev_peak = t_state.get("peak_price")
-                    current_peak = max(price, buy_in, float(prev_peak)) if prev_peak is not None else max(price, buy_in)
-                    if prev_peak is None or current_peak > float(prev_peak):
-                        t_state["peak_price"] = round(current_peak, 2)
+                if buy_in > 0 and shares > 0:
+                    peak = t_state.get("peak_price")
+                    if peak is None or price > float(peak):
+                        peak = round(price, 2)
+                        t_state["peak_price"] = peak
                         state_changed = True
 
-                    if current_peak > 0:
-                        drawdown_pct = round(((price - current_peak) / current_peak) * 100.0, 1)
-
-                    peak_gain_pct = ((current_peak - buy_in) / buy_in) * 100.0
-                    prev_floor = t_state.get("tsl_floor")
-                    if peak_gain_pct >= vol_prof["tsl_activate_pct"] or prev_floor is not None:
-                        updated_tsl = self.compute_atr_structure_tsl(
-                            price, current_peak, float(prev_floor) if prev_floor is not None else None,
-                            atr, support, vol_prof["role"]
+                    peak_f = float(peak)
+                    gain_from_buy_pct = ((peak_f - buy_in) / buy_in) * 100.0 if buy_in > 0 else 0.0
+                    act_pct = float(vol_prof.get("tsl_activate_pct", 12.0))
+                    if gain_from_buy_pct >= act_pct:
+                        prev_floor = t_state.get("tsl_floor")
+                        new_floor = self.compute_atr_structure_tsl(
+                            price=price,
+                            current_peak=peak_f,
+                            prev_floor=float(prev_floor) if prev_floor is not None else None,
+                            atr=atr,
+                            support=support,
+                            role=vol_prof.get("role", "Core"),
                         )
-                        trailing_stop_price = updated_tsl
-                        if prev_floor is None or updated_tsl > float(prev_floor):
-                            t_state["tsl_floor"] = updated_tsl
+                        if prev_floor is None or abs(new_floor - float(prev_floor)) >= 0.01:
+                            t_state["tsl_floor"] = new_floor
                             state_changed = True
-                        if price <= trailing_stop_price:
+                        trailing_stop_price = new_floor
+                        if price <= new_floor:
                             trailing_triggered = True
+
+                if vol_prof.get("role") == "Swing":
+                    sw_info = self.calculate_swing_stop_and_crv(
+                        price=price, zones=zones, support=support, atr=atr,
+                        sma50=sma50, high_20d=high_20d, low_10d=mdata.get("low_10d"),
+                        setup_type="pullback", vol_prof=vol_prof,
+                    )
+                    smart_sl = sw_info["stop_loss"]
+                    rr_ratio = sw_info["eval_crv"]
                 else:
-                    if t_state.get("peak_price") is not None or t_state.get("tsl_floor") is not None:
-                        t_state["peak_price"] = None
-                        t_state["tsl_floor"] = None
+                    smart_sl = self.calculate_smart_sl(price, support, atr, vol_prof)
+                    rr_ratio = self.calculate_rr_ratio(price, zones["sell_1"], smart_sl)
+
+                sig = self.evaluate_signal(
+                    ticker, price, buy_in, shares,
+                    float(t_state.get("initial_shares") or shares),
+                    pnl_pct, rsi, prev_rsi, sma50, sma200, sma200_slope, zones,
+                    weight_pct, trailing_stop_price, trailing_triggered,
+                    fundamentals, deep_fin, fair_value, 60, rel_strength_30d, rvol,
+                    high_20d, rr_ratio, mdata["day_chg_pct"], vol_prof, lower_hl, 0.0,
+                    support=support, atr=atr, low_10d=mdata.get("low_10d")
+                )
+                pillars = self.calculate_four_pillars(
+                    price, rsi, sma50, sma200, zones["buy_1"], zones["sell_1"],
+                    macd_bullish, rel_strength_30d, fundamentals, deep_fin,
+                    fair_value, mdata["fx"], weight_pct, pnl_pct, vol_prof.get("role", "Core")
+                )
+                sig = self.evaluate_signal(
+                    ticker, price, buy_in, shares,
+                    float(t_state.get("initial_shares") or shares),
+                    pnl_pct, rsi, prev_rsi, sma50, sma200, sma200_slope, zones,
+                    weight_pct, trailing_stop_price, trailing_triggered,
+                    fundamentals, deep_fin, fair_value, pillars["total"], rel_strength_30d, rvol,
+                    high_20d, rr_ratio, mdata["day_chg_pct"], vol_prof, lower_hl, 0.0,
+                    support=support, atr=atr, low_10d=mdata.get("low_10d")
+                )
+                if sig.get("swing_eval"):
+                    rr_ratio = sig["swing_eval"]["eval_crv"]
+
+                if sig.get("is_buy"):
+                    self.log_buy_signal_for_backtest(ticker, cfg.get("name", ticker), price, pillars["total"], vol_prof.get("role", "Core"))
+
+                if buy_in > 0 and shares > 0:
+                    s_stage = int(sig.get("sell_stage") or 0)
+                    if s_stage == 1 and not t_state.get("sell_1"):
+                        t_state["sell_1"] = True
+                        state_changed = True
+                        self.send_ha_push(f"Teilziel 1: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                    elif s_stage == 2 and not t_state.get("sell_2"):
+                        t_state["sell_2"] = True
+                        state_changed = True
+                        self.send_ha_push(f"Teilziel 2: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                    elif s_stage == 3 and not t_state.get("sell_3"):
+                        t_state["sell_3"] = True
+                        state_changed = True
+                        self.send_ha_push(f"Teilziel 3: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                    elif s_stage == 4 and not t_state.get("trailing_stop"):
+                        t_state["trailing_stop"] = True
+                        state_changed = True
+                        self.send_ha_push(f"Trailing-Stopp: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+
+                if sig.get("is_buy"):
+                    z_lvl = int(sig.get("zone_level") or 1)
+                    now_ts_b = time.time()
+                    last_b_ts = float(t_state.get("last_buy_push_ts") or 0.0)
+                    if (not t_state.get("buy") or int(t_state.get("buy_zone_level") or 0) != z_lvl) and (now_ts_b - last_b_ts) >= self.buy_cooldown_sec:
+                        t_state["buy"] = True
+                        t_state["buy_zone_level"] = z_lvl
+                        t_state["last_buy_push_ts"] = now_ts_b
+                        state_changed = True
+                        self.send_ha_push(f"Kauf-Setup: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="buy")
+                else:
+                    if t_state.get("buy"):
+                        t_state["buy"] = False
+                        t_state["buy_zone_level"] = 0
                         state_changed = True
 
-            sig = self.evaluate_signal(
-                ticker, price, buy_in, shares, initial_shares, pnl_pct, rsi, prev_rsi, sma50, sma200, sma200_slope,
-                zones, weight_pct, trailing_stop_price, trailing_triggered,
-                fundamentals, deep_fin, fair_value, total_score, rel_strength_30d,
-                rvol, high_20d, rr_ratio, mdata["day_chg_pct"], vol_prof, lower_hl, drawdown_pct,
-                support=support, atr=atr, low_10d=mdata.get("low_10d")
-            )
-            if sig.get("swing_eval"):
-                rr_ratio = sig["swing_eval"]["eval_crv"]
+                if sma50 is not None and sma200 is not None:
+                    prev_c = t_state.get("cross")
+                    if sma50 >= sma200 * (1 + self.cross_buffer) and prev_c != "golden":
+                        t_state["cross"] = "golden"
+                        state_changed = True
+                    elif sma50 < sma200 * (1 - self.cross_buffer) and prev_c != "death":
+                        t_state["cross"] = "death"
+                        state_changed = True
 
-            if sig["is_buy"]:
-                self.log_buy_signal_for_backtest(ticker, cfg["name"], price, total_score, vol_prof["role"])
-                if rvol is not None and rvol >= 1.5:
-                    sig["score"] += min(10.0, (rvol - 1.0) * 5.0)
+                action_guide = self.build_action_guide(
+                    cfg.get("name", ticker), ticker, price, mdata["day_chg_pct"], mdata["fx"],
+                    buy_in, shares, float(t_state.get("initial_shares") or shares), pnl_pct,
+                    rsi, sma50, sma200, sma200_slope, macd_bullish, perf_30d_pct, rel_strength_30d,
+                    atr, support, zones, weight_pct, total_depot_value, trailing_stop_price,
+                    trailing_triggered, rvol, days_to_earnings, fundamentals, deep_fin,
+                    fair_value, pillars, sig, rr_ratio, vol_prof, t_state.get("entry_thesis")
+                )
 
-            is_actionable = sig["is_actionable"] or (days_to_earnings is not None and days_to_earnings <= self.earnings_hint_days)
+                evaluated_items[ticker] = {
+                    "name": cfg.get("name", ticker),
+                    "price": price,
+                    "day_chg_pct": mdata["day_chg_pct"],
+                    "fx": mdata["fx"],
+                    "pnl_pct": pnl_pct,
+                    "pos_value": pos_value,
+                    "pnl_eur": pnl_eur,
+                    "weight_pct": weight_pct,
+                    "rsi": rsi,
+                    "sma50": sma50,
+                    "sma200": sma200,
+                    "sma200_slope": sma200_slope,
+                    "sma200_slope_60d": sma200_slope_60,
+                    "macd_bullish": macd_bullish,
+                    "perf_30d_pct": perf_30d_pct,
+                    "perf_90d_pct": perf_90d_pct,
+                    "perf_180d_pct": perf_180d_pct,
+                    "rel_strength_30d": rel_strength_30d,
+                    "atr": atr,
+                    "support": support,
+                    "rvol": rvol,
+                    "days_to_earnings": days_to_earnings,
+                    "fundamentals": fundamentals,
+                    "deep_fin": deep_fin,
+                    "fair_value": fair_value,
+                    "pillars": pillars,
+                    "total_score": pillars["total"],
+                    "zones": zones,
+                    "buy_zone": zones["buy_1"],
+                    "sell_zone": zones["sell_1"],
+                    "trailing_stop_price": trailing_stop_price,
+                    "trailing_triggered": trailing_triggered,
+                    "rr_ratio": rr_ratio,
+                    "vol_profile": vol_prof,
+                    "signal": sig,
+                    "is_actionable": bool(sig.get("is_actionable")),
+                    "recommendation": sig["text"],
+                    "action_guide": action_guide,
+                }
 
-            action_guide = self.build_action_guide(
-                cfg["name"], ticker, price, mdata["day_chg_pct"], mdata["fx"], buy_in, shares, initial_shares,
-                pnl_pct, rsi, sma50, sma200, sma200_slope, macd_bullish, perf_30d_pct, rel_strength_30d,
-                atr, support, zones, weight_pct, total_depot_value,
-                trailing_stop_price, trailing_triggered, rvol, days_to_earnings,
-                fundamentals, deep_fin, fair_value, pillars, sig, rr_ratio, vol_prof, entry_thesis
-            )
-
-            evaluated_items[ticker] = {
-                "name": cfg["name"],
-                "price": price,
-                "day_chg_pct": mdata["day_chg_pct"],
-                "fx": mdata["fx"],
-                "rsi": rsi,
-                "sma50": sma50,
-                "sma200": sma200,
-                "sma200_slope": sma200_slope,
-                "sma200_slope_60d": sma200_slope_60,
-                "macd_bullish": macd_bullish,
-                "perf_30d_pct": perf_30d_pct,
-                "perf_90d_pct": perf_90d_pct,
-                "perf_180d_pct": perf_180d_pct,
-                "rel_strength_30d": rel_strength_30d,
-                "atr": atr,
-                "support": support,
-                "rvol": rvol,
-                "days_to_earnings": days_to_earnings,
-                "fundamentals": fundamentals,
-                "deep_fin": deep_fin,
-                "fair_value": fair_value,
-                "pillars": pillars,
-                "total_score": total_score,
-                "zones": zones,
-                "buy_zone": buy_zone,
-                "sell_zone": sell_zone,
-                "rr_ratio": rr_ratio,
-                "vol_profile": vol_prof,
-                "pnl_pct": pnl_pct,
-                "pos_value": pos_value,
-                "pnl_eur": pnl_eur,
-                "weight_pct": weight_pct,
-                "trailing_stop_price": trailing_stop_price,
-                "trailing_triggered": trailing_triggered,
-                "signal": sig,
-                "is_actionable": is_actionable,
-                "recommendation": sig["text"],
-                "action_guide": action_guide,
-            }
-
-        protected_reserve = round(total_budget * reserve_pct, 2)
-        investable_budget = max(0.0, total_budget - protected_reserve)
-        remaining_investable = investable_budget
-        max_single_allocation = total_budget * self.max_budget_share_per_buy
-        reserve_pct_lbl = f"{reserve_pct * 100:.0f}%"
-
-        buy_candidates = sorted(
-            [(t, it) for t, it in evaluated_items.items() if it is not None and it["signal"]["is_buy"]],
-            key=lambda x: x[1]["signal"]["score"],
-            reverse=True
-        )
-
-        for ticker, item in buy_candidates:
-            is_crypto = self._is_crypto_symbol(ticker)
-            unit_lbl = "Coins" if is_crypto else "Stk."
-            price = item["price"]
-            sig_obj = item["signal"]
-            opp_cls = sig_obj.get("opp_class", "A")
-            cls_icon = "🟢" if opp_cls == "A" else "🟡"
-            why_buy = sig_obj.get("buy_reason") or sig_obj["text"]
-            weight_label = sig_obj["weight_label"]
-            capped_tranche = min(base_tranche * sig_obj["tranche_mult"], max_single_allocation)
-
-            buy_sl = (
-                float(sig_obj["swing_eval"]["stop_loss"])
-                if sig_obj.get("swing_eval")
-                else self.calculate_smart_sl(price, item.get("support"), item.get("atr"), item.get("vol_profile"))
-            )
-            sl_dist_pct = ((buy_sl - price) / price * 100.0) if price > 0 else 0.0
-
-            if total_budget <= 0:
-                item["recommendation"] = f"⛔ Aktuell kein Kauf – Grund: kein freies Budget verfügbar (0 €) [Setup wäre: {why_buy}]"
-            elif base_tranche <= 0:
-                item["recommendation"] = f"⛔ Aktuell kein Kauf – Grund: Kauftranche auf 0 € eingestellt [Setup wäre: {why_buy}]"
-            elif remaining_investable < self.min_order_eur or (remaining_investable < price and not is_crypto):
-                item["recommendation"] = f"⛔ Aktuell kein Kauf – Grund: {reserve_pct_lbl}-Cash-Reserve geschützt bzw. Budget verplant"
-            else:
-                alloc = min(remaining_investable, capped_tranche)
-                if alloc < self.min_order_eur:
-                    item["recommendation"] = f"⛔ Aktuell kein Kauf – Grund: Restbudget ({alloc:.0f} €) unter Mindestorder ({self.min_order_eur:.0f} €)"
-                    continue
-                qty = round(alloc / price, 3) if is_crypto else math.floor(alloc / price)
-                if qty <= 0 and not is_crypto:
-                    item["recommendation"] = f"⛔ Aktuell kein Kauf – Grund: Tranche ({alloc:.0f} €) reicht nicht für 1 Aktie ({price:.2f} €)"
-                else:
-                    actual_cost = round(alloc, 2) if is_crypto else round(qty * price, 2)
-                    remaining_investable = max(0.0, remaining_investable - actual_cost)
-                    qty_str = f"{qty:.3f}" if is_crypto else f"{int(qty)}"
-                    risk_eur = max(0.0, (price - buy_sl) * qty)
-                    sl_part = f"SL bei {buy_sl:.2f} € ({sl_dist_pct:+.1f} % / -{risk_eur:.0f} € Risiko)"
-                    target_part = f"Teilverkauf ab Ziel 1 ({item['sell_zone']:.2f} €)"
-                    item["recommendation"] = (
-                        f"{cls_icon} Kauf von {qty_str} {unit_lbl} bei ca. {price:.2f} € (ca. {actual_cost:,.0f} €) – "
-                        f"{sl_part} – {target_part} – Grund: {why_buy} [{weight_label}]"
-                    ).replace(",", ".")
-
-        now_ts = time.time()
-        for ticker, item in evaluated_items.items():
-            if item is None:
+        for ticker, cfg in sorted_items:
+            it_chk = evaluated_items.get(ticker)
+            if not it_chk or it_chk.get("price") is None:
                 continue
-            badges = []
-            if item["rsi"] is not None and item["rsi"] > self.rsi_warn_high:
-                vol_note = " + Vol. schwächer" if (item["rvol"] is not None and item["rvol"] < 0.85) else ""
-                badges.append(f"⚠️ RSI {item['rsi']:.0f}{vol_note}")
-            if item["rvol"] is not None and item["rvol"] >= 1.5:
-                badges.append(f"📊 Vol {item['rvol']:.1f}x")
-            if item["days_to_earnings"] is not None and item["days_to_earnings"] <= self.earnings_hint_days:
-                day_str = "Heute!" if item["days_to_earnings"] == 0 else f"in {item['days_to_earnings']}T"
-                badges.append(f"📅 Earnings {day_str}")
-            if badges:
-                item["recommendation"] = f"{item['recommendation']} [{' • '.join(badges)}]"
-
-            cfg = eff_wl[ticker]
-            buy_in = float(cfg.get("buy_in", 0) or 0)
-            shares = float(cfg.get("shares", 0) or 0)
-            cross_disp = ("🟢 Golden" if item["sma50"] >= item["sma200"] else "🔴 Death") if (item["sma50"] is not None and item["sma200"] is not None) else "-"
-
-            entity_id = f"sensor.stock_{ticker.lower().replace('-', '_').replace('.', '_')}"
-            self.set_state(
-                entity_id,
-                state=item["price"],
-                attributes={
-                    "friendly_name": f"{cfg['name']} ({ticker})",
-                    "unit_of_measurement": "€",
-                    "icon": "mdi:chart-line",
-                    "ticker": ticker,
-                    "stock_name": cfg["name"],
-                    "sector": self.get_sector(ticker),
-                    "position_role": item["vol_profile"]["role"],
-                    "volatility_profile": item["vol_profile"]["label"],
-                    "opportunity_class": item["signal"].get("opp_class", "C"),
-                    "sell_category": item["signal"].get("sell_category"),
-                    "rr_ratio": item["rr_ratio"],
-                    "total_score": item["total_score"],
-                    "score_quality": item["pillars"]["quality"],
-                    "score_valuation": item["pillars"]["valuation"],
-                    "score_momentum": item["pillars"]["momentum"],
-                    "score_risk": item["pillars"]["risk"],
-                    "fair_value_base": item["fair_value"]["base"] if self._has_intrinsic_fair_value(item["fair_value"]) else None,
-                    "fair_value_bear": item["fair_value"]["bear"] if self._has_intrinsic_fair_value(item["fair_value"]) else None,
-                    "fair_value_bull": item["fair_value"]["bull"] if self._has_intrinsic_fair_value(item["fair_value"]) else None,
-                    "fair_value_diff_pct": item["fair_value"]["diff_pct"] if self._has_intrinsic_fair_value(item["fair_value"]) else None,
-                    "analyst_consensus_eur": item["fair_value"].get("analyst_consensus_eur") if item["fair_value"] else None,
-                    "fair_value_method": item["fair_value"].get("method") if item["fair_value"] else None,
-                    "dilution_yoy_pct": item["deep_fin"].get("dilution_yoy_pct"),
-                    "fcf_eur": round(float(item["deep_fin"]["fcf"]) * item["fx"], 0) if item["deep_fin"].get("fcf") is not None else None,
-                    "buy_in": buy_in,
-                    "shares": shares,
-                    "day_change_percent": item["day_chg_pct"],
-                    "perf_30d_percent": item["perf_30d_pct"],
-                    "perf_90d_percent": item["perf_90d_pct"],
-                    "perf_180d_percent": item["perf_180d_pct"],
-                    "rel_strength_sp500": item["rel_strength_30d"],
-                    "position_value_eur": item["pos_value"],
-                    "pnl_eur": item["pnl_eur"],
-                    "pnl_percent": item["pnl_pct"],
-                    "weight_percent": item["weight_pct"],
-                    "buy_zone": item["buy_zone"],
-                    "buy_zone_2": item["zones"]["buy_2"],
-                    "buy_zone_3": item["zones"]["buy_3"],
-                    "sell_zone": item["sell_zone"],
-                    "sell_zone_2": item["zones"]["sell_2"],
-                    "sell_zone_3": item["zones"]["sell_3"],
-                    "zones_anchored_date": item["zones"].get("anchored_date"),
-                    "support_level": item["support"],
-                    "trailing_stop": item["trailing_stop_price"],
-                    "rsi_14": item["rsi"],
-                    "sma_50": item["sma50"],
-                    "sma_200": item["sma200"],
-                    "sma_200_slope_pct": item["sma200_slope"],
-                    "sma_200_slope_60d_pct": item["sma200_slope_60d"],
-                    "macd_bullish": item["macd_bullish"],
-                    "atr_14": item["atr"],
-                    "rvol_20": item["rvol"],
-                    "days_to_earnings": item["days_to_earnings"],
-                    "trend_cross": cross_disp,
-                    "recommendation": item["recommendation"],
-                    "gemini_verdict": self.gemini_verdict_cache.get(ticker, ""),
-                    "gemini_second_opinion": self.gemini_cache.get(ticker, ""),
-                    "action_guide": item["action_guide"],
-                },
-            )
-
-            sig = item["signal"]
+            cur_px = float(it_chk["price"])
+            nm_chk = it_chk.get("name") or cfg.get("name") or ticker
+            raw_min = cfg.get("min_price")
+            raw_max = cfg.get("max_price")
+            try:
+                min_lim = float(raw_min) if raw_min is not None and float(raw_min) > 0 else None
+            except (ValueError, TypeError):
+                min_lim = None
+            try:
+                max_lim = float(raw_max) if raw_max is not None and float(raw_max) > 0 else None
+            except (ValueError, TypeError):
+                max_lim = None
 
             with self._state_guard:
-                st = self.alert_state.setdefault(ticker, self._default_ticker_state())
-                if sig["is_buy"]:
-                    cur_z = sig.get("zone_level", 1)
-                    prev_z = st.get("buy_zone_level", 0)
-                    last_push = float(st.get("last_buy_push_ts", 0.0) or 0.0)
-                    cooldown_over = (now_ts - last_push) >= self.buy_cooldown_sec
-                    deeper_zone = cur_z > prev_z
-
-                    if (not st["buy"] and cooldown_over) or deeper_zone:
-                        self.send_ha_push(
-                            f"KAUFCHANCE {sig.get('opp_class', 'A')}: {cfg['name']}",
-                            f"{cfg['name']} ({ticker}) bei {item['price']:.2f} € | {sig['text']} (Score {item['total_score']}/100, CRV {item['rr_ratio']:.1f}:1).",
-                            category="buy",
-                        )
-                        st["buy"] = True
-                        st["buy_zone_level"] = cur_z
-                        st["last_buy_push_ts"] = now_ts
-                        state_changed = True
-                else:
-                    if st["buy"]:
-                        st["buy"] = False
-                        st["buy_zone_level"] = 0
-                        state_changed = True
-
-                if sig.get("sell_category") == "critical":
-                    if not st["thesis_alert"]:
-                        self.send_ha_push(
-                            f"🚨 KRITISCHER VERKAUF PRÜFEN: {cfg['name']}",
-                            f"{cfg['name']} ({ticker}): {sig['text']}. Ausstieg manuell bewerten; keine automatische Order.",
-                            category="sell",
-                        )
-                        st["thesis_alert"] = True
-                        state_changed = True
-                elif sig.get("sell_category") in ("reduce", "review"):
-                    if not st["thesis_alert"]:
-                        self.send_ha_push(
-                            f"🟠 FUNDAMENTALE PRÜFUNG: {cfg['name']}",
-                            f"{cfg['name']} ({ticker}): {sig['text']}. Nachkäufe pausieren und Investmentthese prüfen; kein automatischer Verkauf.",
-                            category="sell",
-                        )
-                        st["thesis_alert"] = True
-                        state_changed = True
-                elif st["thesis_alert"]:
-                    st["thesis_alert"] = False
+                st_p = self.alert_state.setdefault(ticker, self._default_ticker_state())
+                if st_p.get("last_min_price") != min_lim:
+                    st_p["min_price_triggered"] = False
+                    st_p["last_min_price"] = min_lim
+                    state_changed = True
+                if st_p.get("last_max_price") != max_lim:
+                    st_p["max_price_triggered"] = False
+                    st_p["last_max_price"] = max_lim
                     state_changed = True
 
-                if item["trailing_triggered"] and not st["trailing_stop"]:
-                    self.send_ha_push(
-                        f"🛡️ TRAILING-STOPP: {cfg['name']}",
-                        f"{cfg['name']} ({ticker}) unter Ratchet-Stopp ({item['trailing_stop_price']:.2f} €) -> {item['price']:.2f} €.",
-                        category="sell",
-                    )
-                    st["trailing_stop"] = True
-                    state_changed = True
-                elif not item["trailing_triggered"] and st["trailing_stop"]:
-                    st["trailing_stop"] = False
-                    state_changed = True
-
-                stage = sig.get("sell_stage", 0)
-                if sig.get("sell_category") == "strategic" and stage in (1, 2, 3):
-                    flag_key = f"sell_{stage}"
-                    if not st[flag_key]:
+                if min_lim is not None:
+                    if cur_px <= min_lim and not st_p.get("min_price_triggered"):
+                        st_p["min_price_triggered"] = True
+                        state_changed = True
                         self.send_ha_push(
-                            f"💰 TEILGEWINNMITNAHME ZIEL {stage}: {cfg['name']}",
-                            f"{cfg['name']} ({ticker}) bei {item['price']:.2f} € | {sig['text']}.",
+                            f"Preisalarm Untergrenze: {nm_chk} ({ticker})",
+                            f"Kurs {cur_px:.2f} € hat dein gesetztes Minimum von {min_lim:.2f} € erreicht/unterschritten.",
                             category="sell",
                         )
-                        st[flag_key] = True
+                    elif cur_px > min_lim and st_p.get("min_price_triggered"):
+                        st_p["min_price_triggered"] = False
                         state_changed = True
 
-                if item["sma50"] is not None and item["sma200"] is not None:
-                    prev_c = st["cross"]
-                    new_c = "golden" if item["sma50"] >= item["sma200"] else "death"
-                    if prev_c is None:
-                        st["cross"] = new_c
+                if max_lim is not None:
+                    if cur_px >= max_lim and not st_p.get("max_price_triggered"):
+                        st_p["max_price_triggered"] = True
                         state_changed = True
-                    elif prev_c == "death" and item["sma50"] > item["sma200"] * (1 + self.cross_buffer):
-                        st["cross"] = "golden"
-                        state_changed = True
-                    elif prev_c == "golden" and item["sma50"] < item["sma200"] * (1 - self.cross_buffer):
-                        st["cross"] = "death"
+                        self.send_ha_push(
+                            f"Preisalarm Obergrenze: {nm_chk} ({ticker})",
+                            f"Kurs {cur_px:.2f} € hat dein gesetztes Maximum von {max_lim:.2f} € erreicht/überschritten.",
+                            category="sell",
+                        )
+                    elif cur_px < max_lim and st_p.get("max_price_triggered"):
+                        st_p["max_price_triggered"] = False
                         state_changed = True
 
         now_str = datetime.now().strftime("%H:%M")
