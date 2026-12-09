@@ -1405,7 +1405,11 @@ class StockMonitor(hass.Hass):
             if not acquired:
                 return
             if force:
-                self._refresh_daily_catalysts_and_news_for_portfolio({ticker: item}, force=True)
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                intel_c = self._load_ticker_intel_cache()
+                i_entry = intel_c.get(ticker) if isinstance(intel_c, dict) else None
+                if not isinstance(i_entry, dict) or i_entry.get("updated_date") != today_str:
+                    self._refresh_daily_catalysts_and_news_for_portfolio({ticker: item}, force=False)
             text, verdict = self.get_gemini_second_opinion(ticker, item)
             if text and not text.startswith("⚠️"):
                 now_ts = time.time()
@@ -3960,7 +3964,7 @@ class StockMonitor(hass.Hass):
             return
 
         def _bg_precheck():
-            self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
+            self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False)
             for t_p, it_p in sorted(self.last_evaluated_items.items()):
                 if it_p:
                     self._get_feed_news_7d(t_p)
@@ -3968,83 +3972,6 @@ class StockMonitor(hass.Hass):
                     time.sleep(1.0)
 
         threading.Thread(target=_bg_precheck, daemon=True).start()
-
-    def _refresh_daily_catalysts_for_portfolio(self, evaluated_items: dict, force: bool = False):
-        if not self._has_ai_access_configured() or not evaluated_items:
-            return
-
-        today_dt = datetime.now().date()
-        today_str = today_dt.strftime("%Y-%m-%d")
-        max_cat_str = (today_dt + timedelta(days=30)).strftime("%Y-%m-%d")
-        intel_cache = self._load_ticker_intel_cache()
-
-        valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it]
-        if not valid_tickers:
-            return
-
-        if not force and isinstance(intel_cache, dict):
-            already_today = all(
-                isinstance(intel_cache.get(t), dict) and intel_cache[t].get("updated_date") == today_str
-                for t in valid_tickers
-            )
-            if already_today:
-                return
-
-        allowed_ai, _ = self.license_client.consume_ai_quota(units=1, feature_name="daily_catalysts")
-        if not allowed_ai:
-            return
-        if self.gemini_api_key:
-            self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts", units=1)
-
-        roster = []
-        for t in valid_tickers:
-            it = evaluated_items.get(t)
-            roster.append(f"- {(it or {}).get('name', t)} ({t})")
-        if not roster:
-            return
-
-        prompt = (
-            f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}).\n"
-            "Recherchiere über die Google-Suche für jede dieser Positionen nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren "
-            f"IN DEN NÄCHSTEN 30 TAGEN (von heute bis {max_cat_str}, keine abgelaufenen Daten, keine Kleinigkeiten), "
-            "die echten Einfluss auf Kauf/Verkauf haben können "
-            "(z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) "
-            "mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n\n"
-            "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
-            "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
-            '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}]}}}'
-        )
-        raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
-        parsed = self._extract_json_object(raw_txt) if raw_txt else None
-        tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
-        if not isinstance(tickers_obj, dict):
-            return
-
-        intel_cache = self._load_ticker_intel_cache()
-        for tk, payload in tickers_obj.items():
-            tk_u = str(tk or "").strip().upper()
-            if tk_u not in valid_tickers or not isinstance(payload, dict):
-                continue
-            clean_cats = []
-            for c in (payload.get("catalysts") or []):
-                if not isinstance(c, dict):
-                    continue
-                d_str = str(c.get("date") or "").strip()[:10]
-                title_str = str(c.get("title") or "").strip()
-                if not title_str:
-                    continue
-                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
-                    continue
-                clean_cats.append({
-                    "date": d_str,
-                    "title": title_str,
-                    "impact": str(c.get("impact") or "").strip(),
-                })
-            intel_cache[tk_u] = {
-                "updated_date": today_str,
-                "catalysts": clean_cats[:3],
-            }
-        self._save_ticker_intel_cache(intel_cache)
 
     def _extract_json_object(self, raw_txt: str) -> dict | None:
         if not raw_txt:
@@ -4720,7 +4647,7 @@ class StockMonitor(hass.Hass):
             self._execute_market_check()
 
         if self.license_client.has_active_subscription() and self._has_ai_access_configured() and self.last_evaluated_items:
-            self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
+            self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False)
             for t_b, it_b in sorted(self.last_evaluated_items.items()):
                 if it_b:
                     self._get_feed_news_7d(t_b)
