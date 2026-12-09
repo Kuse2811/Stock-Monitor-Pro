@@ -1206,23 +1206,30 @@ class StockMonitor(hass.Hass):
         if not self.gemini_api_key:
             override_model = self._get_proxy_model_override()
             if self.license_server_url and self.license_key:
-                try:
-                    proxy_res = self.license_client.generate_ai_via_proxy(
-                        prompt=prompt,
-                        model=override_model,
-                        temperature=0.25,
-                    )
-                    txt_out = str(proxy_res.get("text") or "").strip()
-                    mdl_out = str(proxy_res.get("model") or override_model or "server-default")
-                    if txt_out:
-                        return txt_out, mdl_out, False
-                    return None, mdl_out, False
-                except urllib.error.HTTPError as he:
-                    self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
-                    return None, f"Proxy HTTP {he.code}", False
-                except Exception as e:
-                    self.log(f"Lizenzserver KI-Proxy Fehler: {e}", level="WARNING")
-                    return None, "Proxy-Fehler", False
+                for retry_idx in range(3):
+                    try:
+                        proxy_res = self.license_client.generate_ai_via_proxy(
+                            prompt=prompt,
+                            model=override_model,
+                            temperature=0.25,
+                        )
+                        txt_out = str(proxy_res.get("text") or "").strip()
+                        mdl_out = str(proxy_res.get("model") or override_model or "server-default")
+                        if txt_out:
+                            return txt_out, mdl_out, False
+                        return None, mdl_out, False
+                    except urllib.error.HTTPError as he:
+                        if he.code in (502, 503, 504, 429) and retry_idx < 2:
+                            time.sleep(1.5 * (retry_idx + 1))
+                            continue
+                        self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
+                        return None, f"Proxy HTTP {he.code}", False
+                    except Exception as e:
+                        if retry_idx < 2:
+                            time.sleep(1.5 * (retry_idx + 1))
+                            continue
+                        self.log(f"Lizenzserver KI-Proxy Fehler: {e}", level="WARNING")
+                        return None, "Proxy-Fehler", False
             return None, "Kein KI-Zugang", False
 
         valid_models = self._discover_gemini_models()
@@ -1351,6 +1358,9 @@ class StockMonitor(hass.Hass):
             return
         today_str = datetime.now().strftime("%Y-%m-%d")
 
+        if not hasattr(self, "_gemini_sem"):
+            self._gemini_sem = threading.BoundedSemaphore(2)
+
         if t_u not in self.gemini_cache:
             disk_c = self._load_gemini_disk_cache()
             d_entry = disk_c.get(t_u) if isinstance(disk_c, dict) else None
@@ -1389,11 +1399,15 @@ class StockMonitor(hass.Hass):
         threading.Thread(target=self._run_gemini_worker, args=(t_u, item, force), daemon=True).start()
 
     def _run_gemini_worker(self, ticker: str, item: dict, force: bool = False):
+        sem = getattr(self, "_gemini_sem", None)
+        acquired = sem.acquire(timeout=60) if sem is not None else True
         try:
+            if not acquired:
+                return
             if force:
                 self._refresh_daily_catalysts_and_news_for_portfolio({ticker: item}, force=True)
             text, verdict = self.get_gemini_second_opinion(ticker, item)
-            if text:
+            if text and not text.startswith("⚠️"):
                 now_ts = time.time()
                 today_str = datetime.now().strftime("%Y-%m-%d")
                 self.gemini_cache[ticker] = text
@@ -1413,6 +1427,8 @@ class StockMonitor(hass.Hass):
         except Exception as e:
             self.log(f"Gemini-Worker-Fehler ({ticker}): {e}", level="WARNING")
         finally:
+            if acquired and sem is not None:
+                sem.release()
             self.gemini_inflight.discard(ticker)
 
     def _compute_ticker_depot_context(self, ticker: str, item: dict) -> dict:
@@ -1656,14 +1672,15 @@ class StockMonitor(hass.Hass):
         else:
             footer = f"<small>✨ *Generiert von **{used_model}** · inkl. Web-/News-Check · {ts_str} Uhr*</small>"
 
-        try:
-            cleaned = raw_txt.strip()
-            start_idx = cleaned.find("{")
-            end_idx = cleaned.rfind("}")
-            if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-                cleaned = cleaned[start_idx : end_idx + 1]
-            parsed = json.loads(cleaned, strict=False)
+        parsed = self._parse_gemini_json_resilient(raw_txt)
+        if not parsed:
+            self.log(f"Gemini JSON-Parse-Fehler ({ticker}): Antwort nicht als JSON verwertbar", level="WARNING")
+            return (
+                f"⚠️ *Die KI-Antwort war unvollständig oder nicht als gültiges JSON formatiert – bitte kurz auf **Neu bewerten** klicken.*\n\n{footer}",
+                "",
+            )
 
+        try:
             verdict = str(parsed.get("verdict", "WATCH")).upper().strip()
             v_icons = {
                 "BUY": "🟢 BUY (Neueinstieg prüfen)",
@@ -1722,14 +1739,11 @@ class StockMonitor(hass.Hass):
             ]
             return "\n".join(md_lines), verdict
         except Exception as e:
-            self.log(f"Gemini JSON-Parse-Fehler ({ticker}): {e}", level="WARNING")
+            self.log(f"Gemini Formatierungsfehler ({ticker}): {e}", level="WARNING")
             return (
                 f"⚠️ *Die KI-Antwort war unvollständig oder nicht als gültiges JSON formatiert – bitte kurz auf **Neu bewerten** klicken.*\n\n{footer}",
                 "",
             )
-
-
-            footer = f"<small>✨ *Generiert von **{model_label}** · inkl. Web-/News-Check · {ts_str} Uhr*</small>"
 
     def generate_portfolio_morning_review(self) -> str:
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="morning_review")
@@ -4046,303 +4060,6 @@ class StockMonitor(hass.Hass):
         except Exception:
             return None
 
-    def _is_relevant_news_headline(self, title: str, is_crypto: bool = False) -> tuple[bool, str]:
-        t = (title or "").strip()
-        tl = t.lower()
-        if not t or len(t) < 12:
-            return False, "Beobachten"
-
-        noise_terms = (
-            "why is ", "why did ", "stock is moving", "shares are trading",
-            "premarket movers", "midday movers", "after-hours movers",
-            "price prediction", "technical analysis:", "daily wrap",
-            "what's going on with", "here's why", "stock price today",
-        )
-        if any(n in tl for n in noise_terms):
-            return False, "Beobachten"
-
-        very_high_terms = (
-            "earnings beat", "earnings miss", "quarterly results", "guidance raised", "guidance cut",
-            "sec filing", "form 8-k", "10-k", "10-q", "offering", "dilution", "capital raise",
-            "contract awarded", "pentagon contract", "dod contract", "quartalszahlen", "kapitalerhöhung",
-            "großauftrag", "fda approved", "fda approval", "zulassung erteilt",
-        )
-        high_terms = (
-            "earnings", "guidance", "outlook", "contract", "award", "order", "backlog",
-            "fda", "phase 2", "phase 3", "trial", "acquisition", "merger", "partnership",
-            "joint venture", "launch", "patent", "etf", "inflow", "outflow", "regulation",
-            "upgrade", "downgrade", "price target", "übernahme", "partnerschaft",
-        )
-        if any(k in tl for k in very_high_terms):
-            return True, "Sehr hoch"
-        if any(k in tl for k in high_terms):
-            return True, "Hoch"
-        if not is_crypto and any(k in tl for k in ("analyst", "rating", "initiates", "reiterates", "pentagon", "initiative")):
-            return True, "Beobachten"
-        return False, "Beobachten"
-
-    def _fetch_curated_news_digest(self, evaluated_items: dict, depot_tickers: list[str], watchlist_tickers: list[str]) -> tuple[list[dict], dict]:
-        now = datetime.now()
-        cutoff_ts = now.timestamp() - (48 * 3600)
-        seen_store = self.alert_state.setdefault("_news_seen", {})
-        for k in list(seen_store.keys()):
-            ts_old = float(seen_store[k].get("ts", 0) or 0) if isinstance(seen_store[k], dict) else 0.0
-            if now.timestamp() - ts_old > 7 * 86400:
-                del seen_store[k]
-
-        source_status = {
-            "feed": "erfolgreich",
-            "gemini_search": "nicht ausgeführt",
-            "source_check": "erfolgreich",
-        }
-
-        priority_tickers = list(
-            dict.fromkeys(
-                depot_tickers + [t for t in watchlist_tickers if (evaluated_items.get(t) or {}).get("signal", {}).get("is_buy")]
-            )
-        )
-        raw_entries = []
-        feed_errors = 0
-
-        for ticker in priority_tickers[:14]:
-            item = evaluated_items.get(ticker)
-            if not item:
-                continue
-            is_crypto = self._is_crypto_symbol(ticker)
-            prio_grp = "Depot" if ticker in depot_tickers else "Watchlist"
-            sig_item = item.get("signal") or {}
-            try:
-                t_obj = yf.Ticker(ticker)
-                raw_news = getattr(t_obj, "news", None) or []
-            except Exception as e:
-                feed_errors += 1
-                self.log(f"News-Feed-Fehler für {ticker}: {e}", level="DEBUG")
-                continue
-
-            for entry in raw_news[:6]:
-                content = entry.get("content") if isinstance(entry.get("content"), dict) else entry
-                title = str(content.get("title") or entry.get("title") or "").strip()
-                pub_raw = content.get("pubDate") or entry.get("providerPublishTime")
-                pub_ts = None
-                pub_str = "aktuell"
-                if isinstance(pub_raw, (int, float)):
-                    pub_ts = float(pub_raw)
-                    pub_str = datetime.fromtimestamp(pub_ts).strftime("%d.%m. %H:%M")
-                elif isinstance(pub_raw, str):
-                    try:
-                        dt_p = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
-                        pub_ts = dt_p.timestamp()
-                        pub_str = dt_p.astimezone().strftime("%d.%m. %H:%M")
-                    except Exception:
-                        pub_str = pub_raw[:16]
-
-                if pub_ts is not None and pub_ts < cutoff_ts:
-                    continue
-
-                keep, rel_lbl = self._is_relevant_news_headline(title, is_crypto=is_crypto)
-                if not keep:
-                    continue
-
-                provider = ""
-                if isinstance(content.get("provider"), dict):
-                    provider = str(content["provider"].get("displayName") or "")
-                elif entry.get("publisher"):
-                    provider = str(entry.get("publisher") or "")
-                provider = provider or "Yahoo Finance"
-
-                url = ""
-                if isinstance(content.get("canonicalUrl"), dict):
-                    url = str(content["canonicalUrl"].get("url") or "")
-                elif isinstance(content.get("clickThroughUrl"), dict):
-                    url = str(content["clickThroughUrl"].get("url") or "")
-                else:
-                    url = str(entry.get("link") or content.get("url") or "")
-                if not url.startswith("http"):
-                    source_status["source_check"] = "teilweise (ohne Direkt-URL)"
-                    continue
-
-                raw_entries.append({
-                    "ticker": ticker,
-                    "name": item["name"],
-                    "prio_grp": prio_grp,
-                    "relevance": rel_lbl,
-                    "title": title,
-                    "impact": "",
-                    "source": provider,
-                    "published": pub_str,
-                    "url": url,
-                    "veto_reason": sig_item.get("veto_reason"),
-                    "score": item["pillars"]["total"],
-                    "is_buy": bool(sig_item.get("is_buy")),
-                    "rec": item["recommendation"],
-                })
-
-        if feed_errors > 0 and not raw_entries:
-            source_status["feed"] = "fehlgeschlagen"
-        elif feed_errors > 0:
-            source_status["feed"] = "teilweise"
-
-        if self._has_ai_access_configured() and priority_tickers:
-            source_status["gemini_search"] = "fehlgeschlagen"
-            roster_lines = []
-            for t in priority_tickers[:10]:
-                it = evaluated_items.get(t)
-                if not it:
-                    continue
-                sig_it = it.get("signal") or {}
-                roster_lines.append(
-                    f"- {it['name']} ({t}) [{'Depot' if t in depot_tickers else 'Watchlist'}]: "
-                    f"Kurs {it['price']:.2f}€, Score {it['pillars']['total']}/100, "
-                    f"Status: {it['recommendation']}, Sperrgrund: {sig_it.get('veto_reason') or 'keins'}"
-                )
-            feed_lines = [
-                f"- [{c['ticker']}] {c['title']} ({c['source']}, {c['published']}, URL: {c['url']})"
-                for c in raw_entries[:10]
-            ]
-            prompt = (
-                f"Datum/Zeit: {now.strftime('%d.%m.%Y %H:%M')} Uhr.\n"
-                "Recherchiere über die Google-Suche ausschließlich verifizierte Nachrichten der letzten 24–48 Stunden "
-                "für diese Positionen. Ignoriere belanglose tägliche Kurskommentare!\n"
-                "Relevanzstufen streng anwenden:\n"
-                "- 'Sehr hoch': Bestätigte Kapitalmaßnahme, bestätigter Großauftrag, Earnings-Überraschung, FDA-Entscheidung oder vergleichbares Ereignis.\n"
-                "- 'Hoch': Relevante neue Entwicklung mit plausibler Auswirkung.\n"
-                "- 'Beobachten': Spekulation, noch unbestätigte Initiative/Ankündigung, Analystenmeinung oder Marktkommentar.\n\n"
-                "POSITIONEN:\n" + "\n".join(roster_lines) + "\n\n"
-                "BEREITS GEFUNDENE FEED-MELDUNGEN:\n" + ("\n".join(feed_lines) if feed_lines else "- keine -") + "\n\n"
-                "Antworte AUSSCHLIESSLICH als gültiges JSON-Objekt:\n"
-                '{"items": [{"ticker": "TICKER", "relevance": "Sehr hoch|Hoch|Beobachten", "title": "Prägnante Schlagzeile", '
-                '"impact": "1-2 Sätze sachliche Einordnung (Fakt vs. Spekulation/mögliche Auswirkung)", '
-                '"source": "Quelle", "published": "TT.MM. HH:MM oder Datum", "url": "https://..."}]}\n'
-                "Regeln: Maximal 5 Einträge. Nur echte http(s)-URLs aus seriösen Quellen (SEC, Unternehmensmeldung, Reuters, Bloomberg, Yahoo Finance). "
-                "Keine erfundenen URLs oder Meldungen."
-            )
-            try:
-                raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
-                parsed = self._extract_json_object(raw_txt) if raw_txt else None
-                if parsed and isinstance(parsed.get("items"), list):
-                    valid_tickers = set(priority_tickers)
-                    gem_entries = []
-                    for entry in parsed["items"][:5]:
-                        tk = str(entry.get("ticker") or "").strip().upper()
-                        url = str(entry.get("url") or "").strip()
-                        title = str(entry.get("title") or "").strip()
-                        if tk not in valid_tickers or not url.startswith("http") or not title:
-                            if tk in valid_tickers and title:
-                                source_status["source_check"] = "teilweise (Link ungeprüft)"
-                            continue
-                        it = evaluated_items[tk]
-                        sig_it = it.get("signal") or {}
-                        rel_val = str(entry.get("relevance") or "Beobachten").strip()
-                        if rel_val not in ("Sehr hoch", "Hoch", "Beobachten"):
-                            rel_val = "Beobachten"
-                        gem_entries.append({
-                            "ticker": tk,
-                            "name": it["name"],
-                            "prio_grp": "Depot" if tk in depot_tickers else "Watchlist",
-                            "relevance": rel_val,
-                            "title": title,
-                            "impact": str(entry.get("impact") or "").strip(),
-                            "source": str(entry.get("source") or "Finanzmedien").strip(),
-                            "published": str(entry.get("published") or now.strftime("%d.%m.")).strip(),
-                            "url": url,
-                            "veto_reason": sig_it.get("veto_reason"),
-                            "score": it["pillars"]["total"],
-                            "is_buy": bool(sig_it.get("is_buy")),
-                            "rec": it["recommendation"],
-                        })
-                    if gem_entries:
-                        raw_entries = gem_entries
-                        source_status["gemini_search"] = "erfolgreich"
-                else:
-                    source_status["gemini_search"] = "fehlgeschlagen"
-            except Exception as e:
-                self.log(f"Gemini News-Recherche fehlgeschlagen: {e}", level="WARNING")
-                source_status["gemini_search"] = "fehlgeschlagen"
-
-        rel_rank = {"Sehr hoch": 0, "Hoch": 1, "Beobachten": 2}
-        grouped_map: dict[str, dict] = {}
-        for e in raw_entries:
-            norm_title = re.sub(r"[^a-z0-9 ]+", " ", e["title"].lower()).strip()
-            toks = [w for w in norm_title.split() if len(w) > 3]
-            topic_key = "-".join(toks[:7]) or norm_title[:45]
-            if topic_key not in grouped_map:
-                grouped_map[topic_key] = {
-                    "topic_key": topic_key,
-                    "tickers": [e["ticker"]],
-                    "names": [e["name"]],
-                    "prio_grp": e["prio_grp"],
-                    "relevance": e["relevance"],
-                    "title": e["title"],
-                    "impact": e.get("impact") or "",
-                    "source": e["source"],
-                    "published": e["published"],
-                    "url": e["url"],
-                    "blockers": [
-                        (e["ticker"], e["veto_reason"], e["score"])
-                        for _ in [0]
-                        if (e.get("veto_reason") or e["score"] < 45)
-                    ],
-                    "scores": [(e["ticker"], e["score"])],
-                    "is_buy": e.get("is_buy", False),
-                }
-            else:
-                g = grouped_map[topic_key]
-                if e["ticker"] not in g["tickers"]:
-                    g["tickers"].append(e["ticker"])
-                    g["names"].append(e["name"])
-                if e["prio_grp"] == "Depot":
-                    g["prio_grp"] = "Depot"
-                if rel_rank.get(e["relevance"], 2) < rel_rank.get(g["relevance"], 2):
-                    g["relevance"] = e["relevance"]
-                if not g["impact"] and e.get("impact"):
-                    g["impact"] = e["impact"]
-                b_tuple = (e["ticker"], e["veto_reason"], e["score"])
-                if (e.get("veto_reason") or e["score"] < 45) and b_tuple not in g["blockers"]:
-                    g["blockers"].append(b_tuple)
-                g["scores"].append((e["ticker"], e["score"]))
-
-        prio_rank = {"Depot": 0, "Watchlist": 1}
-        ordered_groups = sorted(
-            grouped_map.values(),
-            key=lambda x: (prio_rank.get(x["prio_grp"], 2), rel_rank.get(x["relevance"], 2)),
-        )
-        selected = []
-        for g in ordered_groups:
-            if len(selected) >= 5:
-                break
-            fp = f"{','.join(sorted(g['tickers']))}:{g['topic_key']}"
-            prev_seen = seen_store.get(fp)
-            is_update = False
-            if isinstance(prev_seen, dict):
-                old_title = str(prev_seen.get("title") or "")
-                old_rel = str(prev_seen.get("relevance") or "")
-                if old_title.lower() == g["title"].lower() and old_rel == g["relevance"]:
-                    continue
-                is_update = True
-
-            if g["blockers"]:
-                b_parts = []
-                for tk, vr, sc in g["blockers"]:
-                    vr_l = str(vr or "").lower()
-                    is_fund_veto = any(k in vr_l for k in ("verwässerung", "runway", "verschuldung", "einbruch", "rückgang", "dcf-aufschlag"))
-                    if is_fund_veto:
-                        b_parts.append(f"{tk}: Fundamentales Veto ({vr})")
-                    else:
-                        b_parts.append(f"{tk}: Score-Sperre (Score {sc} < 45 – Nachkauf gesperrt, kein auto. Verkauf)")
-                sm_sync = " · ".join(b_parts)
-            elif g["is_buy"]:
-                sm_sync = "Regelwerk-Kaufsignal aktiv – News auf These-Bestätigung prüfen"
-            else:
-                sc_txt = ", ".join(f"{tk} Score {sc}" for tk, sc in g["scores"])
-                sm_sync = f"{sc_txt} – kein automatisches Kaufsignal"
-
-            g["is_update"] = is_update
-            g["sm_sync"] = sm_sync
-            selected.append(g)
-            seen_store[fp] = {"ts": now.timestamp(), "title": g["title"], "relevance": g["relevance"]}
-
-        return selected, source_status
-
     def _get_ticker_intel_cache_path(self) -> str:
         base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
         return os.path.join(base_dir or "/config/scripts", "stock_monitor_ticker_intel.json")
@@ -4492,6 +4209,86 @@ class StockMonitor(hass.Hass):
                     })
         items.sort(key=lambda x: x.get("date") or "9999-12-31")
         return items
+
+    def _parse_gemini_json_resilient(self, raw_txt: str) -> dict | None:
+        if not raw_txt:
+            return None
+
+        txt = str(raw_txt).strip()
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+
+        start_idx = txt.find("{")
+        if start_idx == -1:
+            return None
+        candidate = txt[start_idx:].strip()
+
+        end_idx = candidate.rfind("}")
+        if end_idx != -1:
+            try:
+                parsed = json.loads(candidate[: end_idx + 1], strict=False)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+
+        # Falls abgeschnitten: offenes Anführungszeichen am Ende schließen und fehlende '}' ergänzen
+        fixed = candidate
+        in_string = False
+        escape_next = False
+        open_braces = 0
+
+        for ch in fixed:
+            if escape_next:
+                escape_next = False
+                continue
+            if ch == "\\":
+                escape_next = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if not in_string:
+                if ch == "{":
+                    open_braces += 1
+                elif ch == "}":
+                    open_braces = max(0, open_braces - 1)
+
+        if in_string:
+            fixed += '"'
+
+        # Falls nach einem unvollständigen Schlüssel/Doppelpunkt abgeschnitten wurde
+        fixed = re.sub(r",\s*\"[^\"]*\"\s*:\s*$", "", fixed)
+        fixed = re.sub(r",\s*\"[^\"]*\"\s*$", "", fixed)
+        fixed = re.sub(r",\s*$", "", fixed)
+
+        # Geschweifte Klammern neu zählen und fehlende '}' anhängen
+        in_string = False
+        escape_next = False
+        open_braces = 0
+        for ch in fixed:
+            if escape_next:
+                escape_next = False
+                continue
+            if ch == "\\":
+                escape_next = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+            elif not in_string:
+                if ch == "{":
+                    open_braces += 1
+                elif ch == "}":
+                    open_braces = max(0, open_braces - 1)
+
+        if open_braces > 0:
+            fixed += "}" * open_braces
+
+        try:
+            parsed = json.loads(fixed, strict=False)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
 
     def _generate_gemini_portfolio_review(
         self,
