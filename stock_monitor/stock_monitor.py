@@ -4232,12 +4232,9 @@ class StockMonitor(hass.Hass):
             except Exception:
                 pass
 
-        # Falls abgeschnitten: offenes Anführungszeichen am Ende schließen und fehlende '}' ergänzen
         fixed = candidate
         in_string = False
         escape_next = False
-        open_braces = 0
-
         for ch in fixed:
             if escape_next:
                 escape_next = False
@@ -4247,22 +4244,14 @@ class StockMonitor(hass.Hass):
                 continue
             if ch == '"':
                 in_string = not in_string
-                continue
-            if not in_string:
-                if ch == "{":
-                    open_braces += 1
-                elif ch == "}":
-                    open_braces = max(0, open_braces - 1)
 
         if in_string:
             fixed += '"'
 
-        # Falls nach einem unvollständigen Schlüssel/Doppelpunkt abgeschnitten wurde
         fixed = re.sub(r",\s*\"[^\"]*\"\s*:\s*$", "", fixed)
         fixed = re.sub(r",\s*\"[^\"]*\"\s*$", "", fixed)
         fixed = re.sub(r",\s*$", "", fixed)
 
-        # Geschweifte Klammern neu zählen und fehlende '}' anhängen
         in_string = False
         escape_next = False
         open_braces = 0
