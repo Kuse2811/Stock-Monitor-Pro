@@ -194,6 +194,20 @@ input_number:
     step: 0.001
     initial: 0
     mode: box
+  stock_min_price_input:
+    name: Min.-Preisalarm (€)
+    min: 0
+    max: 1000000
+    step: 0.01
+    initial: 0
+    mode: box
+  stock_max_price_input:
+    name: Max.-Preisalarm (€)
+    min: 0
+    max: 1000000
+    step: 0.01
+    initial: 0
+    mode: box
 
 input_select:
   stock_strategy_input:
@@ -332,6 +346,8 @@ script:
           buy_in: "{{ states('input_number.stock_buy_in_input') | float(0) }}"
           shares: "{{ states('input_number.stock_shares_input') | float(0) }}"
           strategy: "{{ states('input_select.stock_strategy_input') }}"
+          min_price: "{{ states('input_number.stock_min_price_input') | float(0) }}"
+          max_price: "{{ states('input_number.stock_max_price_input') | float(0) }}"
   stock_watchlist_info:
     alias: Detailansicht für Ticker öffnen
     sequence:
