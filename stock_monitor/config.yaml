@@ -28,7 +28,7 @@ options:
   license_key: ""
   ntfy_topic: ""
   ntfy_click_url: "https://<inet-url>/dashboard-<name>/mobil"
-  ha_notify_click_url: "/dashboard-<name>/mobil"
+  ha_notify_click_url: "homeassistant://navigate/dashboard-<name>/mobil"
   smtp_server: "smtp.gmail.com"
   smtp_port: 587
   smtp_sender: ""
