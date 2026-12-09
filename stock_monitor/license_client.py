@@ -440,16 +440,19 @@ class LicenseClient:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def generate_ai_via_proxy(self, prompt: str, model: str = "gemini-3.8-flash", temperature: float = 0.2) -> dict:
+    def generate_ai_via_proxy(self, prompt: str, model: str | None = None, temperature: float = 0.2) -> dict:
         if not self.server_url or not self.license_key:
             raise RuntimeError("Lizenzserver oder Lizenzschlüssel für KI-Proxy nicht konfiguriert.")
-        body = json.dumps({
+        req_payload = {
             "license_key": self.license_key,
             "machine_id": self.get_machine_fingerprint(),
             "prompt": prompt,
-            "model": model,
             "temperature": temperature,
-        }).encode("utf-8")
+        }
+        clean_model = str(model or "").strip()
+        if clean_model:
+            req_payload["model"] = clean_model
+        body = json.dumps(req_payload).encode("utf-8")
 
         last_err = None
         for attempt in range(2):
@@ -464,7 +467,7 @@ class LicenseClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=90) as resp:
+                with urllib.request.urlopen(req, timeout=160) as resp:
                     raw = resp.read().decode("utf-8")
                 data = json.loads(raw)
                 if not isinstance(data, dict):
