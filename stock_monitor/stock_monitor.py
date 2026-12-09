@@ -4651,7 +4651,7 @@ class StockMonitor(hass.Hass):
                     f"**{it['name']} (`{t}`)**{d_lbl}: {cat_item['title']}{imp_lbl}",
                 ))
         top_catalysts.sort(key=lambda x: x[0])
-        cat_str = " · ".join(txt for _, txt in top_catalysts[:5]) if top_catalysts else "Keine kritischen Termine/Katalysatoren erfasst"
+        cat_str = " · ".join(txt for _, txt in top_catalysts[:5]) if top_catalysts else "Keine wichtigen Termine erfasst"
         dq_str = f"Perioden prüfen bei: {', '.join(stale_data[:4])}" if stale_data else "Alle Bilanzperioden konsistent"
 
         buy_decision = (
@@ -4674,7 +4674,7 @@ class StockMonitor(hass.Hass):
 
         s7 = [
             "#### 7. Wichtige Termine & Tagesfazit",
-            f"- **Wichtige Termine & Katalysatoren (Top 5):** {cat_str}",
+            f"- **Wichtige Termine (Top 5):** {cat_str}",
             f"- **Datenqualität:** {dq_str}",
             "- **Tagesentscheidung:**",
             f"  - **Kaufen:** {buy_decision}",
@@ -4829,11 +4829,22 @@ class StockMonitor(hass.Hass):
                 elif entry.get("publisher"):
                     provider = str(entry.get("publisher") or "").strip()
 
+                url = ""
+                if isinstance(content.get("canonicalUrl"), dict):
+                    url = str(content["canonicalUrl"].get("url") or "").strip()
+                elif isinstance(content.get("clickThroughUrl"), dict):
+                    url = str(content["clickThroughUrl"].get("url") or "").strip()
+                else:
+                    url = str(entry.get("link") or content.get("url") or "").strip()
+                if not url.startswith(("http://", "https://")):
+                    url = ""
+
                 seen_titles.add(t_key)
                 news_items.append({
                     "date": pub_str,
                     "headline": title,
                     "source": provider,
+                    "url": url,
                 })
                 if len(news_items) >= 3:
                     break
@@ -5830,18 +5841,23 @@ class StockMonitor(hass.Hass):
                 d_txt = f" ({c_it['date']})" if c_it.get("date") else ""
                 imp_txt = f" – {c_it['impact']}" if c_it.get("impact") else ""
                 cat_parts.append(f"**{c_it['title']}**{d_txt}{imp_txt}")
-            lines.append("📅 **Wichtige Termine & Katalysatoren:** " + " · ".join(cat_parts))
+            lines.append("📅 **Wichtige Termine:** " + " · ".join(cat_parts))
         elif days_to_earnings is not None:
             e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
-            lines.append(f"📅 **Wichtige Termine & Katalysatoren:** Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
+            lines.append(f"📅 **Wichtige Termine:** Quartalszahlen (Earnings) **{e_txt}** (erhöhte Volatilität einplanen).")
+        else:
+            lines.append("📅 **Wichtige Termine:** Keine wichtigen Termine erfasst.")
 
         feed_news = self._get_feed_news_7d(ticker)
         if feed_news:
             n_parts = []
             for n_it in feed_news[:3]:
+                hl_raw = str(n_it.get("headline") or "").strip()
+                u_raw = str(n_it.get("url") or "").strip()
+                hl_disp = f"[{hl_raw}]({u_raw})" if u_raw.startswith(("http://", "https://")) else hl_raw
                 d_n = f" ({n_it['date']})" if n_it.get("date") else ""
                 src_n = f" [{n_it['source']}]" if n_it.get("source") else ""
-                n_parts.append(f"{n_it['headline']}{d_n}{src_n}")
+                n_parts.append(f"{hl_disp}{d_n}{src_n}")
             lines.append("📰 **Relevante News (7T):** " + " · ".join(n_parts))
 
         radar = fundamentals.get("_radar") if isinstance(fundamentals.get("_radar"), dict) else {}
