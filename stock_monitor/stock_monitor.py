@@ -921,20 +921,6 @@ class StockMonitor(hass.Hass):
     # GEMINI UNABHÄNGIGER INVESTMENTANALYST
     # ==========================================
 
-    def _get_gemini_cache_path(self) -> str:
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        return os.path.join(base_dir or "/config/scripts", "stock_monitor_gemini_cache.json")
-
-    def _load_gemini_disk_cache(self) -> dict:
-        data = self._load_typed_json(self._get_gemini_cache_path(), dict, {}) or {}
-        return data if isinstance(data, dict) else {}
-
-    def _save_gemini_disk_cache(self, cache_obj: dict):
-        try:
-            self._atomic_write_json(self._get_gemini_cache_path(), cache_obj)
-        except Exception as e:
-            self.log(f"Gemini-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
-
     def handle_ask_gemini_event(self, event_name, data, kwargs):
         q = str((data or {}).get("question") or self.get_state("input_text.stock_gemini_prompt") or "").strip()
         if not q or q in ("unknown", "unavailable"):
@@ -1342,6 +1328,20 @@ class StockMonitor(hass.Hass):
                     continue
 
         return None, (f"HTTP {last_code}" if last_code else "Timeout"), False
+
+    def _get_gemini_cache_path(self) -> str:
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
+        return os.path.join(base_dir or "/config/scripts", "stock_monitor_gemini_cache.json")
+
+    def _load_gemini_disk_cache(self) -> dict:
+        data = self._load_typed_json(self._get_gemini_cache_path(), dict, {}) or {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_gemini_disk_cache(self, cache_obj: dict):
+        try:
+            self._atomic_write_json(self._get_gemini_cache_path(), cache_obj)
+        except Exception as e:
+            self.log(f"Gemini-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
 
     def _request_gemini_async(self, ticker: str, item: dict, force: bool = False):
         if not self._has_ai_access_configured():
