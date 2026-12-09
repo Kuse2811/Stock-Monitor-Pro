@@ -967,39 +967,72 @@ class StockMonitor(hass.Hass):
         depot_pos = []
         watchlist_pos = []
         known_tickers = set()
+        usd_to_eur = self.get_usd_to_eur()
 
-        for t, it in self.last_evaluated_items.items():
-            if not it:
-                continue
-            known_tickers.add(t.upper())
-            cfg = self.watchlist.get(t, {})
-            buy_in = float(cfg.get("buy_in", 0) or 0)
-            shares = float(cfg.get("shares", 0) or 0)
-            fv = it.get("fair_value") or {}
-            deep = it.get("deep_fin") or {}
+        def _build_portfolio_entry(t_sym: str, it: dict | None, cfg: dict | None):
+            cfg_d = cfg or {}
+            buy_in = float(cfg_d.get("buy_in", 0) or 0)
+            shares = float(cfg_d.get("shares", 0) or 0)
+            it_d = it or {}
+            fv = it_d.get("fair_value") or {}
+            deep = it_d.get("deep_fin") or {}
             entry = {
-                "ticker": t,
-                "name": it.get("name"),
-                "kurs_eur": it.get("price"),
-                "tag_pct": it.get("day_chg_pct"),
-                "score": it.get("total_score"),
-                "rsi": it.get("rsi"),
-                "crv": it.get("rr_ratio"),
-                "swing_crv": it.get("rr_ratio") if (it.get("vol_profile") or {}).get("role") == "Swing" else None,
-                "rolle": (it.get("vol_profile") or {}).get("role"),
+                "ticker": t_sym,
+                "name": it_d.get("name") or cfg_d.get("name") or t_sym,
+                "kurs_eur": it_d.get("price"),
+                "tag_pct": it_d.get("day_chg_pct"),
+                "score": it_d.get("total_score"),
+                "rsi": it_d.get("rsi"),
+                "crv": it_d.get("rr_ratio"),
+                "swing_crv": it_d.get("rr_ratio") if (it_d.get("vol_profile") or {}).get("role") == "Swing" else None,
+                "rolle": (it_d.get("vol_profile") or {}).get("role"),
                 "verwaesserung_1j_pct": deep.get("dilution_yoy_pct"),
                 "dcf_fair_value_eur": fv.get("dcf_fair_value_eur") if fv.get("has_intrinsic_fv") else None,
                 "analysten_konsens_eur": fv.get("analyst_consensus_eur"),
-                "regelwerk": it.get("recommendation"),
+                "regelwerk": it_d.get("recommendation"),
             }
             if buy_in > 0 and shares > 0:
+                pos_val = it_d.get("pos_value")
+                if pos_val is None and it_d.get("price") is not None:
+                    pos_val = round(float(it_d["price"]) * shares, 2)
+                pnl_pct = it_d.get("pnl_pct")
+                if pnl_pct is None and it_d.get("price") is not None:
+                    pnl_pct = round(((float(it_d["price"]) - buy_in) / buy_in) * 100.0, 1)
                 entry.update({
                     "buy_in_eur": buy_in,
                     "stueck": shares,
-                    "wert_eur": it.get("pos_value"),
-                    "guv_pct": it.get("pnl_pct"),
-                    "anteil_depot_pct": it.get("weight_pct"),
+                    "wert_eur": pos_val,
+                    "guv_pct": pnl_pct,
+                    "anteil_depot_pct": it_d.get("weight_pct"),
                 })
+                return "depot", entry
+            return "watchlist", entry
+
+        # Zuerst alle bekannten Watchlist-/Depot-Titel aus self.watchlist & self.last_evaluated_items erfassen
+        all_wl_tickers = list(dict.fromkeys(
+            [str(k).strip().upper() for k in (self.watchlist or {}).keys() if str(k).strip()]
+            + [str(k).strip().upper() for k in (self.last_evaluated_items or {}).keys() if str(k).strip()]
+        ))
+        for t in all_wl_tickers:
+            known_tickers.add(t)
+            cfg = (self.watchlist or {}).get(t) or {}
+            it = (self.last_evaluated_items or {}).get(t)
+            if not it and t:
+                m = self.get_market_data(t, usd_to_eur, lightweight=True)
+                if m:
+                    buy_in_chk = float(cfg.get("buy_in", 0) or 0)
+                    shares_chk = float(cfg.get("shares", 0) or 0)
+                    px_val = m.get("price")
+                    it = {
+                        "name": cfg.get("name") or (m.get("fundamentals") or {}).get("short_name") or t,
+                        "price": px_val,
+                        "day_chg_pct": m.get("day_chg_pct"),
+                        "rsi": m.get("rsi"),
+                        "pos_value": round(float(px_val) * shares_chk, 2) if (buy_in_chk > 0 and shares_chk > 0 and px_val is not None) else None,
+                        "pnl_pct": round(((float(px_val) - buy_in_chk) / buy_in_chk) * 100.0, 1) if (buy_in_chk > 0 and px_val is not None) else None,
+                    }
+            bucket, entry = _build_portfolio_entry(t, it, cfg)
+            if bucket == "depot":
                 depot_pos.append(entry)
             else:
                 watchlist_pos.append(entry)
@@ -1032,7 +1065,6 @@ class StockMonitor(hass.Hass):
             if tok not in stop_words:
                 candidate_syms.add(tok)
 
-        usd_to_eur = self.get_usd_to_eur()
         for sym in sorted(list(candidate_syms))[:3]:
             if sym in known_tickers:
                 continue
@@ -1100,8 +1132,9 @@ class StockMonitor(hass.Hass):
             "und kombiniere sie mit den übergebenen Depot-, Watchlist- und Kursdaten.\n\n"
             "Verbindliche Regeln:\n"
             "1. Schreibe Firmennamen und Ticker (z. B. NVIDIA / NVDA) niemals getrennt oder aufgeteilt.\n"
-            "2. Trenne klar zwischen DEPOT, WATCHLIST und externen Titeln unter 'zusaetzliche_kurse' (nicht im Depot/Watchlist).\n"
-            "3. Nenne vorhandene Kurs- und Indikatordaten (Kurs in €, Tages-%, RSI, Score) direkt. "
+            "2. Trenne klar zwischen DEPOT, WATCHLIST und externen Titeln unter 'zusaetzliche_kurse' (nicht im Depot/Watchlist). "
+            "Steht ein Titel in 'depot', gehört er zwingend ins DEPOT (niemals als 'weder im Depot noch auf der Watchlist' bezeichnen).\n"
+            "3. Nenne vorhandene Kurs- und Indikatordaten (Kurs in €, Tages-%, RSI, Score, Buy-In, Stück, G&V) direkt. "
             "Bei Nachrichten/Ereignissen ('was ist heute passiert'): Nenne konkrete aktuelle Meldungen mit Quellen-/Datumseinordnung "
             "oder sage offen und knapp, falls mangels Live-Web-Suche keine Tagesmeldungen vorliegen (keine allgemeinen Branchenfloskeln). "
             "Weise kurz darauf hin, dass tagesaktuelle Schlagzeilen vor Handelsentscheidungen gegengeprüft werden sollten.\n"
