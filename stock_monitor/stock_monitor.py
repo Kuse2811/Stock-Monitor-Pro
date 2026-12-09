@@ -1332,30 +1332,60 @@ class StockMonitor(hass.Hass):
     def _request_gemini_async(self, ticker: str, item: dict, force: bool = False):
         if not self._has_ai_access_configured():
             return
-        now_ts = time.time()
-        if not force and ticker in self.gemini_cache and (now_ts - self.gemini_cache_ts.get(ticker, 0)) < 3600:
+        t_u = str(ticker or "").strip().upper()
+        if not t_u:
             return
-        if ticker in self.gemini_inflight:
+        today_str = datetime.now().strftime("%Y-%m-%d")
+
+        if t_u not in self.gemini_cache:
+            disk_c = self._load_gemini_disk_cache()
+            d_entry = disk_c.get(t_u) if isinstance(disk_c, dict) else None
+            if isinstance(d_entry, dict) and d_entry.get("text"):
+                self.gemini_cache[t_u] = str(d_entry["text"])
+                if d_entry.get("verdict"):
+                    self.gemini_verdict_cache[t_u] = str(d_entry["verdict"])
+                self.gemini_cache_ts[t_u] = float(d_entry.get("ts") or time.time())
+
+        if not force and t_u in self.gemini_cache:
+            disk_c = self._load_gemini_disk_cache()
+            d_entry = disk_c.get(t_u) if isinstance(disk_c, dict) else None
+            last_day = str((d_entry or {}).get("date") or "")
+            if not last_day and self.gemini_cache_ts.get(t_u):
+                last_day = datetime.fromtimestamp(float(self.gemini_cache_ts[t_u])).strftime("%Y-%m-%d")
+            if last_day == today_str:
+                return
+
+        if t_u in self.gemini_inflight:
             return
 
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="ticker_second_opinion")
         if not allowed_ai:
-            self.gemini_cache[ticker] = f"⚠️ *{ai_msg}*"
+            self.gemini_cache[t_u] = f"⚠️ *{ai_msg}*"
             return
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="ticker_second_opinion", units=1)
 
-        self.gemini_inflight.add(ticker)
-        threading.Thread(target=self._run_gemini_worker, args=(ticker, item), daemon=True).start()
+        self.gemini_inflight.add(t_u)
+        threading.Thread(target=self._run_gemini_worker, args=(t_u, item), daemon=True).start()
 
     def _run_gemini_worker(self, ticker: str, item: dict):
         try:
             text, verdict = self.get_gemini_second_opinion(ticker, item)
             if text:
+                now_ts = time.time()
+                today_str = datetime.now().strftime("%Y-%m-%d")
                 self.gemini_cache[ticker] = text
                 if verdict:
                     self.gemini_verdict_cache[ticker] = verdict
-                self.gemini_cache_ts[ticker] = time.time()
+                self.gemini_cache_ts[ticker] = now_ts
+                disk_c = self._load_gemini_disk_cache()
+                disk_c[ticker] = {
+                    "date": today_str,
+                    "ts": now_ts,
+                    "text": text,
+                    "verdict": verdict or "",
+                }
+                self._save_gemini_disk_cache(disk_c)
                 if self.selected_info_ticker == ticker:
                     self.refresh_summary_sensor()
         except Exception as e:
@@ -3892,10 +3922,92 @@ class StockMonitor(hass.Hass):
             self._execute_market_check()
         if not self.last_evaluated_items:
             return
-        threading.Thread(
-            target=lambda: self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False),
-            daemon=True,
-        ).start()
+
+        def _bg_precheck():
+            self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
+            for t_p, it_p in sorted(self.last_evaluated_items.items()):
+                if it_p:
+                    self._request_gemini_async(t_p, it_p, force=False)
+                    time.sleep(1.0)
+
+        threading.Thread(target=_bg_precheck, daemon=True).start()
+
+    def _refresh_daily_catalysts_for_portfolio(self, evaluated_items: dict, force: bool = False):
+        if not self._has_ai_access_configured() or not evaluated_items:
+            return
+
+        today_dt = datetime.now().date()
+        today_str = today_dt.strftime("%Y-%m-%d")
+        max_cat_str = (today_dt + timedelta(days=30)).strftime("%Y-%m-%d")
+        intel_cache = self._load_ticker_intel_cache()
+
+        valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it]
+        if not valid_tickers:
+            return
+
+        if not force and isinstance(intel_cache, dict):
+            already_today = all(
+                isinstance(intel_cache.get(t), dict) and intel_cache[t].get("updated_date") == today_str
+                for t in valid_tickers
+            )
+            if already_today:
+                return
+
+        allowed_ai, _ = self.license_client.consume_ai_quota(units=1, feature_name="daily_catalysts")
+        if not allowed_ai:
+            return
+        if self.gemini_api_key:
+            self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts", units=1)
+
+        roster = []
+        for t in valid_tickers:
+            it = evaluated_items.get(t)
+            roster.append(f"- {(it or {}).get('name', t)} ({t})")
+        if not roster:
+            return
+
+        prompt = (
+            f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}).\n"
+            "Recherchiere über die Google-Suche für jede dieser Positionen nur die ALLERWICHTIGSTEN anstehenden Termine/Katalysatoren "
+            f"IN DEN NÄCHSTEN 30 TAGEN (von heute bis {max_cat_str}, keine abgelaufenen Daten, keine Kleinigkeiten), "
+            "die echten Einfluss auf Kauf/Verkauf haben können "
+            "(z. B. Quartalszahlen/Earnings, behördliche Fristen, Übernahme-/Annahmefristen, Haushaltsfristen, FDA-Entscheidungen, Produkt-/Vertragsfristen) "
+            "mit exaktem Datum (YYYY-MM-DD) und kurzer Beschreibung.\n\n"
+            "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
+            "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
+            '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}]}}}'
+        )
+        raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+        parsed = self._extract_json_object(raw_txt) if raw_txt else None
+        tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
+        if not isinstance(tickers_obj, dict):
+            return
+
+        intel_cache = self._load_ticker_intel_cache()
+        for tk, payload in tickers_obj.items():
+            tk_u = str(tk or "").strip().upper()
+            if tk_u not in valid_tickers or not isinstance(payload, dict):
+                continue
+            clean_cats = []
+            for c in (payload.get("catalysts") or []):
+                if not isinstance(c, dict):
+                    continue
+                d_str = str(c.get("date") or "").strip()[:10]
+                title_str = str(c.get("title") or "").strip()
+                if not title_str:
+                    continue
+                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
+                    continue
+                clean_cats.append({
+                    "date": d_str,
+                    "title": title_str,
+                    "impact": str(c.get("impact") or "").strip(),
+                })
+            intel_cache[tk_u] = {
+                "updated_date": today_str,
+                "catalysts": clean_cats[:3],
+            }
+        self._save_ticker_intel_cache(intel_cache)
 
     def _extract_json_object(self, raw_txt: str) -> dict | None:
         if not raw_txt:
@@ -4703,29 +4815,13 @@ class StockMonitor(hass.Hass):
         has_pro_sub = self.license_client.has_active_subscription()
 
         if has_pro_sub:
-            self._refresh_daily_catalysts_and_news_for_portfolio(evaluated_items, force=False)
-
-        today_str_b = datetime.now().strftime("%Y-%m-%d")
-        intel_cache_b = self._load_ticker_intel_cache()
-        briefing_news_items = []
-        for t_b in (depot_tickers + watchlist_tickers):
-            it_b = evaluated_items.get(t_b)
-            entry_b = intel_cache_b.get(t_b) if isinstance(intel_cache_b, dict) else None
-            if not it_b or not isinstance(entry_b, dict) or entry_b.get("updated_date") != today_str_b:
-                continue
-            for n_b in (entry_b.get("news") or [])[:2]:
-                if isinstance(n_b, dict) and n_b.get("headline"):
-                    briefing_news_items.append({
-                        "tickers": [t_b],
-                        "relevance": "Hoch",
-                        "title": str(n_b.get("headline") or "").strip(),
-                    })
+            self._refresh_daily_catalysts_for_portfolio(evaluated_items, force=False)
 
         gemini_review_md = self._generate_gemini_portfolio_review(
             evaluated_items,
             depot_tickers,
             watchlist_tickers,
-            briefing_news_items[:5],
+            [],
             depot_val,
             free_cash,
             investable_budget,
@@ -4812,6 +4908,12 @@ class StockMonitor(hass.Hass):
     def send_morning_briefing(self, event_name=None, data=None, kwargs=None):
         if not self.last_evaluated_items:
             self._execute_market_check()
+
+        if self.license_client.has_active_subscription() and self._has_ai_access_configured() and self.last_evaluated_items:
+            self._refresh_daily_catalysts_for_portfolio(self.last_evaluated_items, force=False)
+            for t_b, it_b in sorted(self.last_evaluated_items.items()):
+                if it_b:
+                    self._request_gemini_async(t_b, it_b, force=False)
 
         scanner_opps = self.scanner_results.get("top_picks", [])
         full_briefing = self.build_morning_briefing(self.last_evaluated_items, scanner_opps)
