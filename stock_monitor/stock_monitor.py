@@ -5407,19 +5407,22 @@ price, zones["sell_1"], smart_sl)
         values = [val for _, val in sorted_sectors]
 
         try:
-            fig, ax = plt.subplots(figsize=(4.6, 2.05), dpi=130)
+            fig, ax = plt.subplots(figsize=(4.4, 2.35), dpi=130)
             fig.patch.set_facecolor("#1c1c1c")
             ax.set_facecolor("#1c1c1c")
-            fig.subplots_adjust(left=0.02, right=0.58, top=0.98, bottom=0.02)
+            fig.subplots_adjust(left=0.0, right=0.56, top=1.0, bottom=0.0)
             colors = ["#38bdf8", "#22c55e", "#f59e0b", "#a855f7", "#ef4444", "#14b8a6", "#f97316", "#ec4899"]
             wedges, _ = ax.pie(
                 values,
-                radius=0.92,
+                radius=1.15,
+                center=(0.0, 0.0),
                 startangle=140,
                 colors=colors[: len(values)],
-                wedgeprops={"width": 0.34, "edgecolor": "#1c1c1c", "linewidth": 1.5},
+                wedgeprops={"width": 0.42, "edgecolor": "#1c1c1c", "linewidth": 1.5},
             )
             ax.set_aspect("equal")
+            ax.set_xlim(-1.22, 1.22)
+            ax.set_ylim(-1.22, 1.22)
             ax.legend(
                 wedges,
                 labels,
@@ -5429,7 +5432,7 @@ price, zones["sell_1"], smart_sl)
                 fontsize=8.5,
                 labelcolor="#e5e7eb",
             )
-            plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight", pad_inches=0.02)
+            plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight", pad_inches=0.0)
             plt.close(fig)
             return f"/local/depot_pie.png?v={int(time.time())}"
         except Exception as e:
