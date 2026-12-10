@@ -371,6 +371,9 @@ class StockMonitor(hass.Hass):
         self._symbol_currency_cache = {}
         self._batch_daily_history = {}
         self._chart_cache = {}
+        self._csv_upload_chunks = {}
+        self._csv_upload_lock = threading.Lock()
+        self._action_button_seen = {}
         self.detected_mobile_services = {}
         self.dynamic_sector_cache = {}
         self.fundamentals_cache = {}
@@ -548,6 +551,15 @@ class StockMonitor(hass.Hass):
         self.listen_state(self.on_filter_changed, "input_boolean.stock_depot_only_actionable")
         self.listen_state(self.on_chart_period_changed, "input_select.stock_chart_period")
         self.listen_state(self.on_briefing_time_changed, "input_datetime.stock_briefing_time")
+        for _button_entity in (
+            "input_button.stock_opportunity_scan",
+            "input_button.stock_send_briefing_now",
+            "input_button.stock_test_ntfy",
+            "input_button.stock_refresh_license",
+            "input_button.stock_ask_gemini",
+            "input_button.stock_watchlist_add",
+        ):
+            self.listen_state(self.on_action_button_pressed, _button_entity)
         self.listen_event(self.handle_ask_gemini_event, "stock_monitor_ask_gemini")
         self.listen_event(self.handle_clear_qa_event, "stock_monitor_clear_qa")
 
@@ -564,7 +576,7 @@ class StockMonitor(hass.Hass):
             else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
-            f"StockMonitor v4 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
+            f"StockMonitor v4.1.1 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())}, "
             f"lokale Zeit: {datetime.now().astimezone().isoformat(timespec='seconds')})."
@@ -2241,13 +2253,62 @@ class StockMonitor(hass.Hass):
             self.log(csv_msg, level="WARNING")
             return
 
-        csv_content = str(data.get("csv_content", "") or "").strip()
+        data = data or {}
+        csv_content = str(data.get("csv_content", "") or "")
         raw_name = os.path.basename(str(data.get("filename", "dashboard_upload.csv") or "dashboard_upload.csv"))
+
+        # Große Dateien werden vom Frontend in kleine Events zerlegt. Damit
+        # bleibt jedes Event sicher unter dem HA-Limit von 32 KiB und Recorder-
+        # Warnungen werden vermieden. Alte Clients mit einem Einzel-Event bleiben
+        # kompatibel.
+        if data.get("upload_id") is not None and data.get("chunk_total") is not None:
+            upload_id = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("upload_id") or ""))[:80]
+            try:
+                chunk_index = int(data.get("chunk_index"))
+                chunk_total = int(data.get("chunk_total"))
+            except (TypeError, ValueError):
+                self.log("CSV-Upload verworfen: ungültige Chunk-Metadaten.", level="WARNING")
+                return
+            if not upload_id or chunk_total < 1 or chunk_total > 300 or not (0 <= chunk_index < chunk_total):
+                self.log("CSV-Upload verworfen: Chunk-Grenzen ungültig.", level="WARNING")
+                return
+            if len(csv_content.encode("utf-8")) > 24 * 1024:
+                self.log("CSV-Upload verworfen: Einzelner Chunk ist zu groß.", level="WARNING")
+                return
+
+            now_ts = time.time()
+            with self._csv_upload_lock:
+                for stale_id, stale in list(self._csv_upload_chunks.items()):
+                    if now_ts - float(stale.get("ts", 0)) > 600:
+                        self._csv_upload_chunks.pop(stale_id, None)
+                upload = self._csv_upload_chunks.setdefault(upload_id, {
+                    "ts": now_ts,
+                    "filename": raw_name,
+                    "total": chunk_total,
+                    "chunks": {},
+                })
+                if upload.get("total") != chunk_total:
+                    self._csv_upload_chunks.pop(upload_id, None)
+                    self.log("CSV-Upload verworfen: widersprüchliche Chunk-Anzahl.", level="WARNING")
+                    return
+                upload["ts"] = now_ts
+                upload["chunks"][chunk_index] = csv_content
+                received = len(upload["chunks"])
+                if received < chunk_total:
+                    self.log(f"CSV-Chunk empfangen: {received}/{chunk_total} ({raw_name})", level="DEBUG")
+                    return
+                csv_content = "".join(upload["chunks"].get(i, "") for i in range(chunk_total))
+                raw_name = upload.get("filename") or raw_name
+                self._csv_upload_chunks.pop(upload_id, None)
+
         if not raw_name.lower().endswith(".csv"):
             raw_name += ".csv"
 
-        if not csv_content:
+        if not csv_content.strip():
             self.log("CSV-Upload über Dashboard war leer.", level="WARNING")
+            return
+        if len(csv_content.encode("utf-8")) > 5 * 1024 * 1024:
+            self.log("CSV-Upload verworfen: maximal 5 MiB erlaubt.", level="WARNING")
             return
 
         os.makedirs(self.import_dir, exist_ok=True)
@@ -4910,13 +4971,59 @@ class StockMonitor(hass.Hass):
         self._atomic_write_json(cache_path, cache_data)
         return news_items
 
+    def on_action_button_pressed(self, entity, attribute, old, new, kwargs):
+        """Native input_button-Aktionen als robuste Alternative zu Custom Events.
+
+        Die Buttons ändern bei jedem Druck ihren Zeitstempel. Der Runtime-Layer
+        erkennt das sowohl per WebSocket als auch über den gebündelten REST-
+        Fallback, sodass die wichtigsten Dashboard-Aktionen nicht mehr von einem
+        einzelnen Event-Abonnement abhängen.
+        """
+        if not new or new in ("unknown", "unavailable") or new == old:
+            return
+        with self._state_guard:
+            if self._action_button_seen.get(entity) == new:
+                return
+            self._action_button_seen[entity] = new
+        self.log(f"Dashboard-Button empfangen: {entity}", level="DEBUG")
+
+        if entity == "input_button.stock_opportunity_scan":
+            self.run_opportunity_scanner()
+        elif entity == "input_button.stock_send_briefing_now":
+            self.send_morning_briefing("input_button", {}, {})
+        elif entity == "input_button.stock_test_ntfy":
+            self.handle_test_ntfy_event("input_button", {}, {})
+        elif entity == "input_button.stock_refresh_license":
+            self.handle_refresh_license_event("input_button", {}, {})
+        elif entity == "input_button.stock_ask_gemini":
+            question = str(self.get_state("input_text.stock_gemini_prompt") or "").strip()
+            self.handle_ask_gemini_event("input_button", {"question": question}, {})
+        elif entity == "input_button.stock_watchlist_add":
+            def _number(entity_id):
+                try:
+                    return float(self.get_state(entity_id) or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            self.handle_add_stock("input_button", {
+                "ticker": str(self.get_state("input_text.stock_ticker_input") or "").strip(),
+                "name": str(self.get_state("input_text.stock_name_input") or "").strip(),
+                "buy_in": _number("input_number.stock_buy_in_input"),
+                "shares": _number("input_number.stock_shares_input"),
+                "strategy": str(self.get_state("input_select.stock_strategy_input") or "Auto"),
+                "min_price": _number("input_number.stock_min_price_input"),
+                "max_price": _number("input_number.stock_max_price_input"),
+            }, {})
+
     def _on_ui_action_event(self, event_name, data, kwargs):
         act = str((data or {}).get("action") or (data or {}).get("ticker") or "").strip()
         if act:
             self._on_ui_action("stock_monitor_ui_action", "event", "", act, kwargs)
 
     def _on_ui_action(self, entity, attribute, old, new, kwargs):
-        val = str(new or "").strip().lstrip("#")
+        # Das Frontend hängt einen Zeitstempel an ("aktion|nonce"), damit auch
+        # schnelle Wiederholungen zuverlässig einen state_changed-Impuls erzeugen.
+        val = str(new or "").strip().lstrip("#").split("|", 1)[0].strip()
         if not val or val in ("unknown", "unavailable"):
             return
 
@@ -4950,7 +5057,8 @@ class StockMonitor(hass.Hass):
                 self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_scanner_swing_rank")
             self.refresh_summary_sensor()
 
-        self.set_state("input_text.stock_ui_action", state="")
+        if self.entity_exists("input_text.stock_ui_action"):
+            self.call_service("input_text/set_value", entity_id="input_text.stock_ui_action", value="")
 
     def on_budget_changed(self, entity, attribute, old, new, kwargs):
         self.save_ui_prefs_cache()
@@ -6366,7 +6474,7 @@ price, zones["sell_1"], smart_sl)
         currency = ""
         try:
             fi = yf.Ticker(sym).fast_info
-            currency = str(fi.get("currency") if hasattr(fi, "get") else getattr(fi, "currency", "") or "").strip()
+            currency = str(self._safe_fast_info_value(fi, "currency", "") or "").strip()
         except Exception:
             currency = ""
         if not currency:
@@ -6378,6 +6486,37 @@ price, zones["sell_1"], smart_sl)
             currency = next((cur for suffix, cur in suffix_map.items() if sym.endswith(suffix)), "USD")
         self._symbol_currency_cache[sym] = {"currency": currency, "ts": now_ts}
         return currency
+
+    @staticmethod
+    def _safe_fast_info_value(fast_info, key: str, default=None):
+        """Liest yfinance.fast_info ohne KeyError bei unvollständigen Antworten.
+
+        FastInfo verhält sich je nach yfinance-/Yahoo-Antwort teils wie ein
+        Mapping, teils wie ein Objekt. Insbesondere ``get('currency')`` kann
+        entgegen der üblichen dict-Semantik einen KeyError auslösen.
+        """
+        if fast_info is None:
+            return default
+        if isinstance(fast_info, dict):
+            value = fast_info.get(key, default)
+            return default if value is None else value
+        try:
+            value = getattr(fast_info, key)
+            if value is not None:
+                return value
+        except Exception:
+            pass
+        try:
+            value = fast_info[key]
+            if value is not None:
+                return value
+        except Exception:
+            pass
+        try:
+            value = fast_info.get(key, default)
+            return default if value is None else value
+        except Exception:
+            return default
 
     def _get_fx_to_eur(self, currency: str | None) -> tuple[float, str, bool]:
         curr = str(currency or "EUR").strip()
@@ -6396,7 +6535,7 @@ price, zones["sell_1"], smart_sl)
 
         pair = f"{curr_upper}EUR=X"
         try:
-            px = yf.Ticker(pair).fast_info.get("last_price")
+            px = self._safe_fast_info_value(yf.Ticker(pair).fast_info, "last_price")
             if px is not None and not math.isnan(float(px)) and float(px) > 0:
                 rate = float(px)
                 self._fx_cache[curr_upper] = {"rate": rate, "status": f"Live {pair}", "estimated": False, "ts": now_ts}
@@ -6405,7 +6544,7 @@ price, zones["sell_1"], smart_sl)
             pass
 
         try:
-            inv = yf.Ticker(f"EUR{curr_upper}=X").fast_info.get("last_price")
+            inv = self._safe_fast_info_value(yf.Ticker(f"EUR{curr_upper}=X").fast_info, "last_price")
             if inv is not None and not math.isnan(float(inv)) and float(inv) > 0:
                 rate = 1.0 / float(inv)
                 self._fx_cache[curr_upper] = {"rate": rate, "status": f"Live EUR{curr_upper}=X", "estimated": False, "ts": now_ts}
@@ -6719,11 +6858,24 @@ price, zones["sell_1"], smart_sl)
         try:
             ticker = yf.Ticker(symbol)
             info = getattr(ticker, "fast_info", None) or {}
-            last_price = info.get("last_price") if hasattr(info, "get") else getattr(info, "last_price", None)
-            prev_close = info.get("previous_close") if hasattr(info, "get") else getattr(info, "previous_close", None)
-            currency = info.get("currency") if hasattr(info, "get") else getattr(info, "currency", None)
+            last_price = self._safe_fast_info_value(info, "last_price")
+            prev_close = self._safe_fast_info_value(info, "previous_close")
+            currency = self._safe_fast_info_value(info, "currency")
             if not currency:
                 currency = self._get_symbol_currency(symbol)
+
+            hist = self._batch_daily_history.get(symbol, pd.DataFrame()).copy()
+            if hist.empty or "Close" not in hist.columns:
+                # 1 Jahr zuerst: Bei temporär fehlenden 5-Tage-Quotes liefert
+                # Yahoo für aktive Titel wie MRVL/RCAT häufig trotzdem Historie.
+                for p in ("1y", "3mo", "1mo", "5d"):
+                    try:
+                        candidate = ticker.history(period=p, interval="1d", auto_adjust=False)
+                        if not candidate.empty and "Close" in candidate.columns:
+                            hist = candidate
+                            break
+                    except Exception as hist_err:
+                        self.log(f"Yahoo-Historie {symbol} ({p}) nicht verfügbar: {hist_err}", level="DEBUG")
 
             if not lightweight:
                 try:
@@ -6735,20 +6887,29 @@ price, zones["sell_1"], smart_sl)
                 except Exception:
                     pass
 
-            if last_price is None or math.isnan(float(last_price)) or math.isinf(float(last_price)) or float(last_price) <= 0:
+            def _valid_price(value):
+                try:
+                    number = float(value)
+                    return math.isfinite(number) and number > 0
+                except (TypeError, ValueError, OverflowError):
+                    return False
+
+            # fast_info ist bei einzelnen Yahoo-Antworten unvollständig. Dann
+            # auf den letzten gültigen Tageskurs zurückfallen, statt den Titel
+            # fälschlich als delisted zu behandeln.
+            if not _valid_price(last_price) and not hist.empty and "Close" in hist.columns:
+                hist_closes = hist["Close"].dropna()
+                if len(hist_closes) > 0:
+                    last_price = float(hist_closes.iloc[-1])
+                    if len(hist_closes) > 1 and not _valid_price(prev_close):
+                        prev_close = float(hist_closes.iloc[-2])
+                    self.log(f"{symbol}: fast_info unvollständig, letzter Tageskurs wird verwendet.", level="DEBUG")
+
+            if not _valid_price(last_price):
+                self.log(f"Keine gültigen Kursdaten für {symbol}; Titel bleibt in der Watchlist.", level="WARNING")
                 return None
 
             last_price = float(last_price)
-
-            hist = self._batch_daily_history.get(symbol, pd.DataFrame()).copy()
-            if hist.empty or "Close" not in hist.columns:
-                for p in ("1y", "1mo", "5d"):
-                    try:
-                        hist = ticker.history(period=p, interval="1d")
-                        if not hist.empty and "Close" in hist.columns:
-                            break
-                    except Exception:
-                        continue
 
             rsi = prev_rsi = sma50 = sma200 = sma200_slope = sma200_slope_60 = atr = rvol = macd_bullish = None
             perf_30d = perf_90d = perf_180d = None
@@ -7803,6 +7964,17 @@ price, zones["sell_1"], smart_sl)
             f"<small>⚠️ {th.get('tax_estimate_notice', 'Grobe Schätzung, keine Steuerberatung.')}</small>"
         ).replace(",", "X").replace(".", ",").replace("X", ".")
 
+    @staticmethod
+    def _bounded_ha_text(value, max_bytes: int = 12000) -> str:
+        """Begrenzt ein einzelnes Markdown-Attribut unter dem HA-16-KiB-Limit."""
+        text = str(value or "")
+        raw = text.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return text
+        suffix = "\n\n*Ausgabe wurde zum Schutz des Home-Assistant-State-Limits gekürzt.*"
+        room = max(0, max_bytes - len(suffix.encode("utf-8")))
+        return raw[:room].decode("utf-8", errors="ignore") + suffix
+
     def refresh_summary_sensor(self):
         depot_md, watchlist_md = self.build_tables_markdown(self.last_evaluated_items)
         depot_mob_md, watchlist_mob_md = self.build_mobile_markdown(self.last_evaluated_items)
@@ -7843,38 +8015,27 @@ price, zones["sell_1"], smart_sl)
                     item["vol_profile"], entry_thesis
                 )
 
+        updated_state = datetime.now().astimezone().isoformat(timespec="seconds")
+
+        # Der bisherige Sammelsensor überschritt mit allen Markdown-Blöcken das
+        # Home-Assistant-Limit von 16 KiB. Kleine Statuswerte bleiben hier;
+        # große Inhalte liegen jeweils in einem eigenen, begrenzten Sensor.
         self.set_state(
             "sensor.stock_watchlist_summary",
             state=len(self.watchlist),
             attributes={
-                "friendly_name": "Aktien Watchlist",
+                "friendly_name": "StockMonitor Status",
                 "count": len(self.watchlist),
                 "cash_reserve_pct": round(self.get_cash_reserve_pct() * 100.0, 1),
-                "depot_header": self.last_depot_header,
-                "depot_header_mobile": self.last_depot_header_mobile,
-                "depot_table": depot_md,
-                "watchlist_table": watchlist_md,
-                "depot_mobile_md": depot_mob_md,
-                "watchlist_mobile_md": watchlist_mob_md,
-                "selected_info_md": selected_info_md,
-                "selected_chart_url": selected_chart_url,
-                "depot_pie_url": self.last_pie_url,
-                "risk_stresstest_md": self.last_risk_summary_md,
-                "backtest_summary_md": backtest_md,
-                "scanner_opportunities_md": scanner_md,
-                "scanner_core_ranking_md": scanner_core_full_md,
-                "scanner_swing_ranking_md": scanner_swing_full_md,
-                "gemini_portfolio_review_md": self.last_gemini_portfolio_review,
+                "depot_header": self._bounded_ha_text(self.last_depot_header, 2000),
+                "depot_header_mobile": self._bounded_ha_text(self.last_depot_header_mobile, 2000),
                 "realized_pnl_eur": self.trade_history.get("realized_pnl_eur", 0.0),
                 "fees_eur": self.trade_history.get("fees_eur", 0.0),
                 "taxes_eur": self.trade_history.get("taxes_eur", 0.0),
                 "realized_stock_pnl_eur": round(stock_total, 2),
                 "realized_crypto_taxable_pnl_eur": round(crypto_short_total, 2),
                 "realized_crypto_taxfree_pnl_eur": round(crypto_free_total, 2),
-                "fifo_tax_summary_md": fifo_tax_md,
                 "tax_estimate_notice": self.trade_history.get("tax_estimate_notice", ""),
-                "morning_briefing_md": self.last_morning_briefing_md,
-                "gemini_qa_answer_md": self.last_gemini_qa_answer,
                 "available_push_devices": ", ".join(sorted(self.detected_mobile_services.keys())),
                 **self.license_client.get_status_summary(),
                 "ntfy_configured": self.ntfy_notifier.is_configured(
@@ -7882,6 +8043,37 @@ price, zones["sell_1"], smart_sl)
                 ),
             },
         )
+
+        content_sensors = {
+            "sensor.stock_monitor_depot": ("StockMonitor Depot", "markdown", depot_md),
+            "sensor.stock_monitor_depot_mobile": ("StockMonitor Depot Mobil", "markdown", depot_mob_md),
+            "sensor.stock_monitor_watchlist": ("StockMonitor Watchlist", "markdown", watchlist_md),
+            "sensor.stock_monitor_watchlist_mobile": ("StockMonitor Watchlist Mobil", "markdown", watchlist_mob_md),
+            "sensor.stock_monitor_backtest": ("StockMonitor Backtest", "markdown", backtest_md),
+            "sensor.stock_monitor_scanner": ("StockMonitor Chancen-Scanner", "markdown", scanner_md),
+            "sensor.stock_monitor_scanner_core": ("StockMonitor Core-Rangliste", "markdown", scanner_core_full_md),
+            "sensor.stock_monitor_scanner_swing": ("StockMonitor Swing-Rangliste", "markdown", scanner_swing_full_md),
+            "sensor.stock_monitor_fifo": ("StockMonitor FIFO", "markdown", fifo_tax_md),
+            "sensor.stock_monitor_briefing": ("StockMonitor Tagesbriefing", "markdown", self.last_morning_briefing_md),
+            "sensor.stock_monitor_gemini_review": ("StockMonitor KI-Depotcheck", "markdown", self.last_gemini_portfolio_review),
+            "sensor.stock_monitor_gemini_qa": ("StockMonitor KI-Antwort", "markdown", self.last_gemini_qa_answer),
+        }
+        for sensor_id, (friendly_name, attr_name, content) in content_sensors.items():
+            self.set_state(sensor_id, state=updated_state, attributes={
+                "friendly_name": friendly_name,
+                attr_name: self._bounded_ha_text(content),
+            })
+
+        self.set_state("sensor.stock_monitor_analysis", state=updated_state, attributes={
+            "friendly_name": "StockMonitor Detailanalyse",
+            "selected_info_md": self._bounded_ha_text(selected_info_md),
+            "selected_chart_url": selected_chart_url,
+        })
+        self.set_state("sensor.stock_monitor_risk", state=updated_state, attributes={
+            "friendly_name": "StockMonitor Risiko",
+            "risk_stresstest_md": self._bounded_ha_text(self.last_risk_summary_md, 11000),
+            "depot_pie_url": self.last_pie_url,
+        })
 
     def _periodic_license_tick(self, kwargs):
         prev_pro = bool((self.last_license_status or {}).get("pro_active", (self.last_license_status or {}).get("valid")))

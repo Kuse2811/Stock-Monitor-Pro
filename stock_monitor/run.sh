@@ -132,6 +132,26 @@ input_select:
       - Alle Mobilgeräte
       - Aus
 
+input_button:
+  stock_opportunity_scan:
+    name: Marktchancen jetzt scannen
+    icon: mdi:radar
+  stock_send_briefing_now:
+    name: Tagesbriefing erstellen
+    icon: mdi:newspaper-check
+  stock_test_ntfy:
+    name: ntfy-Test senden
+    icon: mdi:send-check
+  stock_refresh_license:
+    name: Lizenzstatus neu prüfen
+    icon: mdi:license
+  stock_ask_gemini:
+    name: Frage an Gemini absenden
+    icon: mdi:send
+  stock_watchlist_add:
+    name: Position speichern
+    icon: mdi:content-save
+
 input_datetime:
   stock_briefing_time:
     name: Briefing-Zeit
@@ -177,6 +197,8 @@ recorder:
   exclude:
     entities:
       - sensor.stock_watchlist_summary
+    entity_globs:
+      - sensor.stock_monitor_*
     event_types:
       - stock_monitor_csv_upload
 

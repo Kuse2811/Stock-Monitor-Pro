@@ -89,10 +89,15 @@ class HassRuntime:
     def listen_event(self, cb, event_name: str):
         with self._lock:
             self._event_listeners.setdefault(str(event_name), []).append(cb)
+            listener_count = len(self._event_listeners.get(str(event_name), []))
+        self.log(f"Event-Listener registriert: {event_name} ({listener_count})", level="DEBUG")
 
     def fire_event(self, event_name: str, data: dict | None = None):
         with self._lock:
             cbs = list(self._event_listeners.get(str(event_name), []))
+        if str(event_name).startswith("stock_monitor_"):
+            keys = sorted((data or {}).keys()) if isinstance(data, dict) else []
+            self.log(f"Event-Dispatch: {event_name} -> {len(cbs)} Handler; Felder={keys}", level="DEBUG")
         for cb in cbs:
             self._cb_pool.submit(self._safe_event_callback, cb, event_name, data or {})
 
@@ -109,11 +114,16 @@ class HassRuntime:
             self.log(f"State-Listener Fehler ({entity_id}): {e}", level="ERROR")
 
     def listen_state(self, cb, entity_id: str):
+        # Einen bekannten Ausgangswert speichern. Dadurch löst der REST-Fallback
+        # beim Start keine Aktionen (insbesondere input_button) versehentlich aus.
+        initial_state = self.get_state(entity_id)
         with self._lock:
-            # Der erste Wert kommt über state_changed. Dadurch entstehen beim Start
-            # keine REST-Abfragen pro Helfer und Listener funktionieren auch dann,
-            # wenn das Package erst nach dem Add-on-Start geladen wird.
-            self._state_listeners.append({"entity_id": entity_id, "cb": cb, "last_state": None})
+            self._state_listeners.append({
+                "entity_id": entity_id,
+                "cb": cb,
+                "last_state": initial_state,
+                "initialized": initial_state is not None,
+            })
 
     def _parse_start_ts(self, start) -> float:
         now = time.time()
@@ -177,17 +187,34 @@ class HassRuntime:
             self._timers = [t for t in self._timers if t["handle"] != handle]
 
     def _poll_ha_events(self):
-        """REST-Fallback nur während einer unterbrochenen WebSocket-Verbindung."""
+        """Ausfallsicherer Zustandsabgleich mit nur einem REST-Aufruf pro Runde.
+
+        Der Abgleich läuft absichtlich auch bei aktiver WebSocket-Verbindung. So
+        funktionieren Helfer und input_button-Aktionen selbst dann weiter, wenn
+        eine HA-Version einzelne state_changed-Abonnements nicht zustellt.
+        """
         while not self._stop_event.is_set():
-            time.sleep(10.0)
-            if self._ws_connected.is_set():
+            time.sleep(2.0)
+            all_states = self._api_request("GET", "/states")
+            if not isinstance(all_states, list):
                 continue
+            state_map = {
+                str(item.get("entity_id") or ""): item.get("state")
+                for item in all_states
+                if isinstance(item, dict) and item.get("entity_id")
+            }
             with self._lock:
                 watchers = list(self._state_listeners)
             for w in watchers:
-                cur = self.get_state(w["entity_id"])
+                if w["entity_id"] not in state_map:
+                    continue
+                cur = state_map[w["entity_id"]]
                 old = w["last_state"]
-                if cur is not None and cur != old:
+                if not w.get("initialized"):
+                    w["last_state"] = cur
+                    w["initialized"] = True
+                    continue
+                if cur != old:
                     w["last_state"] = cur
                     self._cb_pool.submit(self._safe_state_callback, w["cb"], w["entity_id"], old, cur)
 
@@ -203,6 +230,7 @@ class HassRuntime:
             watchers = [w for w in self._state_listeners if w["entity_id"] == entity_id]
             for w in watchers:
                 w["last_state"] = new_state
+                w["initialized"] = True
         if old_state == new_state:
             return
         for w in watchers:
@@ -223,8 +251,8 @@ class HassRuntime:
         async def _ensure_lovelace_resources(ws, asyncio_mod):
             """Registriert eigene Module über die offizielle WS-API statt .storage zu ändern."""
             wanted = {
-                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.0",
-                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.0",
+                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.1",
+                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.1",
             }
             try:
                 await ws.send(json.dumps({"id": 9000, "type": "lovelace/resources"}))
@@ -280,19 +308,17 @@ class HassRuntime:
 
                         await _ensure_lovelace_resources(ws, asyncio)
 
-                        # Nur relevante Events abonnieren: state_changed plus die
-                        # konkret registrierten StockMonitor-Ereignisse.
-                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
-                        with self._lock:
-                            custom_event_types = sorted(self._event_listeners.keys())
-                        for sub_id, event_type in enumerate(custom_event_types, start=2):
-                            await ws.send(json.dumps({
-                                "id": sub_id,
-                                "type": "subscribe_events",
-                                "event_type": event_type,
-                            }))
+                        # Ein einzelnes, bestätigtes Abonnement ist mit alten und
+                        # neuen HA-Versionen am kompatibelsten. Die frühere 4.1.0-
+                        # Implementierung schickte viele Abos ohne deren Resultate
+                        # auszuwerten; dadurch konnten alle Dashboard-Aktionen
+                        # unbemerkt ausfallen.
+                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events"}))
+                        sub_res = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+                        if sub_res.get("type") != "result" or not sub_res.get("success"):
+                            raise RuntimeError(f"subscribe_events abgelehnt: {sub_res}")
                         self._ws_connected.set()
-                        self.log("HA WebSocket Event-Bridge verbunden.")
+                        self.log(f"HA WebSocket Event-Bridge verbunden (Abo-ID {sub_res.get('id')}, alle Events).")
                         self.fire_event("stock_monitor_ha_ready", {})
 
                         while not self._stop_event.is_set():
@@ -303,8 +329,11 @@ class HassRuntime:
                                 ev_type = str(ev.get("event_type") or "")
                                 if ev_type == "state_changed":
                                     self._dispatch_state_changed(ev.get("data") or {})
-                                elif ev_type in custom_event_types:
-                                    self.fire_event(ev_type, ev.get("data") or {})
+                                elif ev_type.startswith("stock_monitor_"):
+                                    ev_data = ev.get("data") or {}
+                                    keys = sorted(ev_data.keys()) if isinstance(ev_data, dict) else []
+                                    self.log(f"HA Event empfangen: {ev_type}; Felder={keys}", level="DEBUG")
+                                    self.fire_event(ev_type, ev_data)
                 except Exception as e:
                     self._ws_connected.clear()
                     self.log(f"HA WebSocket Verbindung unterbrochen ({e}) – Reconnect in 5s...", level="DEBUG")
