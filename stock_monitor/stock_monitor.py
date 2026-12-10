@@ -413,6 +413,11 @@ class StockMonitor(hass.Hass):
         self.buy_cooldown_sec = 86400
         self.tax_rate = 0.26375
         self.tax_allowance_eur = 1000.0
+        # Teilfreistellung für Aktien-ETFs (§20 InvStG, i. d. R. 30 %)
+        try:
+            self.etf_partial_exemption = max(0.0, min(1.0, float(self.args.get("etf_partial_exemption_pct", 30.0) or 30.0) / 100.0))
+        except (TypeError, ValueError):
+            self.etf_partial_exemption = 0.30
         self.crypto_personal_tax_rate = max(0.0, float(self.args.get("crypto_personal_tax_rate_pct", 35.0) or 35.0) / 100.0)
         self.crypto_tax_free_limit_eur = max(0.0, float(self.args.get("crypto_tax_free_limit_eur", 1000.0) or 1000.0))
 
@@ -576,7 +581,7 @@ class StockMonitor(hass.Hass):
             else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
-            f"StockMonitor v4.1.1 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
+            f"StockMonitor v4.1.3 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())}, "
             f"lokale Zeit: {datetime.now().astimezone().isoformat(timespec='seconds')})."
@@ -635,6 +640,74 @@ class StockMonitor(hass.Hass):
     # ==========================================
     # ASSET-KLASSIFIZIERUNG & EINSTELLBARE RESERVE
     # ==========================================
+
+    def _is_etf_ticker(self, ticker: str) -> bool:
+        """ETFs/Fonds werden als reine Bestandspositionen geführt (ohne Signale/KI)."""
+        sym = str(ticker or "").strip().upper()
+        if not sym:
+            return False
+        cfg = (getattr(self, "watchlist", None) or {}).get(sym) or {}
+        if str(cfg.get("asset_type") or "").strip().lower() == "etf":
+            return True
+        f_cache = getattr(self, "fundamentals_cache", None) or {}
+        qt = str((f_cache.get(sym) or {}).get("quote_type") or "").upper()
+        return qt in ("ETF", "MUTUALFUND")
+
+    @staticmethod
+    def _carry_cfg_keys(src: dict, dst: dict) -> dict:
+        for k in ("strategy", "asset_type", "min_price", "max_price"):
+            if k in (src or {}) and src.get(k) is not None:
+                dst[k] = src[k]
+        return dst
+
+    def _build_etf_item(self, ticker: str, cfg: dict, mdata: dict, total_depot_value: float) -> dict:
+        price = float(mdata["price"])
+        buy_in = float(cfg.get("buy_in", 0) or 0)
+        shares = float(cfg.get("shares", 0) or 0)
+        pnl_pct = round(((price - buy_in) / buy_in) * 100.0, 1) if buy_in > 0 else None
+        pos_value = round(price * shares, 2) if (buy_in > 0 and shares > 0) else None
+        pnl_eur = round((price - buy_in) * shares, 2) if (buy_in > 0 and shares > 0) else None
+        weight_pct = round((pos_value / total_depot_value) * 100.0, 1) if (pos_value and total_depot_value > 0) else None
+        name = cfg.get("name", ticker)
+        rec = "📦 ETF – Bestandsposition (keine Signale, keine KI-Analyse)"
+        day = mdata.get("day_chg_pct")
+
+        def _de(v, fmt):
+            return format(v, fmt).replace(",", "X").replace(".", ",").replace("X", ".")
+
+        lines = [
+            f"### 📦 ETF-Position: {name} (`{ticker}`)",
+            f"**Kurs:** {_de(price, '.2f')} €" + (f" ({_de(day, '+.1f')} % heute)" if day is not None else ""),
+        ]
+        if pos_value is not None:
+            lines.append(
+                f"**Position:** {_de(shares, 'g')} Stk. @ {_de(buy_in, '.2f')} € · Wert **{_de(pos_value, ',.2f')} €** · "
+                f"G&V **{_de(pnl_pct, '+.1f')} % ({_de(pnl_eur, '+,.2f')} €)**"
+            )
+        if weight_pct is not None:
+            lines.append(f"**Depotanteil:** {_de(weight_pct, '.1f')} %")
+        if mdata.get("perf_30d_pct") is not None:
+            lines.append(f"**30-Tage-Performance:** {_de(mdata['perf_30d_pct'], '+.1f')} %")
+        lines.append(
+            f"\n*ETFs zählen für Depotwert, Gewichtung und FIFO-Steuer (Teilfreistellung {self.etf_partial_exemption * 100:.0f} %), "
+            f"werden aber nicht mit Kauf-/Verkaufssignalen, Pushes oder KI-Analysen bewertet.*"
+        )
+        return {
+            "name": name, "price": price, "day_chg_pct": day, "fx": mdata.get("fx", 1.0),
+            "pnl_pct": pnl_pct, "pos_value": pos_value, "pnl_eur": pnl_eur, "weight_pct": weight_pct,
+            "rsi": mdata.get("rsi"), "sma50": mdata.get("sma50"), "sma200": mdata.get("sma200"),
+            "sma200_slope": mdata.get("sma200_slope"), "sma200_slope_60d": mdata.get("sma200_slope_60d"),
+            "macd_bullish": mdata.get("macd_bullish"), "perf_30d_pct": mdata.get("perf_30d_pct"),
+            "perf_90d_pct": mdata.get("perf_90d_pct"), "perf_180d_pct": mdata.get("perf_180d_pct"),
+            "rel_strength_30d": None, "atr": None, "support": None, "rvol": None, "days_to_earnings": None,
+            "fundamentals": mdata.get("fundamentals") or {}, "deep_fin": {}, "fair_value": None,
+            "pillars": {"quality": 0, "valuation": 0, "momentum": 0, "risk": 0, "role_weight": "ETF", "total": 0},
+            "total_score": 0, "zones": {}, "buy_zone": None, "sell_zone": None,
+            "trailing_stop_price": None, "trailing_triggered": False, "rr_ratio": 0.0,
+            "vol_profile": {"role": "ETF", "label": "ETF", "atr_sl_mult": 2.5, "tsl_activate_pct": 0.0, "tsl_drop_pct": 0.0, "target_pcts": (0.0, 0.0, 0.0)},
+            "signal": {"is_buy": False, "is_actionable": False, "opp_class": "C", "sell_category": None, "sell_stage": 0, "text": rec},
+            "is_actionable": False, "recommendation": rec, "action_guide": "\n".join(lines), "is_etf": True,
+        }
 
     def _is_crypto_symbol(self, ticker: str) -> bool:
         sym = str(ticker or "").strip().upper()
@@ -1369,6 +1442,8 @@ class StockMonitor(hass.Hass):
 
     def _request_gemini_async(self, ticker: str, item: dict, force: bool = False):
         if not self._has_ai_access_configured():
+            return
+        if (item or {}).get("is_etf") or self._is_etf_ticker(ticker):
             return
         t_u = str(ticker or "").strip().upper()
         if not t_u:
@@ -2168,21 +2243,26 @@ class StockMonitor(hass.Hass):
         stock_map = self.trade_history.setdefault("realized_stock_by_year", {})
         crypto_short_map = self.trade_history.setdefault("realized_crypto_taxable_by_year", {})
         crypto_free_map = self.trade_history.setdefault("realized_crypto_taxfree_by_year", {})
-        if yr_map and not stock_map and not crypto_short_map and not crypto_free_map:
+        etf_map = self.trade_history.setdefault("realized_etf_by_year", {})
+        if yr_map and not stock_map and not crypto_short_map and not crypto_free_map and not etf_map:
             # Einmalige, konservative Migration alter Daten: bisher gab es keine
             # Asset-Trennung, daher wird der Altbestand als Aktien-G&V behandelt.
             stock_map.update({str(k): float(v or 0.0) for k, v in yr_map.items()})
         total_realized = 0.0
         total_est_tax = 0.0
-        years = set(stock_map) | set(crypto_short_map) | set(crypto_free_map)
+        years = set(stock_map) | set(crypto_short_map) | set(crypto_free_map) | set(etf_map)
         for yr in years:
             stock_pnl = float(stock_map.get(yr, 0.0) or 0.0)
             crypto_short_pnl = float(crypto_short_map.get(yr, 0.0) or 0.0)
             crypto_free_pnl = float(crypto_free_map.get(yr, 0.0) or 0.0)
-            total_realized += stock_pnl + crypto_short_pnl + crypto_free_pnl
-            # Aktien werden hier nur innerhalb des Aktien-Topfs verrechnet.
-            stock_taxable = max(0.0, stock_pnl - self.tax_allowance_eur)
-            total_est_tax += round(stock_taxable * self.tax_rate, 2)
+            etf_pnl = float(etf_map.get(yr, 0.0) or 0.0)
+            total_realized += stock_pnl + crypto_short_pnl + crypto_free_pnl + etf_pnl
+            # Aktienverluste sind nur mit Aktiengewinnen verrechenbar (Aktientopf).
+            # ETF-Ergebnisse (nach Teilfreistellung) laufen über den allgemeinen Topf.
+            etf_taxable = etf_pnl * (1.0 - self.etf_partial_exemption)
+            capital_base = max(0.0, stock_pnl) + etf_taxable
+            capital_taxable = max(0.0, capital_base - self.tax_allowance_eur)
+            total_est_tax += round(capital_taxable * self.tax_rate, 2)
             # §23 EStG: Freigrenze, nicht Freibetrag. Wird sie überschritten,
             # ist der gesamte positive kurzfristige Krypto-Gewinn steuerpflichtig.
             if crypto_short_pnl > self.crypto_tax_free_limit_eur:
@@ -2190,9 +2270,34 @@ class StockMonitor(hass.Hass):
         self.trade_history["realized_pnl_eur"] = round(total_realized, 2)
         self.trade_history["taxes_eur"] = round(total_est_tax, 2)
         self.trade_history["tax_estimate_notice"] = (
-            "Grobe Schätzung: Aktien-Topf mit Sparer-Pauschbetrag; Krypto nach §23 EStG, "
+            "Grobe Schätzung: Aktien-Topf + ETFs (Teilfreistellung) mit Sparer-Pauschbetrag; Krypto nach §23 EStG, "
             ">1 Jahr steuerfrei, sonst persönlicher Satz und Freigrenze. Keine Steuerberatung."
         )
+
+    def _historical_close_eur(self, ticker: str, tx_date: str) -> float:
+        """Schlusskurs (EUR) am bzw. kurz vor tx_date – Ersatz-Einstand für Depotüberträge."""
+        try:
+            d = datetime.strptime(str(tx_date)[:10], "%Y-%m-%d").date()
+        except Exception:
+            return 0.0
+        try:
+            tk = yf.Ticker(ticker)
+            hist = tk.history(start=(d - timedelta(days=10)).isoformat(), end=(d + timedelta(days=1)).isoformat(), auto_adjust=False)
+            if hist is None or hist.empty or "Close" not in hist:
+                return 0.0
+            close = float(hist["Close"].dropna().iloc[-1])
+            currency = None
+            try:
+                currency = tk.fast_info.get("currency")
+            except Exception:
+                currency = None
+            if not currency:
+                currency = "EUR" if ticker.upper().endswith((".DE", ".F", ".PA", ".AS", ".MI", ".MC", ".BR", ".VI", ".HE", ".LS")) else "USD"
+            fx, _, _ = self._get_fx_to_eur(currency)
+            return round(close * fx, 4) if close > 0 else 0.0
+        except Exception as e:
+            self.log(f"Historischer Kurs für {ticker} am {tx_date} nicht abrufbar: {e}", level="DEBUG")
+            return 0.0
 
     def _resolve_isin_or_ticker(self, raw_symbol: str, asset_name: str = "") -> str:
         sym = str(raw_symbol or "").strip().upper()
@@ -2369,14 +2474,24 @@ class StockMonitor(hass.Hass):
                     norm = {k.strip().lower(): (v.strip() if v else "") for k, v in row.items() if k}
                     category = norm.get("category", "").upper()
                     asset_class = norm.get("asset_class", "").upper()
-                    if category and category not in ("TRADING", "TRADE", "ORDER"):
-                        continue
-
                     raw_type = (
                         norm.get("type") or norm.get("typ") or norm.get("side")
                         or norm.get("action") or norm.get("transaktion") or ""
                     ).upper()
-                    if any(k in raw_type for k in ("BUY", "KAUF", "SPARPLAN", "LONG")):
+                    is_delivery = False
+                    if category in ("DELIVERY", "TRANSFER", "DEPOT_TRANSFER"):
+                        # Depotüberträge (z. B. FREE_RECEIPT): Stücke ohne Kaufpreis.
+                        if any(k in raw_type for k in ("RECEIPT", "INBOUND", "TRANSFER_IN", "EINGANG", "EINBUCHUNG")):
+                            tx_type = "BUY"
+                            is_delivery = True
+                        elif any(k in raw_type for k in ("FREE_DELIVERY", "OUTBOUND", "TRANSFER_OUT", "AUSGANG", "AUSBUCHUNG")):
+                            tx_type = "SELL"
+                            is_delivery = True
+                        else:
+                            continue
+                    elif category and category not in ("TRADING", "TRADE", "ORDER"):
+                        continue
+                    elif any(k in raw_type for k in ("BUY", "KAUF", "SPARPLAN", "LONG")):
                         tx_type = "BUY"
                     elif any(k in raw_type for k in ("SELL", "VERKAUF", "CLOSE")):
                         tx_type = "SELL"
@@ -2394,8 +2509,7 @@ class StockMonitor(hass.Hass):
                     ticker = self._resolve_isin_or_ticker(raw_sym, name)
                     if not ticker:
                         continue
-                    if asset_class == "FUND" and ticker not in self.watchlist:
-                        continue
+                    is_fund_row = asset_class in ("FUND", "ETF", "ETP") or self._is_etf_ticker(ticker)
                     if ticker in self.watchlist and self.watchlist[ticker].get("name"):
                         name = self.watchlist[ticker]["name"]
 
@@ -2415,13 +2529,29 @@ class StockMonitor(hass.Hass):
                         norm.get("date") or norm.get("datum") or norm.get("datetime")
                         or norm.get("open date") or ""
                     ).strip()
-                    if not tx_date or shares <= 0 or price <= 0:
+                    if not tx_date or shares <= 0:
                         continue
-
-                    currency = (norm.get("currency") or norm.get("währung") or "EUR").strip()
-                    fx, _, _ = self._get_fx_to_eur(currency)
-                    price_eur = round(price * fx, 4)
-                    fee_eur = round(fee * fx, 2)
+                    est_cost = False
+                    if price <= 0:
+                        if not is_delivery:
+                            continue
+                        price_eur = self._historical_close_eur(ticker, tx_date)
+                        fee_eur = 0.0
+                        if price_eur <= 0:
+                            self.log(
+                                f"Depotübertrag {name} ({ticker}, {tx_date}, {shares:g} Stk.) ohne Kurs – "
+                                f"übersprungen. Bitte Position manuell anlegen.", level="WARNING")
+                            continue
+                        est_cost = True
+                        self.log(
+                            f"Depotübertrag {name} ({ticker}, {tx_date}): {shares:g} Stk. mit Ersatz-Einstand "
+                            f"{price_eur:.2f} € (Kurs am Übertragstag) eingebucht – echten Einstand ggf. per ✏️ korrigieren.",
+                            level="INFO")
+                    else:
+                        currency = (norm.get("currency") or norm.get("währung") or "EUR").strip()
+                        fx, _, _ = self._get_fx_to_eur(currency)
+                        price_eur = round(price * fx, 4)
+                        fee_eur = round(fee * fx, 2)
 
                     raw_tx_id = norm.get("transaction_id") or norm.get("position id") or norm.get("order_id") or ""
                     if raw_tx_id:
@@ -2441,6 +2571,8 @@ class StockMonitor(hass.Hass):
                         "price": price_eur,
                         "fee": fee_eur,
                         "tx_id": tx_id,
+                        "is_fund": is_fund_row,
+                        "est_cost": est_cost,
                     })
 
                 if not parsed_rows:
@@ -2479,9 +2611,9 @@ class StockMonitor(hass.Hass):
                             new_shares = round(sum(float(l["shares"]) for l in lots), 4)
                             new_buy_in = round(total_cost / new_shares, 2) if new_shares > 0 else 0.0
 
-                            new_entry = {"name": name, "buy_in": new_buy_in, "shares": new_shares}
-                            if "strategy" in cur_cfg:
-                                new_entry["strategy"] = cur_cfg["strategy"]
+                            new_entry = self._carry_cfg_keys(cur_cfg, {"name": name, "buy_in": new_buy_in, "shares": new_shares})
+                            if r.get("is_fund"):
+                                new_entry["asset_type"] = "etf"
                             self.watchlist[ticker] = new_entry
 
                             if ticker not in self.alert_state:
@@ -2507,8 +2639,12 @@ class StockMonitor(hass.Hass):
                             if shares > avail_lot_shares + 0.0001:
                                 msg = f"{ticker} ({tx_date}): Verkauf {shares:g} > Bestand {avail_lot_shares:g}"
                                 oversell_warnings.append(msg)
-                                self.log(f"CSV-Verkauf übersteigt Bestand ({msg}) – Zeile wird zur Prüfung markiert.", level="WARNING")
-                                continue
+                                if avail_lot_shares <= 0.0001:
+                                    self.log(f"CSV-Verkauf ohne passenden Kauf ({msg}) – Kauf liegt vermutlich vor dem Exportzeitraum, Zeile übersprungen.", level="WARNING")
+                                    continue
+                                # Vorhandenen Bestand vollständig schließen statt die Position
+                                # stehen zu lassen. G&V/Steuer nur für den gedeckten Teil.
+                                self.log(f"CSV-Verkauf übersteigt Bestand ({msg}) – vorhandener Bestand wird vollständig verkauft, Rest ignoriert.", level="WARNING")
 
                             sell_qty = min(shares, avail_lot_shares)
                             if sell_qty <= 0.0001:
@@ -2555,24 +2691,27 @@ class StockMonitor(hass.Hass):
                                 free_map = self.trade_history.setdefault("realized_crypto_taxfree_by_year", {})
                                 short_map[tx_year] = round(float(short_map.get(tx_year, 0.0)) + crypto_short_pnl, 2)
                                 free_map[tx_year] = round(float(free_map.get(tx_year, 0.0)) + crypto_free_pnl, 2)
+                            elif r.get("is_fund") or str(cur_cfg.get("asset_type") or "").lower() == "etf":
+                                etf_map = self.trade_history.setdefault("realized_etf_by_year", {})
+                                etf_map[tx_year] = round(float(etf_map.get(tx_year, 0.0)) + stock_fifo_pnl, 2)
                             else:
                                 stock_map = self.trade_history.setdefault("realized_stock_by_year", {})
                                 stock_map[tx_year] = round(float(stock_map.get(tx_year, 0.0)) + stock_fifo_pnl, 2)
 
                             rem_shares = round(sum(float(l["shares"]) for l in lots), 4)
                             if rem_shares <= 0.0001:
-                                reset_entry = {"name": name, "buy_in": 0.0, "shares": 0.0}
-                                if "strategy" in cur_cfg:
-                                    reset_entry["strategy"] = cur_cfg["strategy"]
+                                reset_entry = self._carry_cfg_keys(cur_cfg, {"name": name, "buy_in": 0.0, "shares": 0.0})
+                                if r.get("is_fund"):
+                                    reset_entry["asset_type"] = "etf"
                                 self.watchlist[ticker] = reset_entry
                                 self.trade_history["fifo_lots"][ticker] = []
                                 self._reset_position_state(ticker, preserve_strategy=True)
                             else:
                                 rem_cost = sum(float(l["shares"]) * float(l["price"]) + float(l.get("fee", 0.0)) for l in lots)
                                 rem_buy_in = round(rem_cost / rem_shares, 2)
-                                new_entry = {"name": name, "buy_in": rem_buy_in, "shares": rem_shares}
-                                if "strategy" in cur_cfg:
-                                    new_entry["strategy"] = cur_cfg["strategy"]
+                                new_entry = self._carry_cfg_keys(cur_cfg, {"name": name, "buy_in": rem_buy_in, "shares": rem_shares})
+                                if r.get("is_fund"):
+                                    new_entry["asset_type"] = "etf"
                                 self.watchlist[ticker] = new_entry
 
                             self.trade_history["fees_eur"] = round(self.trade_history.get("fees_eur", 0.0) + fee, 2)
@@ -2636,6 +2775,7 @@ class StockMonitor(hass.Hass):
                 "free_cashflow": info.get("freeCashflow"),
                 "ebitda": info.get("ebitda"),
                 "shares_outstanding": info.get("sharesOutstanding"),
+                "quote_type": info.get("quoteType"),
                 "market_cap": info.get("marketCap"),
                 "beta": info.get("beta"),
                 "dividend_yield": info.get("dividendYield"),
@@ -3090,6 +3230,8 @@ class StockMonitor(hass.Hass):
                 continue
             pv = float(item["pos_value"])
             weights[ticker] = pv / total_depot_value
+            if item.get("is_etf"):
+                continue
 
             price = float(item["price"])
             shares = float(self.watchlist.get(ticker, {}).get("shares", 0) or 0)
@@ -3484,7 +3626,7 @@ class StockMonitor(hass.Hass):
 
             wl_non_crypto = {
                 k.upper() for k in self.watchlist.keys()
-                if not self._is_crypto_symbol(k)
+                if not self._is_crypto_symbol(k) and not self._is_etf_ticker(k)
             }
             unique_symbols = sorted(
                 list({
@@ -3587,7 +3729,7 @@ class StockMonitor(hass.Hass):
                             }
             for sym_wl, cfg_wl in self.watchlist.items():
                 sym_u = sym_wl.upper()
-                if self._is_crypto_symbol(sym_u):
+                if self._is_crypto_symbol(sym_u) or self._is_etf_ticker(sym_u):
                     continue
                 if sym_u not in all_pool_candidates:
                     all_pool_candidates[sym_u] = {
@@ -4139,7 +4281,7 @@ class StockMonitor(hass.Hass):
         min_news_dt = today_dt - timedelta(days=7)
         intel_cache = self._load_ticker_intel_cache()
 
-        valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it]
+        valid_tickers = [t for t, it in sorted(evaluated_items.items()) if it and not it.get("is_etf") and not self._is_etf_ticker(t)]
         if not valid_tickers:
             return
 
@@ -4524,6 +4666,7 @@ class StockMonitor(hass.Hass):
         watchlist_items = []
         depot_val = 0.0
         crypto_val = 0.0
+        etf_val = 0.0
         depot_cost = 0.0
         depot_pnl_eur = 0.0
 
@@ -4534,6 +4677,15 @@ class StockMonitor(hass.Hass):
             cfg = eff_wl.get(t, {})
             buy_in = float(cfg.get("buy_in", 0) or 0)
             shares = float(cfg.get("shares", 0) or 0)
+            if it.get("is_etf"):
+                # ETFs: nur Vermögenswert, keine Signal-/Risiko-Auswertung im Briefing.
+                if buy_in > 0 and shares > 0:
+                    pv = float(it["price"]) * shares
+                    depot_val += pv
+                    etf_val += pv
+                    depot_cost += buy_in * shares
+                    depot_pnl_eur += (float(it["price"]) - buy_in) * shares
+                continue
             if buy_in > 0:
                 depot_items.append((t, it, buy_in, shares))
                 if shares > 0:
@@ -4546,11 +4698,11 @@ class StockMonitor(hass.Hass):
             else:
                 watchlist_items.append((t, it))
 
-        stock_val = max(0.0, depot_val - crypto_val)
+        stock_val = max(0.0, depot_val - crypto_val - etf_val)
         total_wealth = depot_val + free_cash
         depot_pnl_pct = ((depot_val - depot_cost) / depot_cost * 100.0) if depot_cost > 0 else 0.0
 
-        stress_equity_20 = round(stock_val * 0.20, 0)
+        stress_equity_20 = round((stock_val + etf_val) * 0.20, 0)
         stress_crypto_40 = round(crypto_val * 0.40, 0)
         stress_combo = stress_equity_20 + stress_crypto_40
         stress_combo_pct = (stress_combo / total_wealth * 100.0) if total_wealth > 0 else 0.0
@@ -4621,7 +4773,7 @@ class StockMonitor(hass.Hass):
             f"### 🌅 {now_str}",
             "#### 1. Depotstatus & Stressszenarien",
             f"- **Gesamtvermögen:** **{total_wealth:,.0f} €** (Investiert: **{depot_val:,.0f} €** · Cash: **{free_cash:,.0f} €**)".replace(",", "."),
-            f"- **Aufteilung:** Aktien **{stock_val:,.0f} €** ({(stock_val / depot_val * 100 if depot_val else 0):.0f}%) · Krypto **{crypto_val:,.0f} €** ({(crypto_val / depot_val * 100 if depot_val else 0):.0f}%) · Gesamt-G&V: **{depot_pnl_pct:+.1f}% ({depot_pnl_eur:+,.0f} €)**".replace(",", "."),
+            f"- **Aufteilung:** Aktien **{stock_val:,.0f} €** ({(stock_val / depot_val * 100 if depot_val else 0):.0f}%) · ETF **{etf_val:,.0f} €** ({(etf_val / depot_val * 100 if depot_val else 0):.0f}%) · Krypto **{crypto_val:,.0f} €** ({(crypto_val / depot_val * 100 if depot_val else 0):.0f}%) · Gesamt-G&V: **{depot_pnl_pct:+.1f}% ({depot_pnl_eur:+,.0f} €)**".replace(",", "."),
             (
                 f"  <small>📉 Stressszenario: Aktien -20 % / Krypto -40 % → möglicher Gesamtverlust: **-{stress_combo:,.0f} €** "
                 f"({stress_combo_pct:.1f} % des Gesamtvermögens) · *Modellannahmen, keine Prognose; Wechselwirkungen nicht berücksichtigt.*</small>"
@@ -4883,7 +5035,7 @@ class StockMonitor(hass.Hass):
     def _get_feed_news_7d(self, ticker: str) -> list[dict]:
         """Holt wichtige Nachrichten der letzten 7 Tage ohne KI (max. 1x pro Tag)."""
         sym = str(ticker or "").strip().upper()
-        if not sym or self._is_crypto_symbol(sym):
+        if not sym or self._is_crypto_symbol(sym) or self._is_etf_ticker(sym):
             return []
 
         today_dt = datetime.now().date()
@@ -5098,6 +5250,8 @@ class StockMonitor(hass.Hass):
     def get_sector(self, ticker: str) -> str:
         if ticker in self.sector_map:
             return self.sector_map[ticker]
+        if self._is_etf_ticker(ticker):
+            return "ETF"
         if self._is_crypto_symbol(ticker):
             return "Krypto"
         if ticker in self.dynamic_sector_cache:
@@ -5170,6 +5324,8 @@ class StockMonitor(hass.Hass):
                 "max_price": max_p_val,
             }
 
+            if str(old_cfg.get("asset_type") or "").lower() == "etf" or raw_strat == "etf":
+                new_entry["asset_type"] = "etf"
             if raw_strat in ("core", "swing"):
                 chosen_role = "Core" if raw_strat == "core" else "Swing"
                 new_entry["strategy"] = raw_strat
@@ -7811,6 +7967,26 @@ price, zones["sell_1"], smart_sl)
             if buy_in <= 0 and only_watchlist_alerts and not item["is_actionable"]:
                 continue
 
+            if item.get("is_etf"):
+                e_price = item["price"]
+                e_day = f"<br><small>({item['day_chg_pct']:+.1f}%)</small>" if item.get("day_chg_pct") is not None else ""
+                if buy_in > 0:
+                    if shares > 0 and item.get("pos_value") is not None:
+                        e_sign = "+" if (item.get("pnl_pct") or 0) >= 0 else ""
+                        e_pos = f"**{item['pos_value']:.0f}€** ({shares:g} Stk.)<br>{e_sign}{item['pnl_pct']:.1f}% ({e_sign}{item['pnl_eur']:.0f}€)"
+                    else:
+                        e_pos = f"Buy-In {buy_in:.2f}€"
+                    depot_rows.append(
+                        f"| [**{name}**](#info-{ticker}) (`{ticker}`) | **{e_price:.2f}€**{e_day} | {e_pos} | ETF | - | - | - | - | - | {item['recommendation']} | {action_links} |"
+                    )
+                    has_depot = True
+                else:
+                    watchlist_rows.append(
+                        f"| [**{name}**](#info-{ticker}) (`{ticker}`) | **{e_price:.2f}€**{e_day} | ETF | - | - | - | - | - | {item['recommendation']} | {action_links} |"
+                    )
+                    has_watchlist = True
+                continue
+
             price = item["price"]
             day_chg = item["day_chg_pct"]
             day_badge = f"<br><small>({day_chg:+.1f}%)</small>" if day_chg is not None else ""
@@ -7898,6 +8074,17 @@ price, zones["sell_1"], smart_sl)
             if buy_in <= 0 and only_watchlist_alerts and not item["is_actionable"]:
                 continue
 
+            if item.get("is_etf"):
+                e_day = f" ({item['day_chg_pct']:+.1f}%)" if item.get("day_chg_pct") is not None else ""
+                e_lines = [f"### [**{name}**](#info-{ticker}) (`{ticker}`) · **{item['price']:.2f} €**{e_day}"]
+                if buy_in > 0 and shares > 0 and item.get("pos_value") is not None:
+                    e_sign = "+" if (item.get("pnl_pct") or 0) >= 0 else ""
+                    e_lines.append(f"Position: **{item['pos_value']:.0f} €** ({shares:g} Stk. @ {buy_in:.2f} €) · **{e_sign}{item['pnl_pct']:.1f}% ({e_sign}{item['pnl_eur']:.0f} €)**")
+                e_lines.append(f"**{item['recommendation']}**")
+                e_lines.append(actions)
+                (depot_cards if buy_in > 0 else watchlist_cards).append("\n".join(e_lines) + "\n\n---")
+                continue
+
             price = item["price"]
             day_chg = item["day_chg_pct"]
             day_str = f" ({day_chg:+.1f}%)" if day_chg is not None else ""
@@ -7947,6 +8134,7 @@ price, zones["sell_1"], smart_sl)
         stock_y = float((th.get("realized_stock_by_year") or {}).get(year, 0.0) or 0.0)
         crypto_short_y = float((th.get("realized_crypto_taxable_by_year") or {}).get(year, 0.0) or 0.0)
         crypto_free_y = float((th.get("realized_crypto_taxfree_by_year") or {}).get(year, 0.0) or 0.0)
+        etf_y = float((th.get("realized_etf_by_year") or {}).get(year, 0.0) or 0.0)
         total = float(th.get("realized_pnl_eur", 0.0) or 0.0)
         fees = float(th.get("fees_eur", 0.0) or 0.0)
         taxes = float(th.get("taxes_eur", 0.0) or 0.0)
@@ -7959,6 +8147,7 @@ price, zones["sell_1"], smart_sl)
             f"| Geschätzte Steuern | **{taxes:,.2f} €** |\n"
             f"| Realisiert nach Steuerschätzung | **{net:,.2f} €** |\n"
             f"| Aktien-G&V {year} | {stock_y:,.2f} € |\n"
+            f"| ETF-G&V {year} (vor {self.etf_partial_exemption * 100:.0f} % Teilfreistellung) | {etf_y:,.2f} € |\n"
             f"| Krypto ≤ 1 Jahr {year} | {crypto_short_y:,.2f} € |\n"
             f"| Krypto > 1 Jahr {year} (geschätzt steuerfrei) | {crypto_free_y:,.2f} € |\n\n"
             f"<small>⚠️ {th.get('tax_estimate_notice', 'Grobe Schätzung, keine Steuerberatung.')}</small>"
@@ -7984,6 +8173,7 @@ price, zones["sell_1"], smart_sl)
         stock_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_stock_by_year") or {}).values())
         crypto_short_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_crypto_taxable_by_year") or {}).values())
         crypto_free_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_crypto_taxfree_by_year") or {}).values())
+        etf_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_etf_by_year") or {}).values())
 
         self.last_depot_md = depot_md
         self.last_watchlist_md = watchlist_md
@@ -7995,6 +8185,10 @@ price, zones["sell_1"], smart_sl)
             item = self.last_evaluated_items.get(t) or self.scanner_evaluated_items.get(t)
             if item is None:
                 item = self._build_on_demand_scanner_item(t)
+            if item and item.get("is_etf"):
+                selected_chart_url = self.generate_stock_chart(t, item, self.get_selected_chart_period())
+                selected_info_md = item.get("action_guide") or ""
+                item = None
             if item:
                 period_label = self.get_selected_chart_period()
                 selected_chart_url = self.generate_stock_chart(t, item, period_label)
@@ -8035,6 +8229,7 @@ price, zones["sell_1"], smart_sl)
                 "realized_stock_pnl_eur": round(stock_total, 2),
                 "realized_crypto_taxable_pnl_eur": round(crypto_short_total, 2),
                 "realized_crypto_taxfree_pnl_eur": round(crypto_free_total, 2),
+                "realized_etf_pnl_eur": round(etf_total, 2),
                 "tax_estimate_notice": self.trade_history.get("tax_estimate_notice", ""),
                 "available_push_devices": ", ".join(sorted(self.detected_mobile_services.keys())),
                 **self.license_client.get_status_summary(),
@@ -8183,6 +8378,8 @@ price, zones["sell_1"], smart_sl)
                 self.log(f"Gebündelter Yahoo-Tageskursabruf fehlgeschlagen, nutze Einzelabruf: {e}", level="DEBUG")
 
         def fetch_bundle(sym: str):
+            if self._is_etf_ticker(sym):
+                return self.get_market_data(sym, usd_to_eur, lightweight=True), {}
             m = self.get_market_data(sym, usd_to_eur)
             d = self.get_deep_financials_cached(sym)
             return m, d
@@ -8209,6 +8406,7 @@ price, zones["sell_1"], smart_sl)
                     missing_quote_tickers.append(cfg.get("name", ticker))
 
         evaluated_items = {}
+        etf_flags_changed = False
         for ticker, cfg in sorted_items:
             mdata = market_cache.get(ticker)
             deep_fin = deep_cache.get(ticker, {})
@@ -8217,6 +8415,16 @@ price, zones["sell_1"], smart_sl)
 
             if mdata is None:
                 evaluated_items[ticker] = None
+                continue
+
+            quote_type = str((mdata.get("fundamentals") or {}).get("quote_type") or "").upper()
+            if self._is_etf_ticker(ticker) or quote_type in ("ETF", "MUTUALFUND"):
+                if str(cfg.get("asset_type") or "").lower() != "etf":
+                    with self._state_guard:
+                        if ticker in self.watchlist:
+                            self.watchlist[ticker]["asset_type"] = "etf"
+                            etf_flags_changed = True
+                evaluated_items[ticker] = self._build_etf_item(ticker, cfg, mdata, total_depot_value)
                 continue
 
             price = mdata["price"]
@@ -8502,5 +8710,7 @@ price, zones["sell_1"], smart_sl)
             if sel_item:
                 self._request_gemini_async(self.selected_info_ticker, sel_item, force=False)
 
+        if etf_flags_changed:
+            self.save_watchlist()
         if state_changed:
             self.save_state()
