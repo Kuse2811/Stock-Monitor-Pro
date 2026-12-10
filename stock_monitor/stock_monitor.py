@@ -5131,7 +5131,8 @@ class StockMonitor(hass.Hass):
             rr_ratio = sw_info["eval_crv"]
         else:
             smart_sl = self.calculate_smart_sl(price, mdata["support"], mdata["atr"], vol_prof)
-            rr_ratio = self.calculate_rr_ratio(price, zones["sell_1"], smart_sl)
+            rr_ratio = self.calculate_rr_ratio(
+price, zones["sell_1"], smart_sl)
 
         sig = self.evaluate_signal(
             ticker, price, 0.0, 0.0, 0.0, None, mdata["rsi"], mdata["prev_rsi"],
@@ -5406,27 +5407,29 @@ class StockMonitor(hass.Hass):
         values = [val for _, val in sorted_sectors]
 
         try:
-            fig, ax = plt.subplots(figsize=(5.2, 3.6), dpi=130)
+            fig, ax = plt.subplots(figsize=(4.6, 2.05), dpi=130)
             fig.patch.set_facecolor("#1c1c1c")
+            ax.set_facecolor("#1c1c1c")
+            fig.subplots_adjust(left=0.02, right=0.58, top=0.98, bottom=0.02)
             colors = ["#38bdf8", "#22c55e", "#f59e0b", "#a855f7", "#ef4444", "#14b8a6", "#f97316", "#ec4899"]
             wedges, _ = ax.pie(
                 values,
+                radius=0.92,
                 startangle=140,
                 colors=colors[: len(values)],
-                wedgeprops={"width": 0.45, "edgecolor": "#1c1c1c", "linewidth": 1.5},
+                wedgeprops={"width": 0.34, "edgecolor": "#1c1c1c", "linewidth": 1.5},
             )
+            ax.set_aspect("equal")
             ax.legend(
                 wedges,
                 labels,
                 loc="center left",
-                bbox_to_anchor=(0.95, 0.5),
+                bbox_to_anchor=(0.98, 0.5),
+                frameon=False,
                 fontsize=8.5,
-                facecolor="#1c1c1c",
-                edgecolor="none",
                 labelcolor="#e5e7eb",
             )
-            plt.tight_layout()
-            plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+            plt.savefig(pie_path, facecolor=fig.get_facecolor(), bbox_inches="tight", pad_inches=0.02)
             plt.close(fig)
             return f"/local/depot_pie.png?v={int(time.time())}"
         except Exception as e:
