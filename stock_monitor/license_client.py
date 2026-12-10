@@ -103,6 +103,15 @@ class LicenseClient:
 
         st["license_key"] = self.license_key
         st["machine_id"] = self.get_machine_fingerprint()
+        # Ein positiver Offline-Status darf nur aus einer weiterhin gültig
+        # signierten Serverantwort stammen. Nutzungszähler bleiben erhalten.
+        if (st.get("valid") or st.get("base_active") or st.get("pro_active")) and not self._verify_payload_signature(st):
+            usage = st.get("ai_usage_by_day") if isinstance(st.get("ai_usage_by_day"), dict) else {}
+            st = self._default_state()
+            st["ai_usage_by_day"] = usage
+            st["status"] = "invalid_cache_signature"
+            st["base_status"] = "invalid_cache_signature"
+            st["message"] = "Lokaler Lizenz-Cache war nicht authentisch signiert; erneute Online-Prüfung erforderlich."
         if "pro_active" not in st:
             st["pro_active"] = bool(st.get("valid"))
         if "base_active" not in st:
@@ -128,8 +137,12 @@ class LicenseClient:
         if parent:
             os.makedirs(parent, exist_ok=True)
         tmp = f"{self.cache_file}.{os.getpid()}.tmp"
+        disk_state = dict(self.state)
+        # Der Schlüssel liegt bereits geschützt in /data/options.json und wird
+        # nicht zusätzlich im beschreibbaren /config-Cache dupliziert.
+        disk_state["license_key"] = ""
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2, ensure_ascii=False)
+            json.dump(disk_state, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.cache_file)
@@ -280,7 +293,7 @@ class LicenseClient:
                 return dict(self.state)
 
             except urllib.error.HTTPError as he:
-                if he.code in (401, 403, 404, 410, 422):
+                if he.code in (401, 403, 410, 422):
                     self.state["valid"] = False
                     self.state["base_active"] = False
                     self.state["pro_active"] = False
@@ -291,6 +304,8 @@ class LicenseClient:
                     self.state["last_verified_ts"] = now_ts
                     self._save_state_locked()
                     return dict(self.state)
+                # 404 ist typischerweise ein Reverse-Proxy-/Routingfehler und
+                # keine fachliche Lizenzablehnung.
                 return self._evaluate_offline_grace_locked(now_ts, f"Lizenzserver HTTP {he.code}")
             except Exception as e:
                 return self._evaluate_offline_grace_locked(now_ts, f"Lizenzserver nicht erreichbar ({e})")
@@ -440,7 +455,14 @@ class LicenseClient:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def generate_ai_via_proxy(self, prompt: str, model: str | None = None, temperature: float = 0.2) -> dict:
+    def generate_ai_via_proxy(
+        self,
+        prompt: str,
+        model: str | None = None,
+        temperature: float = 0.2,
+        json_mode: bool = False,
+        enable_search: bool = False,
+    ) -> dict:
         if not self.server_url or not self.license_key:
             raise RuntimeError("Lizenzserver oder Lizenzschlüssel für KI-Proxy nicht konfiguriert.")
         req_payload = {
@@ -448,6 +470,8 @@ class LicenseClient:
             "machine_id": self.get_machine_fingerprint(),
             "prompt": prompt,
             "temperature": temperature,
+            "json_mode": bool(json_mode),
+            "enable_search": bool(enable_search),
         }
         clean_model = str(model or "").strip()
         if clean_model:
