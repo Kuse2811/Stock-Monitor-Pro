@@ -209,14 +209,16 @@ class HassRuntime:
                 if w["entity_id"] not in state_map:
                     continue
                 cur = state_map[w["entity_id"]]
-                old = w["last_state"]
-                if not w.get("initialized"):
+                with self._lock:
+                    old = w["last_state"]
+                    if not w.get("initialized"):
+                        w["last_state"] = cur
+                        w["initialized"] = True
+                        continue
+                    if cur == old:
+                        continue
                     w["last_state"] = cur
-                    w["initialized"] = True
-                    continue
-                if cur != old:
-                    w["last_state"] = cur
-                    self._cb_pool.submit(self._safe_state_callback, w["cb"], w["entity_id"], old, cur)
+                self._cb_pool.submit(self._safe_state_callback, w["cb"], w["entity_id"], old, cur)
 
     def _dispatch_state_changed(self, event_data: dict):
         entity_id = str((event_data or {}).get("entity_id") or "")
@@ -226,14 +228,19 @@ class HassRuntime:
         new_obj = (event_data or {}).get("new_state") or {}
         old_state = old_obj.get("state") if isinstance(old_obj, dict) else None
         new_state = new_obj.get("state") if isinstance(new_obj, dict) else None
+        to_call = []
         with self._lock:
-            watchers = [w for w in self._state_listeners if w["entity_id"] == entity_id]
-            for w in watchers:
+            for w in self._state_listeners:
+                if w["entity_id"] != entity_id:
+                    continue
+                # Nur auslösen, wenn der REST-Abgleich diese Änderung nicht
+                # bereits verarbeitet hat (verhindert doppelte Aktionen).
+                already_seen = w.get("initialized") and w["last_state"] == new_state
                 w["last_state"] = new_state
                 w["initialized"] = True
-        if old_state == new_state:
-            return
-        for w in watchers:
+                if old_state != new_state and not already_seen:
+                    to_call.append(w)
+        for w in to_call:
             self._cb_pool.submit(self._safe_state_callback, w["cb"], entity_id, old_state, new_state)
 
     def _listen_ha_ws_events(self):
@@ -245,17 +252,16 @@ class HassRuntime:
         except ImportError:
             self.log("Paket 'websockets' fehlt – HA-Events über WebSocket inaktiv.", level="WARNING")
             return
-
         ws_url = "ws://supervisor/core/websocket"
 
-        async def _ensure_lovelace_resources(ws, asyncio_mod):
+        async def _ensure_lovelace_resources(ws, asyncio_mod, next_id):
             """Registriert eigene Module über die offizielle WS-API statt .storage zu ändern."""
             wanted = {
-                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.1",
-                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.1",
+                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.2",
+                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.2",
             }
             try:
-                await ws.send(json.dumps({"id": 9000, "type": "lovelace/resources"}))
+                await ws.send(json.dumps({"id": next_id(), "type": "lovelace/resources"}))
                 raw = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
                 if raw.get("type") != "result" or not raw.get("success"):
                     self.log("Lovelace-Ressourcen konnten nicht per API gelesen werden (evtl. YAML-Modus).", level="WARNING")
@@ -265,14 +271,13 @@ class HassRuntime:
                     str(item.get("url") or "").split("?", 1)[0]: item
                     for item in resources if isinstance(item, dict)
                 }
-                cmd_id = 9001
                 for base_url, versioned_url in wanted.items():
                     existing = by_base.get(base_url)
                     if existing:
                         if str(existing.get("url") or "") == versioned_url and str(existing.get("type") or existing.get("res_type") or "") == "module":
                             continue
                         payload = {
-                            "id": cmd_id,
+                            "id": next_id(),
                             "type": "lovelace/resources/update",
                             "resource_id": existing.get("id"),
                             "res_type": "module",
@@ -280,7 +285,7 @@ class HassRuntime:
                         }
                     else:
                         payload = {
-                            "id": cmd_id,
+                            "id": next_id(),
                             "type": "lovelace/resources/create",
                             "res_type": "module",
                             "url": versioned_url,
@@ -288,15 +293,14 @@ class HassRuntime:
                     await ws.send(json.dumps(payload))
                     result = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
                     if result.get("type") != "result" or not result.get("success"):
-                        self.log(f"Lovelace-Ressource {base_url} konnte nicht registriert werden.", level="WARNING")
-                    cmd_id += 1
+                        self.log(f"Lovelace-Ressource {base_url} konnte nicht registriert werden: {result.get('error')}", level="WARNING")
             except Exception as e:
                 self.log(f"Lovelace-Ressourcenregistrierung übersprungen: {e}", level="DEBUG")
 
         async def _ws_loop():
             while not self._stop_event.is_set():
                 try:
-                    async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                    async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, max_size=None) as ws:
                         auth_req = json.loads(await ws.recv())
                         if auth_req.get("type") == "auth_required":
                             await ws.send(json.dumps({"type": "auth", "access_token": self.supervisor_token}))
@@ -306,34 +310,47 @@ class HassRuntime:
                                 await asyncio.sleep(10)
                                 continue
 
-                        await _ensure_lovelace_resources(ws, asyncio)
+                        # HA verlangt pro Verbindung streng steigende Nachrichten-IDs.
+                        # Ursache des 4.1.1-Fehlers: Lovelace-Befehle nutzten 9000+,
+                        # danach kam subscribe_events mit ID 1 -> "id_reuse".
+                        id_counter = {"value": 0}
 
-                        # Ein einzelnes, bestätigtes Abonnement ist mit alten und
-                        # neuen HA-Versionen am kompatibelsten. Die frühere 4.1.0-
-                        # Implementierung schickte viele Abos ohne deren Resultate
-                        # auszuwerten; dadurch konnten alle Dashboard-Aktionen
-                        # unbemerkt ausfallen.
-                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events"}))
-                        sub_res = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-                        if sub_res.get("type") != "result" or not sub_res.get("success"):
+                        def next_id():
+                            id_counter["value"] += 1
+                            return id_counter["value"]
+
+                        await _ensure_lovelace_resources(ws, asyncio, next_id)
+
+                        sub_id = next_id()
+                        await ws.send(json.dumps({"id": sub_id, "type": "subscribe_events"}))
+                        sub_res = None
+                        # Bis zur passenden Antwort lesen (robust gegen verspätete Antworten).
+                        for _ in range(20):
+                            candidate = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+                            if candidate.get("type") == "result" and candidate.get("id") == sub_id:
+                                sub_res = candidate
+                                break
+                        if not sub_res or not sub_res.get("success"):
                             raise RuntimeError(f"subscribe_events abgelehnt: {sub_res}")
+
                         self._ws_connected.set()
-                        self.log(f"HA WebSocket Event-Bridge verbunden (Abo-ID {sub_res.get('id')}, alle Events).")
+                        self.log(f"HA WebSocket Event-Bridge verbunden (Abo-ID {sub_id}, alle Events).")
                         self.fire_event("stock_monitor_ha_ready", {})
 
                         while not self._stop_event.is_set():
                             raw_msg = await ws.recv()
                             msg = json.loads(raw_msg)
-                            if msg.get("type") == "event":
-                                ev = msg.get("event") or {}
-                                ev_type = str(ev.get("event_type") or "")
-                                if ev_type == "state_changed":
-                                    self._dispatch_state_changed(ev.get("data") or {})
-                                elif ev_type.startswith("stock_monitor_"):
-                                    ev_data = ev.get("data") or {}
-                                    keys = sorted(ev_data.keys()) if isinstance(ev_data, dict) else []
-                                    self.log(f"HA Event empfangen: {ev_type}; Felder={keys}", level="DEBUG")
-                                    self.fire_event(ev_type, ev_data)
+                            if msg.get("type") != "event":
+                                continue
+                            ev = msg.get("event") or {}
+                            ev_type = str(ev.get("event_type") or "")
+                            if ev_type == "state_changed":
+                                self._dispatch_state_changed(ev.get("data") or {})
+                            elif ev_type.startswith("stock_monitor_"):
+                                ev_data = ev.get("data") or {}
+                                keys = sorted(ev_data.keys()) if isinstance(ev_data, dict) else []
+                                self.log(f"HA Event empfangen: {ev_type}; Felder={keys}", level="DEBUG")
+                                self.fire_event(ev_type, ev_data)
                 except Exception as e:
                     self._ws_connected.clear()
                     self.log(f"HA WebSocket Verbindung unterbrochen ({e}) – Reconnect in 5s...", level="DEBUG")
@@ -362,15 +379,12 @@ class HassRuntime:
                     else:
                         remaining.append(t)
                 self._timers = remaining
-
             for t in due:
                 try:
                     t["cb"](t["kwargs"])
                 except Exception as e:
                     self.log(f"Timer-Fehler ({t['handle']}): {e}", level="ERROR")
-
             time.sleep(1.0)
-
         self._cb_pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -379,16 +393,13 @@ def _install_appdaemon_module_shims(runtime_cls):
     mod_plugins = types.ModuleType("appdaemon.plugins")
     mod_hass = types.ModuleType("appdaemon.plugins.hass")
     mod_hassapi = types.ModuleType("appdaemon.plugins.hass.hassapi")
-
     mod_appdaemon.__path__ = []
     mod_plugins.__path__ = []
     mod_hass.__path__ = []
     mod_hassapi.Hass = runtime_cls
-
     mod_appdaemon.plugins = mod_plugins
     mod_plugins.hass = mod_hass
     mod_hass.hassapi = mod_hassapi
-
     sys.modules["appdaemon"] = mod_appdaemon
     sys.modules["appdaemon.plugins"] = mod_plugins
     sys.modules["appdaemon.plugins.hass"] = mod_hass
@@ -442,15 +453,12 @@ def _load_addon_options() -> dict:
 def main():
     opts = _load_addon_options()
     hassapi_mod = _install_appdaemon_module_shims(HassRuntime)
-
     import stock_monitor as sm_mod
     sm_mod.hass = hassapi_mod
-
     app = sm_mod.StockMonitor()
     app.args = opts
     app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
     app.base_url = "http://supervisor/core/api"
-
     path_defaults = {
         "license_cache_file": "/config/scripts/stock_monitor_license.json",
         "watchlist_file": "/config/scripts/watchlist.json",
@@ -468,18 +476,15 @@ def main():
             setattr(app, attr_name, default_path)
         elif cur_val.startswith("/homeassistant/"):
             setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
-
     raw_www = str(getattr(app, "www_dir", "") or "").strip()
     if not raw_www or raw_www == "www":
         setattr(app, "www_dir", "/config/www")
     elif raw_www.startswith("/homeassistant/"):
         setattr(app, "www_dir", raw_www.replace("/homeassistant/", "/config/", 1))
-
     if getattr(app, "license_client", None) is not None and getattr(app, "license_cache_file", ""):
         app.license_client.cache_file = app.license_cache_file
         if hasattr(app.license_client, "_load_or_init_state"):
             app.license_client.state = app.license_client._load_or_init_state()
-
     for env_key in (
         "ntfy_server_url",
         "ntfy_token",
@@ -504,7 +509,6 @@ def main():
         val = opts.get(env_key)
         if val is not None:
             os.environ[f"STOCKMONITOR_{env_key.upper()}"] = str(val)
-
     app.initialize()
     app.run_loop()
 
