@@ -1,19 +1,19 @@
 name: "StockMonitor Pro"
-version: "4.0.0"
+version: "4.1.0"
 slug: "stock_monitor"
 description: "Depot-, Watchlist-, Chancen-Scanner- und KI-Analyse für Home Assistant"
 arch:
   - amd64
   - aarch64
 init: false
-hassio_api: true
 homeassistant_api: true
 map:
   - config:rw
-  - homeassistant:rw
 schema:
-  license_key: "str?"
+  license_key: "password?"
+  ntfy_server_url: "url?"
   ntfy_topic: "str?"
+  ntfy_token: "password?"
   ntfy_click_url: "str?"
   ha_notify_click_url: "str?"
   smtp_server: "str?"
@@ -24,11 +24,15 @@ schema:
   smtp_encryption: "list(starttls|ssl|none)?"
   smtp_sender_name: "str?"
   smtp_recipient: "str?"
+  crypto_personal_tax_rate_pct: "float?"
+  crypto_tax_free_limit_eur: "float?"
 options:
   license_key: ""
+  ntfy_server_url: "https://ntfy.sh"
   ntfy_topic: ""
-  ntfy_click_url: "https://<inet-url>/dashboard-<name>/mobil"
-  ha_notify_click_url: "homeassistant://navigate/dashboard-<name>/mobil"
+  ntfy_token: ""
+  ntfy_click_url: "https://<inet-url>/<dashboard-name>/mobil"
+  ha_notify_click_url: "homeassistant://navigate/<dashboard-name>/mobil"
   smtp_server: "smtp.gmail.com"
   smtp_port: 587
   smtp_sender: ""
@@ -37,3 +41,5 @@ options:
   smtp_encryption: "starttls"
   smtp_sender_name: "Home Assistant Aktien-Cockpit"
   smtp_recipient: ""
+  crypto_personal_tax_rate_pct: 35.0
+  crypto_tax_free_limit_eur: 1000.0
