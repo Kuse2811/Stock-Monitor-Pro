@@ -6582,7 +6582,7 @@ class StockMonitor(hass.Hass):
         if isinstance(cached, dict) and cached.get("date") == today_str:
             return list(cached.get("items") or [])
 
-        def _parse_cal_date(val) -> datetime.date | None:
+        def _parse_cal_date(val):
             if val is None:
                 return None
             if hasattr(val, "date"):
