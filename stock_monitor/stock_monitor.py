@@ -1502,7 +1502,19 @@ class StockMonitor(hass.Hass):
         entry_thesis = t_state.get("entry_thesis") or {}
         depot_ctx = self._compute_ticker_depot_context(ticker, item)
         smart_sl_eur = self.calculate_smart_sl(item.get("price", 0.0), item.get("support"), item.get("atr"), vol_prof)
-        active_catalysts = self._get_active_catalysts_for_ticker(ticker, item.get("days_to_earnings"))
+        eff_gso_earnings = item.get("days_to_earnings")
+        if eff_gso_earnings is None:
+            for y_ev in self._get_yahoo_calendar_events_30d(ticker):
+                if "earnings" in str(y_ev.get("title") or "").lower():
+                    try:
+                        ed_dt = datetime.strptime(str(y_ev.get("date") or "")[:10], "%Y-%m-%d").date()
+                        d_calc = (ed_dt - datetime.now().date()).days
+                        if 0 <= d_calc <= 30:
+                            eff_gso_earnings = d_calc
+                    except ValueError:
+                        pass
+                    break
+        active_catalysts = self._get_active_catalysts_for_ticker(ticker, eff_gso_earnings)
 
         total_cash = fund.get("total_cash")
         total_debt = fund.get("total_debt")
@@ -1554,7 +1566,7 @@ class StockMonitor(hass.Hass):
                 "sma_200_steigung_60t_pct": item.get("sma200_slope_60d"),
                 "macd_bullish": item.get("macd_bullish"),
                 "rvol_20": item.get("rvol"),
-                "naechste_earnings_in_tagen": item.get("days_to_earnings"),
+                "naechste_earnings_in_tagen": eff_gso_earnings,
                 "wichtige_termine_und_katalysatoren": active_catalysts,
             },
             "fundamental_und_liquiditaet": {
@@ -4007,7 +4019,8 @@ class StockMonitor(hass.Hass):
 
         today_dt = datetime.now().date()
         today_str = today_dt.strftime("%Y-%m-%d")
-        max_cat_str = (today_dt + timedelta(days=30)).strftime("%Y-%m-%d")
+        max_cat_dt = today_dt + timedelta(days=30)
+        max_cat_str = max_cat_dt.strftime("%Y-%m-%d")
         min_news_dt = today_dt - timedelta(days=7)
         intel_cache = self._load_ticker_intel_cache()
 
@@ -4016,12 +4029,14 @@ class StockMonitor(hass.Hass):
             return
 
         if not force and isinstance(intel_cache, dict):
-            already_today = all(
-                isinstance(intel_cache.get(t), dict) and intel_cache[t].get("updated_date") == today_str
-                for t in valid_tickers
-            )
-            if already_today:
+            pending_tickers = [
+                t for t in valid_tickers
+                if not (isinstance(intel_cache.get(t), dict) and intel_cache[t].get("updated_date") == today_str)
+            ]
+            if not pending_tickers:
                 return
+        else:
+            pending_tickers = valid_tickers
 
         allowed_ai, _ = self.license_client.consume_ai_quota(units=1, feature_name="daily_catalysts_news")
         if not allowed_ai:
@@ -4029,82 +4044,106 @@ class StockMonitor(hass.Hass):
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts_news", units=1)
 
-        roster = []
-        for t in valid_tickers:
-            it = evaluated_items.get(t)
-            roster.append(f"- {(it or {}).get('name', t)} ({t})")
-        if not roster:
-            return
-
-        prompt = (
-            f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}, News ab {min_news_dt.strftime('%d.%m.%Y')}).\n"
-            "Recherchiere über die Google-Suche für jede dieser Positionen:\n"
-            "1. 'catalysts': Nur die WICHTIGSTEN anstehenden Termine, Fristen und Katalysatoren IN DEN NÄCHSTEN 30 TAGEN "
-            f"(von heute bis {max_cat_str}, exaktes Datum YYYY-MM-DD, keine abgelaufenen Daten), die echten Einfluss auf Kurs, "
-            "Aufträge, Margen oder Risiko haben können – darunter ausdrücklich auch politische/gesetzliche Fristen "
-            "(z. B. US-Übergangsfinanzierung / Haushalts- oder Shutdown-Fristen bei Verteidigungswerten, Zölle/Exportkontrollen, "
-            "FDA-/Behördenentscheidungen, Übernahme-/Vertragsfristen sowie anstehende Quartalszahlen/Earnings).\n"
-            "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
-            "AKTIEN:\n" + "\n".join(roster[:20]) + "\n\n"
-            "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
-            '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}], '
-            '"news": [{"date": "TT.MM.YYYY", "headline": "Schlagzeile", "summary": "1 Satz Einordnung", "source": "Quelle"}]}}}'
-        )
-        raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
-        parsed = self._extract_json_object(raw_txt) if raw_txt else None
-        tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
-        if not isinstance(tickers_obj, dict):
-            return
-
-        intel_cache = self._load_ticker_intel_cache()
-        for tk, payload in tickers_obj.items():
-            tk_u = str(tk or "").strip().upper()
-            if tk_u not in valid_tickers or not isinstance(payload, dict):
+        batch_size = 5
+        for batch_start in range(0, len(pending_tickers), batch_size):
+            batch_tickers = pending_tickers[batch_start : batch_start + batch_size]
+            roster = []
+            for t in batch_tickers:
+                it = evaluated_items.get(t)
+                roster.append(f"- {(it or {}).get('name', t)} ({t})")
+            if not roster:
                 continue
-            clean_cats = []
-            for c in (payload.get("catalysts") or []):
-                if not isinstance(c, dict):
+
+            prompt = (
+                f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}, News ab {min_news_dt.strftime('%d.%m.%Y')}).\n"
+                "Recherchiere über die Google-Suche gezielt für jede dieser 5 Positionen:\n"
+                "1. 'catalysts': Die wichtigsten anstehenden Termine, Fristen und Katalysatoren, die IN DEN NÄCHSTEN 30 TAGEN "
+                f"(zwischen {today_str} und {max_cat_str}) stattfinden oder vermutlich in diesem 30-Tage-Zeitraum stattfinden "
+                "(keine abgelaufenen Termine vor heute und keine Termine nach den nächsten 30 Tagen). "
+                "Berücksichtige Quartalszahlen/Earnings, Investorentage/Konferenzen, Produkt-/Studien-Meilensteine, "
+                "Vertrags-/Übernahmefristen sowie relevante politische/gesetzliche Fristen (z. B. Haushalts-/Shutdown-Fristen, Zölle, FDA). "
+                "Wenn der exakte Tag noch nicht auf den Tag genau feststeht, aber der Termin vermutlich in den nächsten 30 Tagen liegt, "
+                "gib als 'date' z. B. 'YYYY-MM' oder 'ca. Mitte/Ende Monat' an.\n"
+                "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
+                "AKTIEN:\n" + "\n".join(roster) + "\n\n"
+                "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
+                '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}], '
+                '"news": [{"date": "TT.MM.YYYY", "headline": "Schlagzeile", "summary": "1 Satz Einordnung", "source": "Quelle"}]}}}'
+            )
+            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+            parsed = self._extract_json_object(raw_txt) if raw_txt else None
+            tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
+            if not isinstance(tickers_obj, dict):
+                continue
+
+            intel_cache = self._load_ticker_intel_cache()
+            for tk_u in batch_tickers:
+                payload = tickers_obj.get(tk_u)
+                if not isinstance(payload, dict):
+                    for k_raw, v_raw in tickers_obj.items():
+                        if str(k_raw or "").strip().upper() == tk_u and isinstance(v_raw, dict):
+                            payload = v_raw
+                            break
+                if not isinstance(payload, dict):
                     continue
-                d_str = str(c.get("date") or "").strip()[:10]
-                title_str = str(c.get("title") or "").strip()
-                if not title_str:
-                    continue
-                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
-                    continue
-                clean_cats.append({
-                    "date": d_str,
-                    "title": title_str,
-                    "impact": str(c.get("impact") or "").strip(),
-                })
-            clean_news = []
-            for n in (payload.get("news") or [])[:2]:
-                if not isinstance(n, dict):
-                    continue
-                hl = str(n.get("headline") or "").strip()
-                if not hl:
-                    continue
-                d_raw = str(n.get("date") or "").strip()
-                parsed_n_dt = None
-                for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
-                    try:
-                        parsed_n_dt = datetime.strptime(d_raw[:10], fmt).date()
-                        break
-                    except ValueError:
+
+                clean_cats = []
+                for c in (payload.get("catalysts") or []):
+                    if not isinstance(c, dict):
                         continue
-                if parsed_n_dt is not None and (parsed_n_dt < min_news_dt or parsed_n_dt > today_dt):
-                    continue
-                clean_news.append({
-                    "date": d_raw,
-                    "headline": hl,
-                    "summary": str(n.get("summary") or "").strip(),
-                    "source": str(n.get("source") or "").strip(),
-                })
-            intel_cache[tk_u] = {
-                "updated_date": today_str,
-                "catalysts": clean_cats[:3],
-                "news": clean_news,
-            }
-        self._save_ticker_intel_cache(intel_cache)
+                    d_raw_c = str(c.get("date") or "").strip()
+                    d_iso = d_raw_c[:10]
+                    title_str = str(c.get("title") or "").strip()
+                    if not title_str:
+                        continue
+                    is_exact_iso = bool(re.match(r"^\d{4}-\d{2}-\d{2}$", d_iso))
+                    if is_exact_iso:
+                        if d_iso < today_str or d_iso > max_cat_str:
+                            continue
+                        d_clean = d_iso
+                    else:
+                        if re.match(r"^\d{4}-\d{2}$", d_raw_c[:7]):
+                            ym = d_raw_c[:7]
+                            if ym < today_str[:7] or ym > max_cat_str[:7]:
+                                continue
+                        d_clean = d_raw_c[:24] if d_raw_c else "nächste 30 Tage"
+
+                    clean_cats.append({
+                        "date": d_clean,
+                        "title": title_str,
+                        "impact": str(c.get("impact") or "").strip(),
+                    })
+
+                clean_news = []
+                for n in (payload.get("news") or [])[:2]:
+                    if not isinstance(n, dict):
+                        continue
+                    hl = str(n.get("headline") or "").strip()
+                    if not hl:
+                        continue
+                    d_raw = str(n.get("date") or "").strip()
+                    parsed_n_dt = None
+                    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+                        try:
+                            parsed_n_dt = datetime.strptime(d_raw[:10], fmt).date()
+                            break
+                        except ValueError:
+                            continue
+                    if parsed_n_dt is not None and (parsed_n_dt < min_news_dt or parsed_n_dt > today_dt):
+                        continue
+                    clean_news.append({
+                        "date": d_raw,
+                        "headline": hl,
+                        "summary": str(n.get("summary") or "").strip(),
+                        "source": str(n.get("source") or "").strip(),
+                    })
+
+                intel_cache[tk_u] = {
+                    "updated_date": today_str,
+                    "catalysts": clean_cats[:3],
+                    "news": clean_news,
+                }
+            self._save_ticker_intel_cache(intel_cache)
 
     def _get_active_catalysts_for_ticker(self, ticker: str, days_to_earnings: int | None = None) -> list[dict]:
         today_dt = datetime.now().date()
@@ -4121,21 +4160,39 @@ class StockMonitor(hass.Hass):
                 "impact": "Erhöhte Volatilität einplanen",
             })
 
+        for y_ev in self._get_yahoo_calendar_events_30d(ticker):
+            t_y = str(y_ev.get("title") or "").strip()
+            if not t_y:
+                continue
+            if "earnings" in t_y.lower() and any("earnings" in x["title"].lower() for x in items):
+                continue
+            if not any(t_y.lower() == x["title"].lower() for x in items):
+                items.append({
+                    "date": str(y_ev.get("date") or "").strip(),
+                    "title": t_y,
+                    "impact": str(y_ev.get("impact") or "").strip(),
+                })
+
         intel_cache = self._load_ticker_intel_cache()
         cached_entry = intel_cache.get(ticker.upper()) if isinstance(intel_cache, dict) else None
         if isinstance(cached_entry, dict):
             for c in (cached_entry.get("catalysts") or []):
-                d_str = str(c.get("date") or "").strip()[:10]
-                if len(d_str) == 10 and (d_str < today_str or d_str > max_cat_str):
-                    continue
+                d_raw = str(c.get("date") or "").strip()
+                d_iso = d_raw[:10]
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", d_iso):
+                    if d_iso < today_str or d_iso > max_cat_str:
+                        continue
+                elif re.match(r"^\d{4}-\d{2}$", d_raw[:7]):
+                    if d_raw[:7] < today_str[:7] or d_raw[:7] > max_cat_str[:7]:
+                        continue
                 t_str = str(c.get("title") or "").strip()
                 if t_str and not any(t_str.lower() == x["title"].lower() for x in items):
                     items.append({
-                        "date": d_str,
+                        "date": d_raw,
                         "title": t_str,
                         "impact": str(c.get("impact") or "").strip(),
                     })
-        items.sort(key=lambda x: x.get("date") or "9999-12-31")
+        items.sort(key=lambda x: x.get("date") if re.match(r"^\d{4}-\d{2}-\d{2}$", str(x.get("date") or "")) else "9999-12-30")
         return items
 
     def _parse_gemini_json_resilient(self, raw_txt: str) -> dict | None:
@@ -5762,11 +5819,24 @@ class StockMonitor(hass.Hass):
         macd_part = f" | **MACD:** {'🟢 Bullish' if macd_bullish else '🔴 Bearish'}" if macd_bullish is not None else ""
         lines.append(f"**Kurs:** {price:.2f} €{day_str_hdr} | **Trend:** {trend_txt}{rsi_part}{macd_part}")
 
-        if days_to_earnings is not None:
-            e_txt = "Heute" if days_to_earnings == 0 else f"in {days_to_earnings} Tagen"
+        eff_days_to_earnings = days_to_earnings
+        if eff_days_to_earnings is None:
+            for y_ev in self._get_yahoo_calendar_events_30d(ticker):
+                if "earnings" in str(y_ev.get("title") or "").lower():
+                    try:
+                        ed_dt = datetime.strptime(str(y_ev.get("date") or "")[:10], "%Y-%m-%d").date()
+                        d_calc = (ed_dt - datetime.now().date()).days
+                        if 0 <= d_calc <= 30:
+                            eff_days_to_earnings = d_calc
+                    except ValueError:
+                        pass
+                    break
+
+        if eff_days_to_earnings is not None:
+            e_txt = "Heute" if eff_days_to_earnings == 0 else f"in {eff_days_to_earnings} Tagen"
             lines.append(f"📊 **Earnings:** Quartalszahlen **{e_txt}** (erhöhte Volatilität einplanen).")
 
-        active_cats = self._get_active_catalysts_for_ticker(ticker, days_to_earnings)
+        active_cats = self._get_active_catalysts_for_ticker(ticker, eff_days_to_earnings)
         if active_cats:
             cat_parts = []
             for c_it in active_cats[:4]:
@@ -6495,6 +6565,88 @@ class StockMonitor(hass.Hass):
         self.event_radar_cache[symbol] = radar
         self.event_radar_cache_ts[symbol] = now_ts
         return radar
+
+    def _get_yahoo_calendar_events_30d(self, symbol: str) -> list[dict]:
+        """Holt anstehende Kalendertermine (Earnings, Ex-Dividende, Dividende) für die nächsten 30 Tage direkt über Yahoo Finance (ohne KI-Lizenz)."""
+        sym = str(symbol or "").strip().upper()
+        if not sym or self._is_crypto_symbol(sym):
+            return []
+
+        today_dt = datetime.now().date()
+        max_dt = today_dt + timedelta(days=30)
+        today_str = today_dt.strftime("%Y-%m-%d")
+
+        if not hasattr(self, "_yf_cal_cache"):
+            self._yf_cal_cache = {}
+        cached = self._yf_cal_cache.get(sym)
+        if isinstance(cached, dict) and cached.get("date") == today_str:
+            return list(cached.get("items") or [])
+
+        def _parse_cal_date(val) -> datetime.date | None:
+            if val is None:
+                return None
+            if hasattr(val, "date"):
+                try:
+                    return val.date()
+                except Exception:
+                    return None
+            s = str(val).strip()[:10]
+            for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+                try:
+                    return datetime.strptime(s, fmt).date()
+                except ValueError:
+                    continue
+            return None
+
+        events = []
+        try:
+            cal = yf.Ticker(sym).calendar
+            cal_dict = {}
+            if isinstance(cal, dict):
+                cal_dict = cal
+            elif isinstance(cal, pd.DataFrame) and not cal.empty:
+                for idx_k in cal.index:
+                    try:
+                        cal_dict[str(idx_k)] = cal.loc[idx_k].iloc[0]
+                    except Exception:
+                        continue
+
+            ed_raw = cal_dict.get("Earnings Date")
+            if isinstance(ed_raw, list):
+                ed_candidates = ed_raw
+            elif ed_raw is not None:
+                ed_candidates = [ed_raw]
+            else:
+                ed_candidates = []
+
+            for cand in ed_candidates:
+                ed_dt = _parse_cal_date(cand)
+                if ed_dt is not None and today_dt <= ed_dt <= max_dt:
+                    diff_d = (ed_dt - today_dt).days
+                    e_lbl = "Heute" if diff_d == 0 else f"in {diff_d} Tagen"
+                    events.append({
+                        "date": ed_dt.strftime("%Y-%m-%d"),
+                        "title": f"Quartalszahlen (Earnings) – {e_lbl}",
+                        "impact": "Erhöhte Volatilität einplanen",
+                    })
+                    break
+
+            for key_name, label_txt, imp_txt in (
+                ("Ex-Dividend Date", "Ex-Dividende-Tag", "Dividendenabschlag beachten"),
+                ("Dividend Date", "Dividendenzahlung", "Ausschüttungstermin"),
+            ):
+                d_val = _parse_cal_date(cal_dict.get(key_name))
+                if d_val is not None and today_dt <= d_val <= max_dt:
+                    events.append({
+                        "date": d_val.strftime("%Y-%m-%d"),
+                        "title": label_txt,
+                        "impact": imp_txt,
+                    })
+        except Exception as e:
+            self.log(f"Yahoo-Kalender-Abruf ({sym}): {e}", level="DEBUG")
+
+        self._yf_cal_cache[sym] = {"date": today_str, "items": events}
+        return list(events)
 
     def get_days_to_earnings(self, ticker_obj, symbol: str) -> int | None:
         if self._is_crypto_symbol(symbol):
