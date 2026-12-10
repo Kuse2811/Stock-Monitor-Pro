@@ -34,6 +34,7 @@
     if (!key) return false;
     return (
       Boolean(toggleMap[key]) ||
+      key === "gemini-qa-CLOSE" ||
       key.startsWith("info-") ||
       key.startsWith("edit-") ||
       key.startsWith("remove-")
@@ -113,11 +114,15 @@
       return true;
     }
 
+    if (key === "gemini-qa-CLOSE") {
+      hass.callService("script", "stock_clear_gemini_qa");
+      clearHashIfMatches(key);
+      return true;
+    }
+
     if (key.startsWith("info-")) {
-      hass.callService("input_text", "set_value", {
-        entity_id: "input_text.stock_ui_action",
-        value: key,
-      });
+      const ticker = extractTicker(key, "info-");
+      hass.callService("script", "stock_watchlist_info", { ticker });
       clearHashIfMatches(key);
       return true;
     }
@@ -127,10 +132,6 @@
       if (hass.services && hass.services.script && hass.services.script.stock_watchlist_edit) {
         hass.callService("script", "stock_watchlist_edit", { ticker });
       }
-      hass.callService("input_text", "set_value", {
-        entity_id: "input_text.stock_ui_action",
-        value: key,
-      });
       clearHashIfMatches(key);
       return true;
     }
@@ -140,10 +141,6 @@
       if (hass.services && hass.services.script && hass.services.script.stock_watchlist_remove) {
         hass.callService("script", "stock_watchlist_remove", { ticker });
       }
-      hass.callService("input_text", "set_value", {
-        entity_id: "input_text.stock_ui_action",
-        value: key,
-      });
       clearHashIfMatches(key);
       return true;
     }
