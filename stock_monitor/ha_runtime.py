@@ -1,4 +1,5 @@
 from datetime import datetime, time as dt_time, timedelta
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
@@ -20,9 +21,11 @@ class HassRuntime:
         self._timer_seq = 0
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
+        self._cb_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sm-cb")
+        self._ws_connected = threading.Event()
 
     def log(self, msg: str, level: str = "INFO"):
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z%z")
         print(f"[{ts}] [{str(level or 'INFO').upper()}] {msg}", flush=True)
 
     def _api_request(self, method: str, path: str, payload: dict | None = None):
@@ -91,15 +94,26 @@ class HassRuntime:
         with self._lock:
             cbs = list(self._event_listeners.get(str(event_name), []))
         for cb in cbs:
-            try:
-                cb(event_name, data or {}, {})
-            except Exception as e:
-                self.log(f"Event-Callback Fehler ({event_name}): {e}", level="ERROR")
+            self._cb_pool.submit(self._safe_event_callback, cb, event_name, data or {})
+
+    def _safe_event_callback(self, cb, event_name: str, data: dict):
+        try:
+            cb(event_name, data, {})
+        except Exception as e:
+            self.log(f"Event-Callback Fehler ({event_name}): {e}", level="ERROR")
+
+    def _safe_state_callback(self, cb, entity_id: str, old_state, new_state):
+        try:
+            cb(entity_id, "state", old_state, new_state, {})
+        except Exception as e:
+            self.log(f"State-Listener Fehler ({entity_id}): {e}", level="ERROR")
 
     def listen_state(self, cb, entity_id: str):
-        cur = self.get_state(entity_id)
         with self._lock:
-            self._state_listeners.append({"entity_id": entity_id, "cb": cb, "last_state": cur})
+            # Der erste Wert kommt über state_changed. Dadurch entstehen beim Start
+            # keine REST-Abfragen pro Helfer und Listener funktionieren auch dann,
+            # wenn das Package erst nach dem Add-on-Start geladen wird.
+            self._state_listeners.append({"entity_id": entity_id, "cb": cb, "last_state": None})
 
     def _parse_start_ts(self, start) -> float:
         now = time.time()
@@ -163,8 +177,11 @@ class HassRuntime:
             self._timers = [t for t in self._timers if t["handle"] != handle]
 
     def _poll_ha_events(self):
+        """REST-Fallback nur während einer unterbrochenen WebSocket-Verbindung."""
         while not self._stop_event.is_set():
-            time.sleep(2.0)
+            time.sleep(10.0)
+            if self._ws_connected.is_set():
+                continue
             with self._lock:
                 watchers = list(self._state_listeners)
             for w in watchers:
@@ -172,10 +189,24 @@ class HassRuntime:
                 old = w["last_state"]
                 if cur is not None and cur != old:
                     w["last_state"] = cur
-                    try:
-                        w["cb"](w["entity_id"], "state", old, cur, {})
-                    except Exception as e:
-                        self.log(f"State-Listener Fehler ({w['entity_id']}): {e}", level="ERROR")
+                    self._cb_pool.submit(self._safe_state_callback, w["cb"], w["entity_id"], old, cur)
+
+    def _dispatch_state_changed(self, event_data: dict):
+        entity_id = str((event_data or {}).get("entity_id") or "")
+        if not entity_id:
+            return
+        old_obj = (event_data or {}).get("old_state") or {}
+        new_obj = (event_data or {}).get("new_state") or {}
+        old_state = old_obj.get("state") if isinstance(old_obj, dict) else None
+        new_state = new_obj.get("state") if isinstance(new_obj, dict) else None
+        with self._lock:
+            watchers = [w for w in self._state_listeners if w["entity_id"] == entity_id]
+            for w in watchers:
+                w["last_state"] = new_state
+        if old_state == new_state:
+            return
+        for w in watchers:
+            self._cb_pool.submit(self._safe_state_callback, w["cb"], entity_id, old_state, new_state)
 
     def _listen_ha_ws_events(self):
         if not self.supervisor_token:
@@ -188,6 +219,51 @@ class HassRuntime:
             return
 
         ws_url = "ws://supervisor/core/websocket"
+
+        async def _ensure_lovelace_resources(ws, asyncio_mod):
+            """Registriert eigene Module über die offizielle WS-API statt .storage zu ändern."""
+            wanted = {
+                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.0",
+                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.0",
+            }
+            try:
+                await ws.send(json.dumps({"id": 9000, "type": "lovelace/resources"}))
+                raw = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
+                if raw.get("type") != "result" or not raw.get("success"):
+                    self.log("Lovelace-Ressourcen konnten nicht per API gelesen werden (evtl. YAML-Modus).", level="WARNING")
+                    return
+                resources = raw.get("result") or []
+                by_base = {
+                    str(item.get("url") or "").split("?", 1)[0]: item
+                    for item in resources if isinstance(item, dict)
+                }
+                cmd_id = 9001
+                for base_url, versioned_url in wanted.items():
+                    existing = by_base.get(base_url)
+                    if existing:
+                        if str(existing.get("url") or "") == versioned_url and str(existing.get("type") or existing.get("res_type") or "") == "module":
+                            continue
+                        payload = {
+                            "id": cmd_id,
+                            "type": "lovelace/resources/update",
+                            "resource_id": existing.get("id"),
+                            "res_type": "module",
+                            "url": versioned_url,
+                        }
+                    else:
+                        payload = {
+                            "id": cmd_id,
+                            "type": "lovelace/resources/create",
+                            "res_type": "module",
+                            "url": versioned_url,
+                        }
+                    await ws.send(json.dumps(payload))
+                    result = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
+                    if result.get("type") != "result" or not result.get("success"):
+                        self.log(f"Lovelace-Ressource {base_url} konnte nicht registriert werden.", level="WARNING")
+                    cmd_id += 1
+            except Exception as e:
+                self.log(f"Lovelace-Ressourcenregistrierung übersprungen: {e}", level="DEBUG")
 
         async def _ws_loop():
             while not self._stop_event.is_set():
@@ -202,7 +278,20 @@ class HassRuntime:
                                 await asyncio.sleep(10)
                                 continue
 
-                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events"}))
+                        await _ensure_lovelace_resources(ws, asyncio)
+
+                        # Nur relevante Events abonnieren: state_changed plus die
+                        # konkret registrierten StockMonitor-Ereignisse.
+                        await ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
+                        with self._lock:
+                            custom_event_types = sorted(self._event_listeners.keys())
+                        for sub_id, event_type in enumerate(custom_event_types, start=2):
+                            await ws.send(json.dumps({
+                                "id": sub_id,
+                                "type": "subscribe_events",
+                                "event_type": event_type,
+                            }))
+                        self._ws_connected.set()
                         self.log("HA WebSocket Event-Bridge verbunden.")
                         self.fire_event("stock_monitor_ha_ready", {})
 
@@ -212,9 +301,12 @@ class HassRuntime:
                             if msg.get("type") == "event":
                                 ev = msg.get("event") or {}
                                 ev_type = str(ev.get("event_type") or "")
-                                if ev_type.startswith("stock_monitor_"):
+                                if ev_type == "state_changed":
+                                    self._dispatch_state_changed(ev.get("data") or {})
+                                elif ev_type in custom_event_types:
                                     self.fire_event(ev_type, ev.get("data") or {})
                 except Exception as e:
+                    self._ws_connected.clear()
                     self.log(f"HA WebSocket Verbindung unterbrochen ({e}) – Reconnect in 5s...", level="DEBUG")
                     await asyncio.sleep(5)
 
@@ -250,6 +342,8 @@ class HassRuntime:
 
             time.sleep(1.0)
 
+        self._cb_pool.shutdown(wait=False, cancel_futures=True)
+
 
 def _install_appdaemon_module_shims(runtime_cls):
     mod_appdaemon = types.ModuleType("appdaemon")
@@ -275,7 +369,9 @@ def _install_appdaemon_module_shims(runtime_cls):
 
 DEFAULT_ADDON_OPTIONS = {
     "license_key": "",
+    "ntfy_server_url": "https://ntfy.sh",
     "ntfy_topic": "",
+    "ntfy_token": "",
     "ntfy_click_url": "",
     "ha_notify_click_url": "",
     "smtp_server": "smtp.gmail.com",
@@ -286,6 +382,8 @@ DEFAULT_ADDON_OPTIONS = {
     "smtp_encryption": "starttls",
     "smtp_sender_name": "Home Assistant Aktien-Cockpit",
     "smtp_recipient": "",
+    "crypto_personal_tax_rate_pct": 35.0,
+    "crypto_tax_free_limit_eur": 1000.0,
     # Feste interne Werte (nicht über Add-on-UI sichtbar)
     "interval_seconds": 300,
     "off_hours_interval_seconds": 1800,
@@ -354,6 +452,8 @@ def main():
             app.license_client.state = app.license_client._load_or_init_state()
 
     for env_key in (
+        "ntfy_server_url",
+        "ntfy_token",
         "ntfy_click_url",
         "ha_notify_click_url",
         "smtp_server",
@@ -364,6 +464,8 @@ def main():
         "smtp_encryption",
         "smtp_sender_name",
         "smtp_recipient",
+        "crypto_personal_tax_rate_pct",
+        "crypto_tax_free_limit_eur",
         "interval_seconds",
         "off_hours_interval_seconds",
         "license_server_url",
