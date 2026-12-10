@@ -2,8 +2,10 @@
 StockMonitor Pro - Live-Push über ntfy.sh (inkl. Topic, Auth-Token, Priorität, Tags & Click-URL)
 """
 import threading
+import re
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse, quote
 
 
 class NtfyNotifier:
@@ -18,16 +20,23 @@ class NtfyNotifier:
         timeout_sec: int = 10,
         logger=None,
     ):
-        self.server_url = str(server_url or "https://ntfy.sh").strip().rstrip("/")
-        self.topic = str(topic or "").strip().lstrip("/")
+        raw_server = str(server_url or "https://ntfy.sh").strip().rstrip("/")
+        parsed = urlparse(raw_server)
+        self.server_url = raw_server if parsed.scheme in ("http", "https") and parsed.netloc else ""
+        self.topic = self._clean_topic(topic)
         self.token = str(token or "").strip()
         self.default_priority = str(default_priority or "default").strip()
         self.timeout_sec = max(4, int(timeout_sec or 10))
         self._log = logger or (lambda msg, level="INFO": None)
 
     def is_configured(self, override_topic: str = "") -> bool:
-        t = str(override_topic or self.topic or "").strip().lstrip("/")
+        t = self._clean_topic(override_topic or self.topic)
         return bool(self.server_url and t)
+
+    @staticmethod
+    def _clean_topic(topic: str) -> str:
+        # Keine Pfadsegmente, Steuerzeichen oder Query-Parameter zulassen.
+        return re.sub(r"[^A-Za-z0-9_-]", "", str(topic or "").strip())[:120]
 
     def _category_style(self, category: str) -> tuple[str, list[str]]:
         cat = str(category or "general").strip().lower()
@@ -48,7 +57,7 @@ class NtfyNotifier:
         topic_override: str = "",
         async_send: bool = True,
     ):
-        topic = str(topic_override or self.topic or "").strip().lstrip("/")
+        topic = self._clean_topic(topic_override or self.topic)
         if not self.server_url or not topic:
             return
 
@@ -58,7 +67,7 @@ class NtfyNotifier:
         if not clean_body:
             clean_body = clean_title
 
-        url = f"{self.server_url}/{topic}"
+        url = f"{self.server_url}/{quote(topic, safe='')}"
         ascii_title = (
             clean_title.replace("·", "-")
             .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
