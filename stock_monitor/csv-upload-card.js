@@ -13,9 +13,7 @@ class CsvUploadCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    if (!this.querySelector("ha-card")) {
-      this._render();
-    }
+    this._render();
   }
 
   _render() {
@@ -42,6 +40,13 @@ class CsvUploadCard extends HTMLElement {
     if (headerEl) {
       headerEl.textContent = title;
     }
+    const input = this.querySelector('input[type="file"]');
+    const status = this.querySelector(".csv-status");
+    const isAdmin = Boolean(this._hass && this._hass.user && this._hass.user.is_admin);
+    if (input) input.disabled = !isAdmin;
+    if (status && this._hass && !isAdmin) {
+      status.textContent = "CSV-Import ist aus Sicherheitsgründen nur für Home-Assistant-Administratoren verfügbar.";
+    }
   }
 
   _bindEvents() {
@@ -54,6 +59,21 @@ class CsvUploadCard extends HTMLElement {
     input.addEventListener("change", (ev) => {
       const file = ev.target.files && ev.target.files[0];
       if (!file) return;
+      if (!(this._hass && this._hass.user && this._hass.user.is_admin)) {
+        statusEl.textContent = "Nicht autorisiert: Für den CSV-Import sind Administratorrechte erforderlich.";
+        input.value = "";
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        statusEl.textContent = "Datei zu groß: maximal 5 MiB.";
+        input.value = "";
+        return;
+      }
+      if (!file.name.toLowerCase().endsWith(".csv")) {
+        statusEl.textContent = "Ungültiger Dateityp: Bitte eine .csv-Datei auswählen.";
+        input.value = "";
+        return;
+      }
 
       const reader = new FileReader();
       reader.onload = () => {
