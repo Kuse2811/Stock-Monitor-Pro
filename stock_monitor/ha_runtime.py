@@ -9,6 +9,8 @@ import types
 import urllib.error
 import urllib.request
 
+RUNTIME_VERSION = "4.2.0"
+
 
 class HassRuntime:
     def __init__(self, args: dict | None = None):
@@ -114,8 +116,6 @@ class HassRuntime:
             self.log(f"State-Listener Fehler ({entity_id}): {e}", level="ERROR")
 
     def listen_state(self, cb, entity_id: str):
-        # Einen bekannten Ausgangswert speichern. Dadurch löst der REST-Fallback
-        # beim Start keine Aktionen (insbesondere input_button) versehentlich aus.
         initial_state = self.get_state(entity_id)
         with self._lock:
             self._state_listeners.append({
@@ -142,11 +142,8 @@ class HassRuntime:
             self._timer_seq += 1
             handle = f"in_{self._timer_seq}"
             self._timers.append({
-                "handle": handle,
-                "kind": "once",
-                "cb": cb,
-                "next_ts": time.time() + float(delay_sec),
-                "kwargs": kwargs,
+                "handle": handle, "kind": "once", "cb": cb,
+                "next_ts": time.time() + float(delay_sec), "kwargs": kwargs,
             })
             return handle
 
@@ -155,12 +152,8 @@ class HassRuntime:
             self._timer_seq += 1
             handle = f"every_{self._timer_seq}"
             self._timers.append({
-                "handle": handle,
-                "kind": "interval",
-                "cb": cb,
-                "next_ts": self._parse_start_ts(start),
-                "interval": float(interval_sec),
-                "kwargs": kwargs,
+                "handle": handle, "kind": "interval", "cb": cb,
+                "next_ts": self._parse_start_ts(start), "interval": float(interval_sec), "kwargs": kwargs,
             })
             return handle
 
@@ -173,12 +166,8 @@ class HassRuntime:
             self._timer_seq += 1
             handle = f"daily_{self._timer_seq}"
             self._timers.append({
-                "handle": handle,
-                "kind": "daily",
-                "cb": cb,
-                "next_ts": run_dt.timestamp(),
-                "target_time": target_time,
-                "kwargs": kwargs,
+                "handle": handle, "kind": "daily", "cb": cb,
+                "next_ts": run_dt.timestamp(), "target_time": target_time, "kwargs": kwargs,
             })
             return handle
 
@@ -187,12 +176,7 @@ class HassRuntime:
             self._timers = [t for t in self._timers if t["handle"] != handle]
 
     def _poll_ha_events(self):
-        """Ausfallsicherer Zustandsabgleich mit nur einem REST-Aufruf pro Runde.
-
-        Der Abgleich läuft absichtlich auch bei aktiver WebSocket-Verbindung. So
-        funktionieren Helfer und input_button-Aktionen selbst dann weiter, wenn
-        eine HA-Version einzelne state_changed-Abonnements nicht zustellt.
-        """
+        """Ausfallsicherer Zustandsabgleich mit einem REST-Aufruf pro Runde."""
         while not self._stop_event.is_set():
             time.sleep(2.0)
             all_states = self._api_request("GET", "/states")
@@ -233,8 +217,6 @@ class HassRuntime:
             for w in self._state_listeners:
                 if w["entity_id"] != entity_id:
                     continue
-                # Nur auslösen, wenn der REST-Abgleich diese Änderung nicht
-                # bereits verarbeitet hat (verhindert doppelte Aktionen).
                 already_seen = w.get("initialized") and w["last_state"] == new_state
                 w["last_state"] = new_state
                 w["initialized"] = True
@@ -255,10 +237,9 @@ class HassRuntime:
         ws_url = "ws://supervisor/core/websocket"
 
         async def _ensure_lovelace_resources(ws, asyncio_mod, next_id):
-            """Registriert eigene Module über die offizielle WS-API statt .storage zu ändern."""
             wanted = {
-                "/local/stock_monitor_click.js": "/local/stock_monitor_click.js?v=4.1.2",
-                "/local/csv_upload_card.js": "/local/csv_upload_card.js?v=4.1.2",
+                "/local/stock_monitor_click.js": f"/local/stock_monitor_click.js?v={RUNTIME_VERSION}",
+                "/local/csv_upload_card.js": f"/local/csv_upload_card.js?v={RUNTIME_VERSION}",
             }
             try:
                 await ws.send(json.dumps({"id": next_id(), "type": "lovelace/resources"}))
@@ -276,20 +257,11 @@ class HassRuntime:
                     if existing:
                         if str(existing.get("url") or "") == versioned_url and str(existing.get("type") or existing.get("res_type") or "") == "module":
                             continue
-                        payload = {
-                            "id": next_id(),
-                            "type": "lovelace/resources/update",
-                            "resource_id": existing.get("id"),
-                            "res_type": "module",
-                            "url": versioned_url,
-                        }
+                        payload = {"id": next_id(), "type": "lovelace/resources/update",
+                                   "resource_id": existing.get("id"), "res_type": "module", "url": versioned_url}
                     else:
-                        payload = {
-                            "id": next_id(),
-                            "type": "lovelace/resources/create",
-                            "res_type": "module",
-                            "url": versioned_url,
-                        }
+                        payload = {"id": next_id(), "type": "lovelace/resources/create",
+                                   "res_type": "module", "url": versioned_url}
                     await ws.send(json.dumps(payload))
                     result = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
                     if result.get("type") != "result" or not result.get("success"):
@@ -311,8 +283,6 @@ class HassRuntime:
                                 continue
 
                         # HA verlangt pro Verbindung streng steigende Nachrichten-IDs.
-                        # Ursache des 4.1.1-Fehlers: Lovelace-Befehle nutzten 9000+,
-                        # danach kam subscribe_events mit ID 1 -> "id_reuse".
                         id_counter = {"value": 0}
 
                         def next_id():
@@ -324,7 +294,6 @@ class HassRuntime:
                         sub_id = next_id()
                         await ws.send(json.dumps({"id": sub_id, "type": "subscribe_events"}))
                         sub_res = None
-                        # Bis zur passenden Antwort lesen (robust gegen verspätete Antworten).
                         for _ in range(20):
                             candidate = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
                             if candidate.get("type") == "result" and candidate.get("id") == sub_id:
@@ -338,8 +307,7 @@ class HassRuntime:
                         self.fire_event("stock_monitor_ha_ready", {})
 
                         while not self._stop_event.is_set():
-                            raw_msg = await ws.recv()
-                            msg = json.loads(raw_msg)
+                            msg = json.loads(await ws.recv())
                             if msg.get("type") != "event":
                                 continue
                             ev = msg.get("event") or {}
@@ -424,6 +392,9 @@ DEFAULT_ADDON_OPTIONS = {
     "smtp_recipient": "",
     "crypto_personal_tax_rate_pct": 35.0,
     "crypto_tax_free_limit_eur": 1000.0,
+    "position_risk_pct": 2.0,
+    "order_fee_eur": 1.0,
+    "sector_limit_pct": 30.0,
     # Feste interne Werte (nicht über Add-on-UI sichtbar)
     "interval_seconds": 300,
     "off_hours_interval_seconds": 1800,
@@ -486,25 +457,13 @@ def main():
         if hasattr(app.license_client, "_load_or_init_state"):
             app.license_client.state = app.license_client._load_or_init_state()
     for env_key in (
-        "ntfy_server_url",
-        "ntfy_token",
-        "ntfy_click_url",
-        "ha_notify_click_url",
-        "smtp_server",
-        "smtp_port",
-        "smtp_sender",
-        "smtp_username",
-        "smtp_password",
-        "smtp_encryption",
-        "smtp_sender_name",
-        "smtp_recipient",
-        "crypto_personal_tax_rate_pct",
-        "crypto_tax_free_limit_eur",
-        "interval_seconds",
-        "off_hours_interval_seconds",
-        "license_server_url",
-        "license_ed25519_public_key_hex",
-        "license_grace_hours",
+        "ntfy_server_url", "ntfy_token", "ntfy_click_url", "ha_notify_click_url",
+        "smtp_server", "smtp_port", "smtp_sender", "smtp_username", "smtp_password",
+        "smtp_encryption", "smtp_sender_name", "smtp_recipient",
+        "crypto_personal_tax_rate_pct", "crypto_tax_free_limit_eur",
+        "position_risk_pct", "order_fee_eur", "sector_limit_pct",
+        "interval_seconds", "off_hours_interval_seconds",
+        "license_server_url", "license_ed25519_public_key_hex", "license_grace_hours",
     ):
         val = opts.get(env_key)
         if val is not None:

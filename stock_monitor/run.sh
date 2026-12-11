@@ -1,48 +1,88 @@
 #!/usr/bin/with-contenv bash
 set -eu
-
 OPTIONS_FILE="/data/options.json"
 mkdir -p /config/scripts /config/www /config/scripts/import /config/packages
-
 if [ -f /app/stock_monitor_click.js ]; then
   cp /app/stock_monitor_click.js /config/www/stock_monitor_click.js
   echo "[OK] Frontend-Klick-Skript nach /config/www/stock_monitor_click.js kopiert"
 fi
-
 if [ -f /app/csv-upload-card.js ]; then
   cp /app/csv-upload-card.js /config/www/csv_upload_card.js
   echo "[OK] CSV-Upload-Karte nach /config/www/csv_upload_card.js kopiert"
 fi
-
 # Lovelace-Ressourcen werden nach der WebSocket-Authentifizierung über die
 # offizielle HA-API registriert; .storage wird niemals direkt verändert.
-
 echo "============================================================"
 echo " StockMonitor Pro Add-on – Geführter Start"
 echo "============================================================"
-
 LICENSE_KEY="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_key") or "").strip())')"
 NTFY_TOPIC="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("ntfy_topic") or "").strip())')"
 SERVER_URL="$(python3 -c 'import json, os; p="/data/options.json"; d=json.load(open(p)) if os.path.exists(p) else {}; print((d.get("license_server_url") or "https://stockmonitor-licenses.duckdns.org").strip())')"
-
 if [ -z "$LICENSE_KEY" ]; then
   echo "[HINWEIS] Kein Lizenzschlüssel hinterlegt -> Startet im Demo-Modus (max. 2 Depot / 2 Watchlist)."
   echo "          Hinterlege den Schlüssel bei Bedarf ausschließlich in der Add-on-Konfiguration."
 else
   echo "[OK] Lizenzschlüssel hinterlegt -> Prüfe gegen ${SERVER_URL}"
 fi
-
 if [ -n "$NTFY_TOPIC" ]; then
   echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
 fi
-
 python3 - <<'PY'
-import json, os
-
+import json, os, urllib.error, urllib.request
 opts = {}
 if os.path.exists("/data/options.json"):
     with open("/data/options.json", "r", encoding="utf-8") as f:
         opts = json.load(f) or {}
+
+# ---------------------------------------------------------------------------
+# Startwerte für neue Helfer (ab 4.2.0). "initial:" wird NUR gesetzt, solange
+# der Helfer in Home Assistant noch nicht existiert (Erstinstallation).
+# Danach stellt HA die vom Nutzer eingestellten Werte selbst wieder her.
+# ---------------------------------------------------------------------------
+SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+MARKER = "/data/sm_helper_defaults_applied.json"
+HELPER_DEFAULTS = {
+    "input_number.stock_position_risk_pct": "2.0",
+    "input_select.stock_chart_period": "90 Tage",
+    "input_boolean.stock_chart_show_sma": "true",
+    "input_boolean.stock_chart_show_levels": "true",
+    "input_boolean.stock_chart_show_stop": "true",
+    "input_boolean.stock_chart_show_buy_in": "true",
+    "input_boolean.stock_chart_show_volume": "true",
+    "input_boolean.stock_chart_show_rsi": "true",
+}
+
+def _entity_exists(entity_id):
+    if not SUPERVISOR_TOKEN:
+        return None
+    req = urllib.request.Request(
+        f"http://supervisor/core/api/states/{entity_id}",
+        headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            return True
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except Exception:
+        return None  # HA noch nicht erreichbar
+
+try:
+    with open(MARKER, "r", encoding="utf-8") as f:
+        applied = set(json.load(f))
+except Exception:
+    applied = set()
+
+init = {}
+for ent_id, default in HELPER_DEFAULTS.items():
+    if ent_id not in applied and _entity_exists(ent_id):
+        applied.add(ent_id)
+    init[ent_id] = "" if ent_id in applied else f"\n    initial: {default}"
+
+try:
+    with open(MARKER, "w", encoding="utf-8") as f:
+        json.dump(sorted(applied), f)
+except Exception:
+    pass
 
 entities_yaml = """input_text:
   stock_ntfy_topic:
@@ -67,7 +107,6 @@ entities_yaml = """input_text:
   stock_ui_action:
     name: UI-Aktion
     mode: text
-
 input_number:
   stock_available_budget:
     name: Verfügbares Budget (€)
@@ -87,6 +126,14 @@ input_number:
     max: 90
     step: 1
     mode: slider
+  stock_position_risk_pct:
+    name: Max. Risiko pro Position (%)
+    icon: mdi:shield-percent
+    min: 0.5
+    max: 5
+    step: 0.1
+    unit_of_measurement: "%"
+    mode: box__INIT_RISK__
   stock_buy_in_input:
     name: Buy-In (€)
     min: 0
@@ -111,7 +158,6 @@ input_number:
     max: 1000000
     step: 0.01
     mode: box
-
 input_select:
   stock_strategy_input:
     name: Strategie
@@ -121,17 +167,19 @@ input_select:
       - Swing
   stock_chart_period:
     name: Chart-Zeitraum
+    icon: mdi:calendar-range
     options:
       - 1 Tag
       - 30 Tage
       - 90 Tage
+      - 6 Monate
       - 1 Jahr
+      - 3 Jahre__INIT_PERIOD__
   stock_push_device:
     name: Push-Gerät
     options:
       - Alle Mobilgeräte
       - Aus
-
 input_button:
   stock_opportunity_scan:
     name: Marktchancen jetzt scannen
@@ -151,13 +199,11 @@ input_button:
   stock_watchlist_add:
     name: Position speichern
     icon: mdi:content-save
-
 input_datetime:
   stock_briefing_time:
     name: Briefing-Zeit
     has_date: false
     has_time: true
-
 input_boolean:
   stock_depot_only_actionable:
     name: Nur Depot-Titel mit Signal
@@ -192,7 +238,24 @@ input_boolean:
   stock_setup_assistent_ausgeblendet:
     name: Setup-Assistent ausgeblendet
     icon: mdi:check-circle-outline
-
+  stock_chart_show_sma:
+    name: Chart · SMA 50/200
+    icon: mdi:chart-bell-curve__INIT_SMA__
+  stock_chart_show_levels:
+    name: Chart · Kaufzonen & Ziele
+    icon: mdi:target__INIT_LEVELS__
+  stock_chart_show_stop:
+    name: Chart · Stopp-Loss
+    icon: mdi:shield-alert__INIT_STOP__
+  stock_chart_show_buy_in:
+    name: Chart · Buy-In
+    icon: mdi:cash-marker__INIT_BUYIN__
+  stock_chart_show_volume:
+    name: Chart · Volumen
+    icon: mdi:chart-bar__INIT_VOLUME__
+  stock_chart_show_rsi:
+    name: Chart · RSI
+    icon: mdi:chart-line-variant__INIT_RSI__
 recorder:
   exclude:
     entities:
@@ -201,7 +264,6 @@ recorder:
       - sensor.stock_monitor_*
     event_types:
       - stock_monitor_csv_upload
-
 script:
   stock_refresh_license:
     alias: Lizenz & Abo prüfen
@@ -283,6 +345,18 @@ script:
           ticker: "{{ ticker | default('') }}"
 """
 
+for placeholder, ent_id in (
+    ("__INIT_RISK__", "input_number.stock_position_risk_pct"),
+    ("__INIT_PERIOD__", "input_select.stock_chart_period"),
+    ("__INIT_SMA__", "input_boolean.stock_chart_show_sma"),
+    ("__INIT_LEVELS__", "input_boolean.stock_chart_show_levels"),
+    ("__INIT_STOP__", "input_boolean.stock_chart_show_stop"),
+    ("__INIT_BUYIN__", "input_boolean.stock_chart_show_buy_in"),
+    ("__INIT_VOLUME__", "input_boolean.stock_chart_show_volume"),
+    ("__INIT_RSI__", "input_boolean.stock_chart_show_rsi"),
+):
+    entities_yaml = entities_yaml.replace(placeholder, init[ent_id])
+
 target_dirs = ["/config/packages"]
 for pkg_dir in target_dirs:
     entities_path = os.path.join(pkg_dir, "stockmonitor_pro_entities.yaml")
@@ -292,6 +366,13 @@ for pkg_dir in target_dirs:
         os.fsync(f.fileno())
     print(f"[OK] Helfer- & Skript-Package {entities_path} aktualisiert")
 
+# Alte separate Helfer-Datei aus 4.2.0 entfernen (sonst doppelte Definitionen).
+for pkg_dir in target_dirs:
+    legacy_helpers = os.path.join(pkg_dir, "stock_monitor_helpers_v4_2.yaml")
+    if os.path.exists(legacy_helpers):
+        os.remove(legacy_helpers)
+        print(f"[OK] Separate Helfer-Datei entfernt: {legacy_helpers}")
+
 # SMTP-Zugangsdaten bleiben ausschließlich in /data/options.json. Ältere
 # Versionen legten das Passwort im Klartext unter /config/packages ab.
 for pkg_dir in target_dirs:
@@ -300,5 +381,4 @@ for pkg_dir in target_dirs:
         os.remove(legacy_mail_path)
         print(f"[OK] Unsicheres Legacy-SMTP-Package entfernt: {legacy_mail_path}")
 PY
-
 exec python3 /app/ha_runtime.py
