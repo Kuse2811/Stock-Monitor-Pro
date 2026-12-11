@@ -1,4 +1,4 @@
-# StockMonitor v0.2.4
+# StockMonitor v0.2.5
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -40,9 +40,9 @@ from broker_utils import parse_broker_float, parse_tx_datetime, stable_transacti
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.2.4"
-    DASHBOARD_URL_PATH = "stockmonitor"
-    DASHBOARD_COCKPIT_PATH = "/stockmonitor/cockpit"
+    BUILD_VERSION = "0.2.5"
+    DASHBOARD_URL_PATH = "stock-monitor"
+    DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
     AI_VERDICT_DE = {
         "HOLD": "Halten",
@@ -320,8 +320,7 @@ class StockMonitor(hass.Hass):
         )
         self.last_license_status = self.license_client.verify_with_server(force=True)
 
-        # ntfy_click_url ist nur die externe Basis-URL; der feste Cockpit-Pfad
-        # wird zentral ergänzt. So muss kein Dashboard-Platzhalter gepflegt werden.
+        # ntfy_click_url wird unverändert übernommen (eigene Dashboards möglich).
         self.ntfy_click_url = self._resolve_ntfy_click_url()
 
         # Branchen-Zuordnung
@@ -2257,22 +2256,25 @@ class StockMonitor(hass.Hass):
         return ""
 
     def _resolve_ntfy_click_url(self) -> str:
+        """Nimmt die ntfy-Klick-URL unverändert aus der Konfiguration.
+
+        Der Nutzer trägt die vollständige Adresse ein, z. B.
+        https://home.example.de/stock-monitor/cockpit oder den Pfad eines
+        eigenen Dashboards. Platzhalter wie <inet-url> werden ignoriert.
+        """
         raw_args = getattr(self, "args", {}) or {}
         explicit = str(
             raw_args.get("ntfy_click_url")
             or os.environ.get("STOCKMONITOR_NTFY_CLICK_URL")
             or ""
         ).strip()
-        # Unaufgelöste Platzhalter niemals an ntfy übertragen.
         if not explicit or "<" in explicit or ">" in explicit:
             return ""
         try:
             parsed = urllib.parse.urlsplit(explicit)
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 return ""
-            # Der Nutzer gibt nur die externe Basis-URL an. Vorhandene alte
-            # Dashboard-Pfade werden absichtlich durch das verwaltete Cockpit ersetzt.
-            return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, self.DASHBOARD_COCKPIT_PATH, "", ""))
+            return explicit
         except ValueError:
             return ""
 

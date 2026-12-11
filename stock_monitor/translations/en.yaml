@@ -1,7 +1,14 @@
 configuration:
   ntfy_click_url:
-    name: External Home Assistant URL for ntfy
-    description: Enter only the external base URL, for example https://home.example.com. StockMonitor automatically appends /stockmonitor/cockpit.
+    name: ntfy notification click target
+    description: >-
+      Full address opened when tapping an ntfy notification. Replace <inet-url>
+      with your external Home Assistant address, e.g.
+      https://home.example.com/stock-monitor/cockpit. For a custom dashboard,
+      enter its path. As long as the placeholder remains, no link is sent.
   ha_notify_click_url:
     name: Home Assistant notification click target
-    description: By default, a notification opens the cockpit of the automatically managed StockMonitor dashboard.
+    description: >-
+      By default, a notification opens the cockpit of the StockMonitor dashboard
+      (homeassistant://navigate/stock-monitor/cockpit). For a custom dashboard,
+      adjust the path, e.g. homeassistant://navigate/my-dashboard/view.

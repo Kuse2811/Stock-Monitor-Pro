@@ -1,5 +1,5 @@
 name: "StockMonitor Pro"
-version: "0.2.4"
+version: "0.2.5"
 slug: "stock_monitor"
 description: "Depot-, Watchlist-, Chancen-Scanner- und KI-Analyse für Home Assistant"
 arch:
@@ -31,8 +31,8 @@ options:
   ntfy_server_url: "https://ntfy.sh"
   ntfy_topic: ""
   ntfy_token: ""
-  ntfy_click_url: ""
-  ha_notify_click_url: "homeassistant://navigate/stockmonitor/cockpit"
+  ntfy_click_url: "https://<inet-url>/stock-monitor/cockpit"
+  ha_notify_click_url: "homeassistant://navigate/stock-monitor/cockpit"
   smtp_server: "smtp.gmail.com"
   smtp_port: 587
   smtp_sender: ""

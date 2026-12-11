@@ -20,11 +20,12 @@ def _load_build_version() -> str:
                 return value
         except OSError:
             continue
-    return "0.2.4"
+    return "0.2.5"
 
 
 RUNTIME_VERSION = _load_build_version()
-DASHBOARD_URL_PATH = "stockmonitor"
+# Home Assistant verlangt einen Bindestrich im Dashboard-Pfad.
+DASHBOARD_URL_PATH = "stock-monitor"
 DASHBOARD_TITLE = "StockMonitor"
 
 
@@ -468,7 +469,7 @@ DEFAULT_ADDON_OPTIONS = {
     "ntfy_topic": "",
     "ntfy_token": "",
     "ntfy_click_url": "",
-    "ha_notify_click_url": "homeassistant://navigate/stockmonitor/cockpit",
+    "ha_notify_click_url": "homeassistant://navigate/stock-monitor/cockpit",
     "smtp_server": "smtp.gmail.com",
     "smtp_port": 587,
     "smtp_sender": "",
