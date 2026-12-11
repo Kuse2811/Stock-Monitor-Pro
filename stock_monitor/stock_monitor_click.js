@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.2.7";
+  const STOCK_MONITOR_UI_VERSION = "0.2.8";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -37,6 +37,7 @@
       Boolean(toggleMap[key]) ||
       key === "gemini-qa-CLOSE" ||
       key.startsWith("info-") ||
+      key.startsWith("add-") ||
       key.startsWith("edit-") ||
       key.startsWith("remove-")
     );
@@ -182,6 +183,39 @@
     window.dispatchEvent(new Event("location-changed"));
   }
 
+  function scrollToInvestmentAnalysis() {
+    const roots = [document];
+    const seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      const candidates = root.querySelectorAll
+        ? root.querySelectorAll("h1,h2,h3,h4,.title,[slot='heading'],ha-heading")
+        : [];
+      for (const el of candidates) {
+        const text = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (text === "Investmentanalyse" || text.startsWith("Investmentanalyse ")) {
+          const target = el.closest("ha-card") || el;
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+          return true;
+        }
+      }
+      if (root.querySelectorAll) {
+        for (const el of root.querySelectorAll("*")) {
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+        }
+      }
+    }
+    return false;
+  }
+
+  function scheduleInvestmentAnalysisScroll() {
+    [120, 450, 900, 1600].forEach((delay) => {
+      setTimeout(() => scrollToInvestmentAnalysis(), delay);
+    });
+  }
+
   function dispatchAction(rawKey, attempt = 0) {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return false;
     const key = String(rawKey || "").replace(/^#/, "").trim();
@@ -232,6 +266,14 @@
       // Sofort navigieren; das Sensor-Update der Analyse folgt asynchron.
       navigateToView("analyse");
       hass.callService("script", "stock_watchlist_info", { ticker });
+      scheduleInvestmentAnalysisScroll();
+      return true;
+    }
+
+    if (key.startsWith("add-")) {
+      const ticker = extractTicker(key, "add-");
+      hass.callService("script", "stock_scanner_watchlist_add", { ticker });
+      clearHashIfMatches(key);
       return true;
     }
 

@@ -325,6 +325,12 @@ script:
           strategy: "{{ states('input_select.stock_strategy_input') }}"
           min_price: "{{ states('input_number.stock_min_price_input') | float(0) }}"
           max_price: "{{ states('input_number.stock_max_price_input') | float(0) }}"
+  stock_scanner_watchlist_add:
+    alias: Scanner-Treffer zur Watchlist hinzufügen
+    sequence:
+      - event: stock_monitor_scanner_add
+        event_data:
+          ticker: "{{ ticker | default('') }}"
   stock_watchlist_info:
     alias: Detailansicht für Ticker öffnen
     sequence:
