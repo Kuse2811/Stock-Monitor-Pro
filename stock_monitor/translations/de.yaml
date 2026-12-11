@@ -1,0 +1,7 @@
+configuration:
+  ntfy_click_url:
+    name: Externe Home-Assistant-URL für ntfy
+    description: Nur die externe Basis-URL eintragen, zum Beispiel https://home.example.de. StockMonitor ergänzt automatisch /stockmonitor/cockpit.
+  ha_notify_click_url:
+    name: Klickziel für Home-Assistant-Push
+    description: Standardmäßig öffnet ein Push direkt das Cockpit des automatisch angelegten StockMonitor-Dashboards.
