@@ -37,7 +37,7 @@ WORKDIR /app
 # (--build-arg BUILD_VERSION=<version aus config.yaml>).
 ARG BUILD_VERSION
 
-COPY ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py \
+COPY sm_paths.py ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py \
      stock_monitor_click.js csv-upload-card.js stock_monitor_dashboard_modern.yaml run.sh /app/
 
 RUN echo "${BUILD_VERSION:-0.0.0}" > /app/BUILD_VERSION \

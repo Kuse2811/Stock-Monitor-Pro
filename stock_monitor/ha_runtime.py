@@ -10,6 +10,9 @@ import types
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sm_paths  # noqa: E402  (zentrale Pfade)
+
 
 def _load_build_version() -> str:
     for path in ("/app/BUILD_VERSION", os.path.join(os.path.dirname(__file__), "BUILD_VERSION")):
@@ -20,7 +23,7 @@ def _load_build_version() -> str:
                 return value
         except OSError:
             continue
-    return "0.2.5"
+    return "0.2.6"
 
 
 RUNTIME_VERSION = _load_build_version()
@@ -338,9 +341,10 @@ class HassRuntime:
                         raise RuntimeError(f"Dashboard konnte nicht angelegt werden: {created.get('error')}")
                     self.log(f"Dashboard '{DASHBOARD_TITLE}' in der Seitenleiste angelegt.")
                 elif existing.get("id"):
+                    meta = {k: v for k, v in common.items() if k != "url_path"}
                     updated = await _ws_command(
                         ws, asyncio_mod, next_id,
-                        {"type": "lovelace/dashboards/update", "dashboard_id": existing["id"], **common},
+                        {"type": "lovelace/dashboards/update", "dashboard_id": existing["id"], **meta},
                     )
                     if not updated.get("success"):
                         self.log(f"Dashboard-Metadaten konnten nicht aktualisiert werden: {updated.get('error')}", level="WARNING")
@@ -468,7 +472,7 @@ DEFAULT_ADDON_OPTIONS = {
     "ntfy_server_url": "https://ntfy.sh",
     "ntfy_topic": "",
     "ntfy_token": "",
-    "ntfy_click_url": "",
+    "ntfy_click_url": "https://<inet-url>/stock-monitor/cockpit",
     "ha_notify_click_url": "homeassistant://navigate/stock-monitor/cockpit",
     "smtp_server": "smtp.gmail.com",
     "smtp_port": 587,
@@ -518,28 +522,13 @@ def main():
     app.args = opts
     app.supervisor_token = str(os.environ.get("SUPERVISOR_TOKEN", "") or "").strip()
     app.base_url = "http://supervisor/core/api"
-    path_defaults = {
-        "license_cache_file": "/config/scripts/stock_monitor_license.json",
-        "watchlist_file": "/config/scripts/watchlist.json",
-        "state_file": "/config/scripts/stock_monitor_state.json",
-        "signals_file": "/config/scripts/signals_history.json",
-        "trades_file": "/config/scripts/trade_history.json",
-        "scanner_file": "/config/scripts/scanner_results.json",
-        "scanner_pool_file": "/config/scripts/scanner_pool.json",
-        "import_dir": "/config/scripts/import",
-        "www_dir": "/config/www",
-    }
-    for attr_name, default_path in path_defaults.items():
+    # Alle Pfade kommen zentral aus sm_paths.py.
+    for attr_name, default_path in sm_paths.DEFAULT_APP_PATHS.items():
         cur_val = str(getattr(app, attr_name, "") or "").strip()
-        if not cur_val:
+        if not cur_val or (attr_name == "www_dir" and cur_val == "www"):
             setattr(app, attr_name, default_path)
-        elif cur_val.startswith("/homeassistant/"):
-            setattr(app, attr_name, cur_val.replace("/homeassistant/", "/config/", 1))
-    raw_www = str(getattr(app, "www_dir", "") or "").strip()
-    if not raw_www or raw_www == "www":
-        setattr(app, "www_dir", "/config/www")
-    elif raw_www.startswith("/homeassistant/"):
-        setattr(app, "www_dir", raw_www.replace("/homeassistant/", "/config/", 1))
+        else:
+            setattr(app, attr_name, sm_paths.normalize(cur_val))
     if getattr(app, "license_client", None) is not None and getattr(app, "license_cache_file", ""):
         app.license_client.cache_file = app.license_cache_file
         if hasattr(app.license_client, "_load_or_init_state"):

@@ -1,18 +1,24 @@
 #!/usr/bin/with-contenv bash
 set -eu
 OPTIONS_FILE="/data/options.json"
-mkdir -p /config/scripts /config/www /config/scripts/import /config/packages
+# Alle Pfade kommen zentral aus /app/sm_paths.py (einzige Stelle).
+CONFIG_DIR="$(python3 /app/sm_paths.py)"
+SCRIPTS_DIR="${CONFIG_DIR}/scripts"
+WWW_DIR="${CONFIG_DIR}/www"
+PACKAGES_DIR="${CONFIG_DIR}/packages"
+echo "[OK] Home-Assistant-Konfigurationsordner im Container: ${CONFIG_DIR}"
+mkdir -p "${SCRIPTS_DIR}" "${WWW_DIR}" "${SCRIPTS_DIR}/import" "${PACKAGES_DIR}"
 if [ -f /app/stock_monitor_click.js ]; then
-  cp /app/stock_monitor_click.js /config/www/stock_monitor_click.js
-  echo "[OK] Frontend-Klick-Skript nach /config/www/stock_monitor_click.js kopiert"
+  cp /app/stock_monitor_click.js "${WWW_DIR}/stock_monitor_click.js"
+  echo "[OK] Frontend-Klick-Skript nach ${WWW_DIR}/stock_monitor_click.js kopiert"
 fi
 if [ -f /app/csv-upload-card.js ]; then
-  cp /app/csv-upload-card.js /config/www/csv_upload_card.js
-  echo "[OK] CSV-Upload-Karte nach /config/www/csv_upload_card.js kopiert"
+  cp /app/csv-upload-card.js "${WWW_DIR}/csv_upload_card.js"
+  echo "[OK] CSV-Upload-Karte nach ${WWW_DIR}/csv_upload_card.js kopiert"
 fi
 if [ -f /app/stock_monitor_dashboard_modern.yaml ]; then
-  cp /app/stock_monitor_dashboard_modern.yaml /config/stock_monitor_dashboard_modern.yaml
-  echo "[OK] Dashboard-YAML nach /config/stock_monitor_dashboard_modern.yaml kopiert"
+  cp /app/stock_monitor_dashboard_modern.yaml "${CONFIG_DIR}/stock_monitor_dashboard_modern.yaml"
+  echo "[OK] Dashboard-YAML nach ${CONFIG_DIR}/stock_monitor_dashboard_modern.yaml kopiert"
 fi
 # Lovelace-Ressourcen werden nach der WebSocket-Authentifizierung über die
 # offizielle HA-API registriert; .storage wird niemals direkt verändert.
@@ -32,7 +38,9 @@ if [ -n "$NTFY_TOPIC" ]; then
   echo "[OK] ntfy-Topic gesetzt: ${NTFY_TOPIC} (Vergiss nicht, das Topic in der ntfy-App zu abonnieren!)"
 fi
 python3 - <<'PY'
-import json, os, urllib.error, urllib.request
+import json, os, sys, urllib.error, urllib.request
+sys.path.insert(0, "/app")
+import sm_paths
 opts = {}
 if os.path.exists("/data/options.json"):
     with open("/data/options.json", "r", encoding="utf-8") as f:
@@ -361,7 +369,7 @@ for placeholder, ent_id in (
 ):
     entities_yaml = entities_yaml.replace(placeholder, init[ent_id])
 
-target_dirs = ["/config/packages"]
+target_dirs = [sm_paths.PACKAGES_DIR]
 for pkg_dir in target_dirs:
     entities_path = os.path.join(pkg_dir, "stockmonitor_pro_entities.yaml")
     with open(entities_path, "w", encoding="utf-8") as f:
@@ -378,7 +386,7 @@ for pkg_dir in target_dirs:
         print(f"[OK] Separate Helfer-Datei entfernt: {legacy_helpers}")
 
 # SMTP-Zugangsdaten bleiben ausschließlich in /data/options.json. Ältere
-# Versionen legten das Passwort im Klartext unter /config/packages ab.
+# Versionen legten das Passwort im Klartext im packages-Ordner ab.
 for pkg_dir in target_dirs:
     legacy_mail_path = os.path.join(pkg_dir, "stockmonitor_pro_mail.yaml")
     if os.path.exists(legacy_mail_path):

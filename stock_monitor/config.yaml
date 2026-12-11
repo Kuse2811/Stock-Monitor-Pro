@@ -1,5 +1,5 @@
 name: "StockMonitor Pro"
-version: "0.2.5"
+version: "0.2.6"
 slug: "stock_monitor"
 description: "Depot-, Watchlist-, Chancen-Scanner- und KI-Analyse für Home Assistant"
 arch:
@@ -8,7 +8,8 @@ arch:
 init: false
 homeassistant_api: true
 map:
-  - config:rw
+  - type: homeassistant_config
+    read_only: false
 schema:
   license_key: "password?"
   ntfy_server_url: "url?"

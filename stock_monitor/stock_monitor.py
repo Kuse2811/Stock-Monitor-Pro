@@ -1,4 +1,4 @@
-# StockMonitor v0.2.5
+# StockMonitor v0.2.6
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -6,6 +6,7 @@ import hashlib
 import glob
 import html as html_lib
 import json
+import logging
 import math
 import os
 import re
@@ -33,14 +34,22 @@ except Exception:
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+# yfinance schreibt HTTP-404-Meldungen (z. B. fehlende Fundamentaldaten bei
+# europäischen Titeln) bei jedem Lauf ins Log. StockMonitor meldet das selbst
+# höchstens einmal pro Tag und Titel.
+_yf_logger = logging.getLogger("yfinance")
+_yf_logger.setLevel(logging.CRITICAL)
+_yf_logger.propagate = False
 from license_client import LicenseClient
 from ntfy_notifier import NtfyNotifier
 from broker_utils import parse_broker_float, parse_tx_datetime, stable_transaction_id
+import sm_paths
 
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.2.5"
+    BUILD_VERSION = "0.2.6"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -59,8 +68,8 @@ class StockMonitor(hass.Hass):
     # ==========================================
 
     def _get_ui_prefs_cache_path(self) -> str:
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        return os.path.join(base_dir or "/config/scripts", "stock_monitor_ui_prefs.json")
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
+        return os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "stock_monitor_ui_prefs.json")
 
     def _is_valid_ha_state(self, val) -> bool:
         return val is not None and str(val).strip() not in ("", "unknown", "unavailable", "None")
@@ -272,29 +281,18 @@ class StockMonitor(hass.Hass):
         self.license_ed25519_public_key_hex = str(self.args.get("license_ed25519_public_key_hex", "")).strip()
 
         def _resolve_cfg_path(attr_name: str, arg_key: str, default_path: str) -> str:
-            cur = str(getattr(self, attr_name, "") or "").strip()
-            if cur.startswith("/config/"):
-                return cur
+            # Alle Pfade kommen aus sm_paths; alte /config/- bzw. /homeassistant/-
+            # Angaben werden automatisch auf den aktuellen Ordner umgebogen.
             arg_val = str(self.args.get(arg_key, "") or "").strip()
-            if arg_val.startswith("/config/"):
-                return arg_val
-            if arg_val.startswith("/homeassistant/"):
-                return arg_val.replace("/homeassistant/", "/config/", 1)
             if arg_val:
-                return arg_val
-            if cur.startswith("/homeassistant/"):
-                return cur.replace("/homeassistant/", "/config/", 1)
-            return default_path.replace("/homeassistant/", "/config/", 1)
+                return sm_paths.normalize(arg_val)
+            cur = str(getattr(self, attr_name, "") or "").strip()
+            if cur:
+                return sm_paths.normalize(cur)
+            return default_path
 
-        self.license_cache_file = _resolve_cfg_path("license_cache_file", "license_cache_file", "/config/scripts/stock_monitor_license.json")
-        self.watchlist_file = _resolve_cfg_path("watchlist_file", "watchlist_file", "/config/scripts/watchlist.json")
-        self.state_file = _resolve_cfg_path("state_file", "state_file", "/config/scripts/stock_monitor_state.json")
-        self.signals_file = _resolve_cfg_path("signals_file", "signals_file", "/config/scripts/signals_history.json")
-        self.trades_file = _resolve_cfg_path("trades_file", "trades_file", "/config/scripts/trade_history.json")
-        self.scanner_file = _resolve_cfg_path("scanner_file", "scanner_file", "/config/scripts/scanner_results.json")
-        self.scanner_pool_file = _resolve_cfg_path("scanner_pool_file", "scanner_pool_file", "/config/scripts/scanner_pool.json")
-        self.import_dir = _resolve_cfg_path("import_dir", "import_dir", "/config/scripts/import")
-        self.www_dir = _resolve_cfg_path("www_dir", "www_dir", "/config/www")
+        for _attr, _default in sm_paths.DEFAULT_APP_PATHS.items():
+            setattr(self, _attr, _resolve_cfg_path(_attr, _attr, _default))
 
         self.license_client = LicenseClient(
             license_server_url=self.license_server_url,
@@ -494,6 +492,8 @@ class StockMonitor(hass.Hass):
         self.last_depot_header = ""
         self.last_depot_header_mobile = ""
         self.last_risk_summary_md = ""
+        self.last_quote_ok_ts = 0.0
+        self.last_quote_ok_ratio = 1.0
         self.last_pie_url = ""
         self.last_sp500_30d_pct = None
         self.last_market_check_ts = 0.0
@@ -1642,8 +1642,8 @@ class StockMonitor(hass.Hass):
         return None, (f"HTTP {last_code}" if last_code else "Timeout"), False
 
     def _get_gemini_cache_path(self) -> str:
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        return os.path.join(base_dir or "/config/scripts", "stock_monitor_gemini_cache.json")
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
+        return os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "stock_monitor_gemini_cache.json")
 
     def _load_gemini_disk_cache(self) -> dict:
         data = self._load_typed_json(self._get_gemini_cache_path(), dict, {}) or {}
@@ -2256,11 +2256,10 @@ class StockMonitor(hass.Hass):
         return ""
 
     def _resolve_ntfy_click_url(self) -> str:
-        """Nimmt die ntfy-Klick-URL unverändert aus der Konfiguration.
+        """Übernimmt die ntfy-Klick-URL unverändert (auch eigene Dashboards).
 
-        Der Nutzer trägt die vollständige Adresse ein, z. B.
-        https://home.example.de/stock-monitor/cockpit oder den Pfad eines
-        eigenen Dashboards. Platzhalter wie <inet-url> werden ignoriert.
+        Beispiel: https://home.example.de/stock-monitor/cockpit. Solange ein
+        Platzhalter wie <inet-url> enthalten ist, wird kein Link gesendet.
         """
         raw_args = getattr(self, "args", {}) or {}
         explicit = str(
@@ -3003,6 +3002,8 @@ class StockMonitor(hass.Hass):
             return self.fundamentals_cache[ticker]
         try:
             info = yf.Ticker(ticker).info or {}
+            if not (info.get("quoteType") or info.get("shortName") or info.get("longName")):
+                raise ValueError("leere Antwort")
             data = {
                 "short_name": info.get("shortName") or info.get("longName"),
                 "sector": info.get("sector"),
@@ -3038,8 +3039,24 @@ class StockMonitor(hass.Hass):
             self.fundamentals_cache[ticker] = data
             self.fundamentals_cache_ts[ticker] = now_ts
             return data
-        except Exception:
-            return self.fundamentals_cache.get(ticker, {})
+        except Exception as e:
+            # Kein erneuter Abruf bei jedem Lauf: Ergebnis 6 h zwischenspeichern
+            # und höchstens einmal pro Tag und Titel einen Hinweis loggen.
+            cached = self.fundamentals_cache.get(ticker, {})
+            self.fundamentals_cache[ticker] = cached
+            self.fundamentals_cache_ts[ticker] = now_ts
+            today = datetime.now().strftime("%Y-%m-%d")
+            notes = getattr(self, "_fundamentals_missing_logged", None)
+            if notes is None:
+                notes = self._fundamentals_missing_logged = {}
+            if notes.get(ticker) != today:
+                notes[ticker] = today
+                self.log(
+                    f"Hinweis: Yahoo liefert für {ticker} keine Fundamentaldaten ({str(e)[:80]}). "
+                    f"Kurse und Signale laufen weiter, Kennzahlen fehlen. (Meldung max. 1x pro Tag)",
+                    level="INFO",
+                )
+            return cached
 
     def get_deep_financials_cached(self, ticker: str) -> dict:
         if self._is_crypto_symbol(ticker):
@@ -4514,8 +4531,8 @@ class StockMonitor(hass.Hass):
             return None
 
     def _get_ticker_intel_cache_path(self) -> str:
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        return os.path.join(base_dir or "/config/scripts", "stock_monitor_ticker_intel.json")
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
+        return os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "stock_monitor_ticker_intel.json")
 
     def _load_ticker_intel_cache(self) -> dict:
         data = self._load_typed_json(self._get_ticker_intel_cache_path(), dict, {}) or {}
@@ -4946,6 +4963,7 @@ class StockMonitor(hass.Hass):
         else: risk_lines.append("- ✅ Keine echten Sperren oder Prüffälle.")
         cluster=["#### 4. Klumpen- & Sektor-Check"]
         for t,it,sh in sorted(holdings,key=lambda x:float(x[1].get('weight_pct') or 0),reverse=True):
+            if it.get('is_etf'): continue
             w=float(it.get('weight_pct') or 0)
             if w>=self.warn_position_weight: cluster.append(f"- {'🛑' if w>=self.max_position_weight else '⚠️'} **{it['name']}**: {w:.1f}% Depotanteil")
         for sec,val in sorted(sectors.items(),key=lambda x:x[1],reverse=True):
@@ -4995,8 +5013,8 @@ class StockMonitor(hass.Hass):
         return text.strip()
 
     def _get_briefing_cache_path(self) -> str:
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        return os.path.join(base_dir or "/config/scripts", "morning_briefing.json")
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
+        return os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "morning_briefing.json")
 
     def _save_last_briefing(self, md_text: str):
         try:
@@ -5098,8 +5116,8 @@ class StockMonitor(hass.Hass):
         today_str = today_dt.strftime("%Y-%m-%d")
         cutoff_ts = time.time() - (7 * 86400)
 
-        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
-        cache_path = os.path.join(base_dir or "/config/scripts", "stock_monitor_feed_news_7d.json")
+        base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
+        cache_path = os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "stock_monitor_feed_news_7d.json")
         cache_data = self._load_typed_json(cache_path, dict, {}) or {}
         if not isinstance(cache_data, dict):
             cache_data = {}
@@ -5683,7 +5701,7 @@ class StockMonitor(hass.Hass):
             self.refresh_summary_sensor()
 
     def generate_stock_chart(self, ticker: str, item: dict, period_label: str) -> str:
-        target_www = str(getattr(self, "www_dir", "") or "/config/www").strip().replace("/homeassistant/", "/config/")
+        target_www = sm_paths.normalize(str(getattr(self, "www_dir", "") or sm_paths.WWW_DIR).strip())
         os.makedirs(target_www, exist_ok=True)
         chart_path = os.path.join(target_www, "stock_chart.png")
         if Figure is None or FigureCanvasAgg is None:
@@ -5757,9 +5775,7 @@ class StockMonitor(hass.Hass):
             self.log(f"Chart-Fehler ({ticker}): {e}", level="WARNING"); return ""
 
     def generate_depot_pie_chart(self, evaluated_items: dict) -> str:
-        target_www = str(getattr(self, "www_dir", "") or "/config/www").strip()
-        if not target_www or target_www.startswith("/homeassistant/"):
-            target_www = (target_www or "/config/www").replace("/homeassistant/", "/config/", 1)
+        target_www = sm_paths.normalize(str(getattr(self, "www_dir", "") or sm_paths.WWW_DIR).strip())
         os.makedirs(target_www, exist_ok=True)
         pie_path = os.path.join(target_www, "depot_pie.png")
         if Figure is None or FigureCanvasAgg is None:
@@ -7730,6 +7746,13 @@ class StockMonitor(hass.Hass):
         return sig.get("sell_category") in ("strategic", "reduce", "review")
 
     @staticmethod
+    def _has_watchlist_signal(item: dict) -> bool:
+        """Watchlist-Filter: echte Signale plus „🎯 Kaufbereit“."""
+        if StockMonitor._has_actionable_signal(item):
+            return True
+        return (item.get("signal") or {}).get("watch_status") == "ready"
+
+    @staticmethod
     def _action_priority(item: dict) -> tuple[int, int]:
         """Kleinere Werte sind dringlicher: Verkauf, Prüfung, Teilverkauf, Kauf."""
         sig = item.get("signal") or {}
@@ -7777,7 +7800,7 @@ class StockMonitor(hass.Hass):
             item = evaluated_items.get(ticker); buy_in = float(cfg.get("buy_in",0) or 0); shares=float(cfg.get("shares",0) or 0); holding=buy_in>0
             if not item: continue
             if holding and self.is_depot_filter_active() and not self._has_actionable_signal(item): continue
-            if not holding and self.is_watchlist_filter_active() and not self._has_actionable_signal(item): continue
+            if not holding and self.is_watchlist_filter_active() and not self._has_watchlist_signal(item): continue
             name = cfg.get("name",ticker); role=(item.get("vol_profile") or {}).get("role","Core"); day=item.get("day_chg_pct")
             stop=self._display_stop(item)
             price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(item.get("buy_zone")); stop_text=self._fmt_eur(stop)
@@ -7802,7 +7825,8 @@ class StockMonitor(hass.Hass):
                     q=self._finite_number(plan.get('total_qty'), 0.0)
                 else:
                     q=0.0
-                pos=f"Kaufplan<br><small>Kauf 1 {buy_text} · {q:g} Stk.</small>"
+                pos=(f"Kaufplan<br><small>Kauf 1 {buy_text} · {q:g} Stk.</small>" if q > 0
+                     else f"Kaufplan<br><small>Kauf 1 {buy_text}</small>")
             sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
             if show_ai:
@@ -7821,7 +7845,7 @@ class StockMonitor(hass.Hass):
             if not it: continue
             holding=float(cfg.get("buy_in",0) or 0)>0; sig=it.get("signal") or {}
             if holding and self.is_depot_filter_active() and not self._has_actionable_signal(it): continue
-            if not holding and self.is_watchlist_filter_active() and not self._has_actionable_signal(it): continue
+            if not holding and self.is_watchlist_filter_active() and not self._has_watchlist_signal(it): continue
             label=self._compact_signal_label(it, holding)
             role=(it.get('vol_profile') or {}).get('role','Core'); is_etf=bool(it.get('is_etf') or role == 'ETF')
             p=it.get("pillars") or {}; ai=(f" · KI {self._localize_ai_verdict(self.gemini_verdict_cache.get(ticker,'–'))}" if show_ai and not is_etf else "")
@@ -7837,9 +7861,37 @@ class StockMonitor(hass.Hass):
             (depot if holding else watch).append("\n".join((line1,line2,line3,line4,"---")))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
 
+    def _ai_view(self, ticker: str, disk_cache: dict | None = None) -> tuple[str, str]:
+        """Gespeichertes KI-Urteil und Kurzbegründung – verbraucht kein Kontingent."""
+        t_u = str(ticker or "").strip().upper()
+        verdict = str(self.gemini_verdict_cache.get(t_u) or "").strip()
+        text = str(self.gemini_cache.get(t_u) or "")
+        entry = (disk_cache or {}).get(t_u) if isinstance(disk_cache, dict) else None
+        if isinstance(entry, dict):
+            verdict = verdict or str(entry.get("verdict") or "").strip()
+            text = text or str(entry.get("text") or "")
+        reason = ""
+        match = re.search(r"\*\*Kurz gesagt:\*\*\s*(.+)", text)
+        if match:
+            first = re.split(r"(?<=[.!?])\s+", match.group(1).strip())[0].strip().strip("*")
+            reason = first if len(first) <= 170 else first[:167].rstrip() + "…"
+        return verdict, reason
+
+    def _ai_line(self, ticker: str, item: dict, disk_cache: dict | None) -> str:
+        if not self.license_client.has_active_subscription() or item.get("is_etf"):
+            return ""
+        verdict, reason = self._ai_view(ticker, disk_cache)
+        if not verdict:
+            return ""
+        flash = " ⚡" if self._ai_rule_conflict(verdict, item.get("signal")) else ""
+        reason_txt = f" – *{reason}*" if reason else ""
+        return f"🤖 KI: **{self._localize_ai_verdict(verdict)}**{flash}{reason_txt}"
+
     def build_actionable_depot_markdown(self, evaluated_items: dict) -> str:
         """Kompakte Cockpit-Liste mit echtem Handlungsbedarf, nach Dringlichkeit."""
         rows = []
+        show_ai = self.license_client.has_active_subscription()
+        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
         for ticker, cfg in self._get_effective_watchlist().items():
             buy_in = self._finite_number(cfg.get("buy_in"), 0.0)
             shares = self._finite_number(cfg.get("shares"), 0.0)
@@ -7852,15 +7904,104 @@ class StockMonitor(hass.Hass):
             pnl = self._fmt_pct(item.get("pnl_pct"))
             name = cfg.get("name", ticker)
             text = str(sig.get("text") or item.get("recommendation") or "Bitte Position prüfen.").strip()
-            block = (
-                f"### [**{name}**](#info-{ticker}) · {label}\n"
-                f"`{ticker}` · Position {position} · G&V {pnl}\n\n{text}\n\n---"
-            )
-            rows.append((self._action_priority(item), str(name).lower(), block))
+            ai_line = self._ai_line(ticker, item, disk_cache)
+            parts = [
+                f"### [**{name}**](#info-{ticker}) · {label}",
+                f"`{ticker}` · Position {position} · G&V {pnl}",
+                "",
+                text,
+            ]
+            if ai_line:
+                parts += ["", ai_line]
+            parts += ["", "---"]
+            rows.append((self._action_priority(item), str(name).lower(), "\n".join(parts)))
         rows.sort(key=lambda row: (row[0], row[1]))
         if not rows:
             return "✅ Aktuell besteht im Depot kein konkreter Handlungsbedarf."
         return "\n\n".join(row[2] for row in rows)
+
+    def build_buy_opportunities_markdown(self, evaluated_items: dict) -> str:
+        """Cockpit: kaufbereite bzw. bestätigte Watchlist-Titel mit Limit und Stückzahl."""
+        rows = []
+        show_ai = self.license_client.has_active_subscription()
+        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        depot_value = sum(float(x.get("pos_value") or 0) for x in evaluated_items.values() if x)
+        for ticker, cfg in self._get_effective_watchlist().items():
+            item = evaluated_items.get(ticker)
+            if not item or item.get("is_etf"):
+                continue
+            if self._finite_number(cfg.get("buy_in"), 0.0) > 0:
+                continue
+            sig = item.get("signal") or {}
+            if not (sig.get("is_buy") or sig.get("watch_status") == "ready"):
+                continue
+            label = self._compact_signal_label(item, False)
+            buy_zone = self._finite_number(item.get("buy_zone"))
+            stop = self._display_stop(item)
+            plan_line = f"Limit {self._fmt_eur(buy_zone)} · Stopp {self._fmt_eur(stop)}"
+            if buy_zone is not None and stop is not None:
+                mult = (sig.get("tranche_mult") or 1.0) if sig.get("is_buy") else 0.5
+                plan = self.calculate_position_plan([buy_zone], stop, mult, depot_value, self._is_crypto_symbol(ticker))
+                qty = self._finite_number(plan.get("total_qty"), 0.0)
+                if qty > 0:
+                    plan_line = (
+                        f"**{qty:g} Stk.** · Limit {self._fmt_eur(buy_zone)} · ca. "
+                        f"{self._fmt_eur(plan.get('total_amount'), decimals=0)} · Stopp {self._fmt_eur(stop)}"
+                    )
+            parts = [f"**[{cfg.get('name', ticker)}](#info-{ticker})** · {label}", plan_line]
+            ai_line = self._ai_line(ticker, item, disk_cache)
+            if ai_line:
+                parts.append(ai_line)
+            prio = 0 if sig.get("is_buy") else 1
+            rows.append((prio, -int((item.get("pillars") or {}).get("total", 0)), "  \n".join(parts)))
+        rows.sort(key=lambda r: (r[0], r[1]))
+        if not rows:
+            return "👀 Aktuell kein Watchlist-Titel kaufbereit."
+        return "\n\n".join(r[2] for r in rows[:5])
+
+    def build_risk_ampel_markdown(self, evaluated_items: dict) -> str:
+        """Cockpit: 2–3 Zeilen Klumpen- und Sektor-Ampel."""
+        holdings = [(t, it) for t, it in evaluated_items.items() if it and float(it.get("pos_value") or 0) > 0]
+        depot_val = sum(float(it["pos_value"]) for _, it in holdings)
+        if depot_val <= 0:
+            return "*Noch keine Depotpositionen.*"
+        warn_w = float(getattr(self, "warn_position_weight", 20.0) or 20.0)
+        max_w = float(getattr(self, "max_position_weight", 25.0) or 25.0)
+        lines = []
+        for t, it in sorted(holdings, key=lambda x: float(x[1]["pos_value"]), reverse=True):
+            if it.get("is_etf") or self.get_sector(t) == "ETF":
+                continue  # breit gestreute ETFs sind kein Einzeltitel-Klumpen
+            w = float(it["pos_value"]) / depot_val * 100.0
+            if w >= warn_w:
+                icon = "🛑" if w >= max_w else "⚠️"
+                lines.append(f"{icon} **{it.get('name', t)}** {w:.1f} % Depotanteil")
+        sectors = {}
+        for t, it in holdings:
+            sec = self.get_sector(t) or "Sonstige"
+            if sec == "ETF":
+                continue  # breit gestreute ETFs sind kein Sektor-Klumpen
+            sectors[sec] = sectors.get(sec, 0.0) + float(it["pos_value"])
+        for sec, val in sorted(sectors.items(), key=lambda x: x[1], reverse=True):
+            pct = val / depot_val * 100.0
+            if pct >= self.sector_limit_pct:
+                lines.append(f"🛑 Sektor **{sec}** {pct:.1f} % (> {self.sector_limit_pct:.0f} %)")
+        if not lines:
+            return "✅ Keine Klumpenrisiken – Positions- und Sektorlimits eingehalten."
+        return "  \n".join(lines[:3]) + ("  \n*… weitere Details im Depot*" if len(lines) > 3 else "")
+
+    def _quote_freshness(self) -> tuple[str, bool]:
+        """Uhrzeit der letzten erfolgreichen Kursabfrage und ob die Daten veraltet sind."""
+        ok_ts = float(getattr(self, "last_quote_ok_ts", 0.0) or 0.0)
+        ratio = float(getattr(self, "last_quote_ok_ratio", 1.0) or 0.0)
+        if ok_ts <= 0:
+            return "–", True
+        try:
+            active = self.is_active_market_window()
+        except Exception:
+            active = True
+        interval = self.interval_sec if active else self.off_hours_interval_sec
+        stale = (time.time() - ok_ts) > (2 * float(interval) + 300) or ratio < 0.5
+        return datetime.fromtimestamp(ok_ts).strftime("%d.%m. %H:%M"), bool(stale)
 
     def _build_fifo_tax_summary_md(self) -> str:
         self._recalculate_estimated_taxes()
@@ -7903,6 +8044,9 @@ class StockMonitor(hass.Hass):
         depot_md, watchlist_md = self.build_tables_markdown(self.last_evaluated_items)
         depot_mob_md, watchlist_mob_md = self.build_mobile_markdown(self.last_evaluated_items)
         depot_actionable_md = self.build_actionable_depot_markdown(self.last_evaluated_items)
+        buy_opps_md = self.build_buy_opportunities_markdown(self.last_evaluated_items)
+        risk_ampel_md = self.build_risk_ampel_markdown(self.last_evaluated_items)
+        quotes_stand, quotes_stale = self._quote_freshness()
         backtest_md = self.update_backtest_metrics(self.last_evaluated_items)
         scanner_md, scanner_core_full_md, scanner_swing_full_md = self.build_scanner_markdown()
         fifo_tax_md = self._build_fifo_tax_summary_md()
@@ -7959,6 +8103,8 @@ class StockMonitor(hass.Hass):
                 "cash_reserve_pct": round(self.get_cash_reserve_pct() * 100.0, 1),
                 "position_risk_pct": round(self.get_position_risk_pct() * 100.0, 1),
                 "market_cautious": bool(self.market_cautious),
+                "quotes_updated": quotes_stand,
+                "quotes_stale": bool(quotes_stale),
                 "depot_header": self._bounded_ha_text(self.last_depot_header, 2000),
                 "depot_header_mobile": self._bounded_ha_text(self.last_depot_header_mobile, 2000),
                 "realized_pnl_eur": self.trade_history.get("realized_pnl_eur", 0.0),
@@ -7981,6 +8127,7 @@ class StockMonitor(hass.Hass):
             "sensor.stock_monitor_depot": ("StockMonitor Depot", "markdown", depot_md),
             "sensor.stock_monitor_depot_mobile": ("StockMonitor Depot Mobil", "markdown", depot_mob_md),
             "sensor.stock_monitor_depot_actionable": ("StockMonitor Handlungsbedarf im Depot", "markdown", depot_actionable_md),
+            "sensor.stock_monitor_buy_opportunities": ("StockMonitor Kaufgelegenheiten", "markdown", buy_opps_md),
             "sensor.stock_monitor_watchlist": ("StockMonitor Watchlist", "markdown", watchlist_md),
             "sensor.stock_monitor_watchlist_mobile": ("StockMonitor Watchlist Mobil", "markdown", watchlist_mob_md),
             "sensor.stock_monitor_backtest": ("StockMonitor Backtest", "markdown", backtest_md),
@@ -8007,6 +8154,7 @@ class StockMonitor(hass.Hass):
         self.set_state("sensor.stock_monitor_risk", state=updated_state, attributes={
             "friendly_name": "StockMonitor Risiko",
             "risk_stresstest_md": self._bounded_ha_text(self.last_risk_summary_md, 11000),
+            "risk_ampel_md": self._bounded_ha_text(risk_ampel_md, 1500),
             "depot_pie_url": self.last_pie_url,
         })
 
@@ -8134,6 +8282,13 @@ class StockMonitor(hass.Hass):
                 except Exception as exc:
                     self.log(f"[TRACE] Schritt 4a-ERR: Fehler bei {t}: {exc}", level="WARNING")
                     market_cache[t], deep_cache[t] = None, {}
+
+        quotes_ok = sum(1 for v in market_cache.values() if v is not None)
+        self.last_quote_ok_ratio = (quotes_ok / len(market_cache)) if market_cache else 1.0
+        if quotes_ok > 0:
+            self.last_quote_ok_ts = time.time()
+        elif market_cache:
+            self.log(f"Keine Kurse erhalten (0/{len(market_cache)}) – Yahoo vermutlich gestört, Cockpit zeigt „Kurse veraltet“.", level="WARNING")
 
         for ticker, cfg in sorted_items:
             mdata = market_cache.get(ticker)

@@ -11,6 +11,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+import sm_paths
 from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidSignature
@@ -27,7 +29,7 @@ class LicenseClient:
         self,
         license_server_url: str,
         license_key: str,
-        cache_file: str = "/homeassistant/scripts/stock_monitor_license.json",
+        cache_file: str = sm_paths.LICENSE_CACHE_FILE,
         ai_daily_limit: int = 40,
         grace_hours: int = 72,
         public_hmac_secret: str = "",
@@ -139,7 +141,7 @@ class LicenseClient:
         tmp = f"{self.cache_file}.{os.getpid()}.tmp"
         disk_state = dict(self.state)
         # Der Schlüssel liegt bereits geschützt in /data/options.json und wird
-        # nicht zusätzlich im beschreibbaren /config-Cache dupliziert.
+        # nicht zusätzlich im beschreibbaren Konfigurations-Cache dupliziert.
         disk_state["license_key"] = ""
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(disk_state, f, indent=2, ensure_ascii=False)
