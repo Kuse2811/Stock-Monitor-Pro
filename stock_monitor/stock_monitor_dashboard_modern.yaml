@@ -1,0 +1,408 @@
+title: StockMonitor Command Center
+views:
+  - title: Cockpit
+    path: cockpit
+    icon: mdi:view-dashboard-variant
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Portfolio auf einen Blick
+            icon: mdi:briefcase-variant
+          - type: markdown
+            content: >-
+              {% set s = 'sensor.stock_watchlist_summary' %}
+              ## Guten Tag
+              {{ state_attr(s, 'depot_header_mobile') or '*Marktdaten werden geladen …*' }}
+
+              **Cash-Reserve:** {{ state_attr(s, 'cash_reserve_pct') | float(0) | round(1) }} %  
+              **Max. Positionsrisiko:** {{ state_attr(s, 'position_risk_pct') | float(2) | round(1) }} %  
+              **Marktampel:** {{ '⚠️ Vorsicht – S&P 500 unter SMA200' if state_attr(s, 'market_cautious') else '✅ Normal' }}  
+              **KI-Kontingent:** {{ state_attr(s, 'ai_used_today') | int(0) }} / {{ state_attr(s, 'ai_daily_limit') | int(0) }} Einheiten
+          - type: entities
+            title: Schnellsteuerung
+            show_header_toggle: false
+            entities:
+              - entity: input_number.stock_available_budget
+                name: Verfügbares Budget
+              - entity: input_number.stock_buy_tranche
+                name: Maximale Kauftranche
+              - entity: input_number.stock_cash_reserve_pct
+                name: Cash-Reserve
+              - entity: input_number.stock_position_risk_pct
+                name: Max. Risiko pro Position
+              - entity: input_button.stock_opportunity_scan
+                name: Marktchancen jetzt scannen
+              - entity: input_button.stock_send_briefing_now
+                name: Tagesbriefing erstellen
+      - type: grid
+        cards:
+          - type: heading
+            heading: Heute zu tun
+            icon: mdi:target
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_briefing_compact', 'markdown')
+                 or '*Das kompakte Briefing wird nach dem nächsten Briefing-Lauf angezeigt.*' }}
+
+              [Zum vollständigen Tagesbriefing →](./briefing)
+          - type: markdown
+            title: Handlungsbedarf im Depot
+            content: >-
+              {{ state_attr('sensor.stock_monitor_depot_actionable', 'markdown')
+                 or '*Der Handlungsbedarf wird nach dem nächsten Marktcheck aufgebaut.*' }}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Risiko & Depotstruktur
+            icon: mdi:shield-chart
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+                 or '*Risikobild wird aufgebaut.*' }}
+          - type: markdown
+            content: >-
+              {% set pie = state_attr('sensor.stock_monitor_risk', 'depot_pie_url') %}
+              {% if pie %}![Depotstruktur]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}
+
+  - title: Portfolio
+    path: portfolio
+    icon: mdi:chart-donut-variant
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Depot
+            icon: mdi:briefcase
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_boolean.stock_depot_only_actionable
+                name: Nur Positionen mit Signal
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_depot', 'markdown') or '*Keine Depotpositionen.*' }}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Watchlist
+            icon: mdi:eye-outline
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_boolean.stock_only_actionable
+                name: Nur Watchlist-Titel mit Signal
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_watchlist', 'markdown') or '*Keine Watchlist-Einträge.*' }}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Aktie hinzufügen / Position pflegen
+            icon: mdi:pencil-box-outline
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_text.stock_ticker_input
+                name: Ticker
+              - entity: input_text.stock_name_input
+                name: Name
+              - entity: input_number.stock_buy_in_input
+                name: Buy-In
+              - entity: input_number.stock_shares_input
+                name: Stück / Coins
+              - entity: input_select.stock_strategy_input
+                name: Strategie
+              - entity: input_number.stock_min_price_input
+                name: Preisalarm Untergrenze
+              - entity: input_number.stock_max_price_input
+                name: Preisalarm Obergrenze
+              - entity: input_button.stock_watchlist_add
+                name: Position speichern
+          - type: custom:csv-upload-card
+            title: Broker-CSV importieren (Administrator)
+          - type: markdown
+            content: >-
+              <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+      - type: grid
+        cards:
+          - type: heading
+            heading: Ausgewählte Investmentanalyse
+            icon: mdi:chart-line
+          - type: conditional
+            conditions:
+              - condition: template
+                value_template: >-
+                  {{ (state_attr('sensor.stock_monitor_analysis', 'selected_info_md') or '') | length > 0 }}
+            card:
+              type: vertical-stack
+              cards:
+                - type: entities
+                  title: Chart-Einstellungen
+                  show_header_toggle: false
+                  entities:
+                    - entity: input_select.stock_chart_period
+                      name: Zeitraum
+                    - entity: input_boolean.stock_chart_show_sma
+                      name: SMA 50 / 200
+                    - entity: input_boolean.stock_chart_show_levels
+                      name: Kaufzonen / Ziele
+                    - entity: input_boolean.stock_chart_show_stop
+                      name: Stopp-Loss
+                    - entity: input_boolean.stock_chart_show_buy_in
+                      name: Buy-In
+                    - entity: input_boolean.stock_chart_show_volume
+                      name: Volumen
+                    - entity: input_boolean.stock_chart_show_rsi
+                      name: RSI
+                - type: markdown
+                  content: >-
+                    {{ state_attr('sensor.stock_monitor_analysis', 'selected_info_md') }}
+
+                    {% set chart = state_attr('sensor.stock_monitor_analysis', 'selected_chart_url') %}
+                    {% if chart %}[![Kurschart – für Vollbild tippen]({{ chart }})]({{ chart }}){% endif %}
+
+                    [Detailansicht schließen](#info-CLOSE)
+
+  - title: Analyse
+    path: analyse
+    icon: mdi:chart-box-outline
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Ausgewählte Detailanalyse
+            icon: mdi:chart-line
+          - type: conditional
+            conditions:
+              - condition: template
+                value_template: >-
+                  {{ (state_attr('sensor.stock_monitor_analysis', 'selected_info_md') or '') | length > 0 }}
+            card:
+              type: vertical-stack
+              cards:
+                - type: entities
+                  title: Chart-Einstellungen
+                  show_header_toggle: false
+                  entities:
+                    - entity: input_select.stock_chart_period
+                      name: Zeitraum
+                    - entity: input_boolean.stock_chart_show_sma
+                      name: SMA 50 / 200
+                    - entity: input_boolean.stock_chart_show_levels
+                      name: Kaufzonen / Ziele
+                    - entity: input_boolean.stock_chart_show_stop
+                      name: Stopp-Loss
+                    - entity: input_boolean.stock_chart_show_buy_in
+                      name: Buy-In
+                    - entity: input_boolean.stock_chart_show_volume
+                      name: Volumen
+                    - entity: input_boolean.stock_chart_show_rsi
+                      name: RSI
+                - type: markdown
+                  content: >-
+                    {{ state_attr('sensor.stock_monitor_analysis', 'selected_info_md') }}
+
+                    {% set chart = state_attr('sensor.stock_monitor_analysis', 'selected_chart_url') %}
+                    {% if chart %}[![Kurschart – für Vollbild tippen]({{ chart }})]({{ chart }}){% endif %}
+
+                    [Detailansicht schließen](#info-CLOSE)
+      - type: grid
+        cards:
+          - type: heading
+            heading: Chancen-Scanner
+            icon: mdi:radar
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_scanner', 'markdown') or '*Noch kein Scanner-Lauf vorhanden.*' }}
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_boolean.stock_show_scanner_core_rank
+                name: Core-Rangliste anzeigen
+              - entity: input_boolean.stock_show_scanner_swing_rank
+                name: Swing-Rangliste anzeigen
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: input_boolean.stock_show_scanner_core_rank
+                state: 'on'
+            card:
+              type: markdown
+              content: "{{ state_attr('sensor.stock_monitor_scanner_core', 'markdown') }}"
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: input_boolean.stock_show_scanner_swing_rank
+                state: 'on'
+            card:
+              type: markdown
+              content: "{{ state_attr('sensor.stock_monitor_scanner_swing', 'markdown') }}"
+      - type: grid
+        cards:
+          - type: heading
+            heading: Strategie-Backtest
+            icon: mdi:chart-timeline-variant
+          - type: markdown
+            title: Backtest
+            content: >-
+              {{ state_attr('sensor.stock_monitor_backtest', 'markdown') or '*Noch keine Backtest-Daten.*' }}
+
+  - title: Briefing
+    path: briefing
+    icon: mdi:newspaper-variant-multiple
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Tagesbriefing
+            icon: mdi:newspaper-variant-multiple
+          - type: markdown
+            title: Vollständiges Briefing
+            content: >-
+              {{ state_attr('sensor.stock_monitor_briefing', 'markdown')
+                 or '*Noch kein vollständiges Briefing. Über „Tagesbriefing erstellen“ im Cockpit kann es jetzt erzeugt werden.*' }}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Übersicht
+            icon: mdi:format-list-checks
+          - type: markdown
+            title: Heute zu tun
+            content: >-
+              {{ state_attr('sensor.stock_monitor_briefing_compact', 'markdown')
+                 or '*Noch kein kompaktes Briefing.*' }}
+          - type: markdown
+            title: Risiko & Stressszenario
+            content: >-
+              {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+                 or '*Risikobild wird aufgebaut.*' }}
+          - type: markdown
+            title: Backtest
+            content: >-
+              {{ state_attr('sensor.stock_monitor_backtest', 'markdown')
+                 or '*Noch keine Backtest-Daten.*' }}
+
+  - title: Einstellungen
+    path: einstellungen
+    icon: mdi:cog-outline
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Zeitplan, Risiko & Anzeige
+            icon: mdi:tune-variant
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_datetime.stock_briefing_time
+                name: Briefing-Uhrzeit
+              - entity: input_number.stock_available_budget
+                name: Verfügbares Budget
+              - entity: input_number.stock_buy_tranche
+                name: Maximale Kauftranche
+              - entity: input_number.stock_cash_reserve_pct
+                name: Cash-Reserve
+              - entity: input_number.stock_position_risk_pct
+                name: Max. Risiko pro Position
+              - entity: input_select.stock_chart_period
+                name: Standard-Chartzeitraum
+          - type: markdown
+            content: >-
+              <small>Die risikobasierte Positionsgröße begrenzt das geplante Gesamtrisiko bis zum Stopp standardmäßig auf 2 % des investierten Depots. Die maximale Kauftranche bleibt immer die Obergrenze.</small>
+      - type: grid
+        cards:
+          - type: heading
+            heading: Benachrichtigungen
+            icon: mdi:bell-outline
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_text.stock_ntfy_topic
+                name: ntfy-Topic
+              - entity: input_text.stock_push_devices
+                name: Push-Geräte
+              - entity: input_text.stock_notify_email
+                name: E-Mail-Empfänger
+              - entity: input_boolean.stock_push_briefing
+              - entity: input_boolean.stock_push_buy
+              - entity: input_boolean.stock_push_sell
+              - entity: input_boolean.stock_push_general
+              - entity: input_boolean.stock_email_briefing
+              - entity: input_boolean.stock_email_buy
+              - entity: input_boolean.stock_email_sell
+              - entity: input_boolean.stock_email_general
+              - entity: input_button.stock_test_ntfy
+                name: ntfy-Test senden
+      - type: grid
+        cards:
+          - type: heading
+            heading: FAQ & Begriffe
+            icon: mdi:help-circle-outline
+          - type: markdown
+            content: >-
+              <details><summary><b>📊 Score & 4 Säulen</b></summary>
+
+              **Gesamtbewertung 0–100:** 🟢 ab 70 stark · 🟡 45–69 neutral · 🔴 unter 45 schwach. **Q** Qualität, **B** Bewertung, **M** Momentum, **R** Risiko. Core gewichtet Q/B stärker, Swing M/R stärker. Die Bewertungssäule ist gedeckelt und DCF wird nach Belastbarkeit gewichtet.
+              </details>
+
+              <details><summary><b>🧭 Core, Swing & CRV</b></summary>
+
+              **Core** steht für langfristige Qualitätswerte; das CRV nutzt den Mittelwert aus Ziel 1 und Ziel 2. **Swing** ist trend- und momentumorientiert; Swing-CRV gewichtet Ziel 1 mit 20 % und Ziel 2 mit 80 %. Bei Watchlist-Titeln startet das CRV an Kauf 1, nicht am aktuellen Kurs. Kauf- und Verkaufsgebühr fließen ein.
+              </details>
+
+              <details><summary><b>🚦 Signale & Klassen</b></summary>
+
+              Depot: 🟢 Kaufen/Nachkaufen · ✅ Halten · 🔍 Prüfen · 🟠 Teilverkauf · 🔴 Verkaufen. Watchlist: 🟢 Kaufen · 🎯 Kaufbereit (höchstens 3 % über Kauf 1, Score und CRV passen) · 👀 Beobachten mit fehlendem Kriterium · ⛔ Gesperrt mit Grund. Klasse A ist ein stark bestätigtes Setup, Klasse B vorsichtiger, Klasse C noch kein Einstieg.
+              </details>
+
+              <details><summary><b>📈 Indikatoren</b></summary>
+
+              **RSI 14T** misst Überkauft/Überverkauft. **SMA 50/200** zeigen Trend und Golden/Death Cross. **MACD** misst Trenddynamik. **RS** vergleicht 30 Tage mit dem S&P 500. **ATR** misst Schwankung, **RVOL** ungewöhnliches Volumen.
+              </details>
+
+              <details><summary><b>💎 Fair Value</b></summary>
+
+              **DCF** schätzt den inneren Wert aus Cashflows, **WACC** sind Kapitalkosten, **Konsens** ist das durchschnittliche Analystenziel. Ab ±150 % Abweichung gilt DCF als nicht belastbar. Chemie, Rohstoffe, Energie und Halbleiter werden nur halb gewichtet; bei Depotpositionen stoppt ein DCF-Problem Nachkäufe, löst aber allein keinen Verkauf aus.
+              </details>
+
+              <details><summary><b>🛡️ Risiko, Stopp & Zonen</b></summary>
+
+              Der Stopp wird beim Kauf verankert und darf nur steigen. Nach Ziel 1 liegt er mindestens am Einstand. Kaufstufen unter dem Stopp entfallen. Die Positionsgröße riskiert standardmäßig höchstens **2 % des Depots** bis zum Stopp; die Tranche bleibt Obergrenze. Cash-Reserve, 30-%-Sektorlimit, Marktampel, VaR und Klumpenrisiko begrenzen zusätzliche Käufe.
+              </details>
+
+              <details><summary><b>🧾 FIFO & Steuern</b></summary>
+
+              Verkäufe werden nach FIFO den ältesten Lots zugeordnet. Angezeigt werden realisierte G&V, Gebühren und eine unverbindliche Steuerschätzung. ETF-Teilfreistellung und Krypto-Haltefrist werden getrennt berücksichtigt. Keine Steuerberatung.
+              </details>
+
+              <details><summary><b>🤖 KI</b></summary>
+
+              Die KI liefert BUY, ADD, HOLD, WATCH, REDUCE oder SELL samt Confidence. Das Regelwerk bleibt führend; ⚡ markiert einen Widerspruch. Die Tabellen zeigen nur das gespeicherte Urteil und verbrauchen dadurch kein zusätzliches Kontingent.
+              </details>
+      - type: grid
+        cards:
+          - type: heading
+            heading: Systemstatus
+            icon: mdi:shield-check-outline
+          - type: markdown
+            content: >-
+              {% set s = 'sensor.stock_watchlist_summary' %}
+              **Lizenz:** {{ state_attr(s, 'license_message') or 'wird geprüft' }}  
+              **ntfy konfiguriert:** {{ 'Ja' if state_attr(s, 'ntfy_configured') else 'Nein' }}  
+              **Erkannte Push-Geräte:** {{ state_attr(s, 'available_push_devices') or 'keine' }}
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_button.stock_refresh_license
+                name: Lizenzstatus neu prüfen
