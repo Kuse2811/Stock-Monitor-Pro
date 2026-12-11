@@ -59,103 +59,220 @@ views:
 - title: Portfolio
   path: portfolio
   icon: mdi:chart-donut-variant
-  type: sections
-  max_columns: 2
-  sections:
-  - type: grid
+  type: panel
+  cards:
+  - type: vertical-stack
     cards:
-    - type: heading
-      heading: Depot
-      icon: mdi:briefcase
-    - type: entities
-      show_header_toggle: false
-      entities:
-      - entity: input_boolean.stock_depot_only_actionable
-        name: Nur Positionen mit Signal
     - type: conditional
       conditions:
       - condition: screen
-        media_query: '(min-width: 768px)'
+        media_query: '(min-width: 1400px)'
       card:
-        type: markdown
-        content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+        type: vertical-stack
+        cards:
+        - type: horizontal-stack
+          cards:
+          - type: vertical-stack
+            cards:
+            - type: heading
+              heading: Depot
+              icon: mdi:briefcase
+            - type: entities
+              show_header_toggle: false
+              entities:
+              - entity: input_boolean.stock_depot_only_actionable
+                name: Nur Positionen mit Signal
+            - type: markdown
+              content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+          - type: vertical-stack
+            cards:
+            - type: heading
+              heading: Watchlist
+              icon: mdi:eye-outline
+            - type: entities
+              show_header_toggle: false
+              entities:
+              - entity: input_boolean.stock_only_actionable
+                name: Nur Watchlist-Titel mit Signal (inkl. Kaufbereit)
+            - type: markdown
+              content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
+        - type: horizontal-stack
+          cards:
+          - type: vertical-stack
+            cards:
+            - type: heading
+              heading: Risiko, Klumpen & Depotgewichtung
+              icon: mdi:shield-chart
+            - type: markdown
+              content: |-
+                {{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')
+                   or '*Risikobild wird aufgebaut.*' }}
+            - type: markdown
+              content: |-
+                {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+                   or '*Stressszenario wird berechnet.*' }}
+            - type: markdown
+              content: '{% set pie = state_attr(''sensor.stock_monitor_risk'', ''depot_pie_url'') %} {% if pie %}![Depotgewichtung]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}'
+          - type: vertical-stack
+            cards:
+            - type: heading
+              heading: Aktie hinzufügen / Position pflegen
+              icon: mdi:pencil-box-outline
+            - type: entities
+              show_header_toggle: false
+              entities:
+              - entity: input_text.stock_ticker_input
+                name: Ticker
+              - entity: input_text.stock_name_input
+                name: Name
+              - entity: input_number.stock_buy_in_input
+                name: Buy-In
+              - entity: input_number.stock_shares_input
+                name: Stück / Coins
+              - entity: input_select.stock_strategy_input
+                name: Strategie
+              - entity: input_number.stock_min_price_input
+                name: Preisalarm Untergrenze
+              - entity: input_number.stock_max_price_input
+                name: Preisalarm Obergrenze
+              - entity: input_button.stock_watchlist_add
+                name: Position speichern
+            - type: custom:csv-upload-card
+              title: Broker-CSV importieren
+            - type: markdown
+              content: <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+    - type: conditional
+      conditions:
+      - condition: screen
+        media_query: '(min-width: 768px) and (max-width: 1399px)'
+      card:
+        type: vertical-stack
+        cards:
+        - type: heading
+          heading: Depot
+          icon: mdi:briefcase
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_boolean.stock_depot_only_actionable
+            name: Nur Positionen mit Signal
+        - type: markdown
+          content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+        - type: heading
+          heading: Watchlist
+          icon: mdi:eye-outline
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_boolean.stock_only_actionable
+            name: Nur Watchlist-Titel mit Signal (inkl. Kaufbereit)
+        - type: markdown
+          content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
+        - type: heading
+          heading: Risiko, Klumpen & Depotgewichtung
+          icon: mdi:shield-chart
+        - type: markdown
+          content: |-
+            {{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')
+               or '*Risikobild wird aufgebaut.*' }}
+        - type: markdown
+          content: |-
+            {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+               or '*Stressszenario wird berechnet.*' }}
+        - type: markdown
+          content: '{% set pie = state_attr(''sensor.stock_monitor_risk'', ''depot_pie_url'') %} {% if pie %}![Depotgewichtung]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}'
+        - type: heading
+          heading: Aktie hinzufügen / Position pflegen
+          icon: mdi:pencil-box-outline
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_text.stock_ticker_input
+            name: Ticker
+          - entity: input_text.stock_name_input
+            name: Name
+          - entity: input_number.stock_buy_in_input
+            name: Buy-In
+          - entity: input_number.stock_shares_input
+            name: Stück / Coins
+          - entity: input_select.stock_strategy_input
+            name: Strategie
+          - entity: input_number.stock_min_price_input
+            name: Preisalarm Untergrenze
+          - entity: input_number.stock_max_price_input
+            name: Preisalarm Obergrenze
+          - entity: input_button.stock_watchlist_add
+            name: Position speichern
+        - type: custom:csv-upload-card
+          title: Broker-CSV importieren
+        - type: markdown
+          content: <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
     - type: conditional
       conditions:
       - condition: screen
         media_query: '(max-width: 767px)'
       card:
-        type: markdown
-        content: '{{ state_attr(''sensor.stock_monitor_depot_mobile'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
-    column_span: 2
-  - type: grid
-    cards:
-    - type: heading
-      heading: Watchlist
-      icon: mdi:eye-outline
-    - type: entities
-      show_header_toggle: false
-      entities:
-      - entity: input_boolean.stock_only_actionable
-        name: Nur Watchlist-Titel mit Signal (inkl. Kaufbereit)
-    - type: conditional
-      conditions:
-      - condition: screen
-        media_query: '(min-width: 768px)'
-      card:
-        type: markdown
-        content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
-    - type: conditional
-      conditions:
-      - condition: screen
-        media_query: '(max-width: 767px)'
-      card:
-        type: markdown
-        content: '{{ state_attr(''sensor.stock_monitor_watchlist_mobile'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
-    column_span: 2
-  - type: grid
-    cards:
-    - type: heading
-      heading: Risiko, Klumpen & Depotgewichtung
-      icon: mdi:shield-chart
-    - type: markdown
-      content: |-
-        {{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')
-           or '*Risikobild wird aufgebaut.*' }}
-    - type: markdown
-      content: |-
-        {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
-           or '*Stressszenario wird berechnet.*' }}
-    - type: markdown
-      content: '{% set pie = state_attr(''sensor.stock_monitor_risk'', ''depot_pie_url'') %} {% if pie %}![Depotgewichtung]({{ pie }}){% else
-        %}*Diagramm wird erzeugt …*{% endif %}'
-  - type: grid
-    cards:
-    - type: heading
-      heading: Aktie hinzufügen / Position pflegen
-      icon: mdi:pencil-box-outline
-    - type: entities
-      show_header_toggle: false
-      entities:
-      - entity: input_text.stock_ticker_input
-        name: Ticker
-      - entity: input_text.stock_name_input
-        name: Name
-      - entity: input_number.stock_buy_in_input
-        name: Buy-In
-      - entity: input_number.stock_shares_input
-        name: Stück / Coins
-      - entity: input_select.stock_strategy_input
-        name: Strategie
-      - entity: input_number.stock_min_price_input
-        name: Preisalarm Untergrenze
-      - entity: input_number.stock_max_price_input
-        name: Preisalarm Obergrenze
-      - entity: input_button.stock_watchlist_add
-        name: Position speichern
-    - type: custom:csv-upload-card
-      title: Broker-CSV importieren
-    - type: markdown
-      content: <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+        type: vertical-stack
+        cards:
+        - type: heading
+          heading: Depot
+          icon: mdi:briefcase
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_boolean.stock_depot_only_actionable
+            name: Nur Positionen mit Signal
+        - type: markdown
+          content: '{{ state_attr(''sensor.stock_monitor_depot_mobile'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+        - type: heading
+          heading: Watchlist
+          icon: mdi:eye-outline
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_boolean.stock_only_actionable
+            name: Nur Watchlist-Titel mit Signal (inkl. Kaufbereit)
+        - type: markdown
+          content: '{{ state_attr(''sensor.stock_monitor_watchlist_mobile'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
+        - type: heading
+          heading: Risiko, Klumpen & Depotgewichtung
+          icon: mdi:shield-chart
+        - type: markdown
+          content: |-
+            {{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')
+               or '*Risikobild wird aufgebaut.*' }}
+        - type: markdown
+          content: |-
+            {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+               or '*Stressszenario wird berechnet.*' }}
+        - type: markdown
+          content: '{% set pie = state_attr(''sensor.stock_monitor_risk'', ''depot_pie_url'') %} {% if pie %}![Depotgewichtung]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}'
+        - type: heading
+          heading: Aktie hinzufügen / Position pflegen
+          icon: mdi:pencil-box-outline
+        - type: entities
+          show_header_toggle: false
+          entities:
+          - entity: input_text.stock_ticker_input
+            name: Ticker
+          - entity: input_text.stock_name_input
+            name: Name
+          - entity: input_number.stock_buy_in_input
+            name: Buy-In
+          - entity: input_number.stock_shares_input
+            name: Stück / Coins
+          - entity: input_select.stock_strategy_input
+            name: Strategie
+          - entity: input_number.stock_min_price_input
+            name: Preisalarm Untergrenze
+          - entity: input_number.stock_max_price_input
+            name: Preisalarm Obergrenze
+          - entity: input_button.stock_watchlist_add
+            name: Position speichern
+        - type: custom:csv-upload-card
+          title: Broker-CSV importieren
+        - type: markdown
+          content: <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
 - title: Analyse
   path: analyse
   icon: mdi:chart-box-outline

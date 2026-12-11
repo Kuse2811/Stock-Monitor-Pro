@@ -1,4 +1,4 @@
-# StockMonitor v0.2.8
+# StockMonitor v0.2.9
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -49,7 +49,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.2.8"
+    BUILD_VERSION = "0.2.9"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -7821,26 +7821,45 @@ class StockMonitor(hass.Hass):
         return number if math.isfinite(number) else default
 
     @classmethod
-    def _fmt_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
-        number = cls._finite_number(value)
-        if number is None:
-            return fallback
-        return f"{number:.{decimals}f} €"
-
-    @classmethod
-    def _fmt_signed_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
-        number = cls._finite_number(value)
-        if number is None:
-            return fallback
-        return f"{number:+.{decimals}f} €"
-
-    @classmethod
-    def _fmt_pct(cls, value, decimals: int = 1, signed: bool = True, fallback: str = "–") -> str:
+    def _fmt_de_number(
+        cls,
+        value,
+        decimals: int = 2,
+        signed: bool = False,
+        trim: bool = False,
+        fallback: str = "–",
+    ) -> str:
+        """Formatiert Zahlen ohne Locale-Abhängigkeit im deutschen Zahlenformat."""
         number = cls._finite_number(value)
         if number is None:
             return fallback
         sign = "+" if signed else ""
-        return f"{number:{sign}.{decimals}f}%"
+        text = format(number, f"{sign},.{max(0, int(decimals))}f")
+        text = text.replace(",", "X").replace(".", ",").replace("X", ".")
+        if trim and "," in text:
+            text = text.rstrip("0").rstrip(",")
+        return text
+
+    @classmethod
+    def _fmt_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
+        text = cls._fmt_de_number(value, decimals=decimals, fallback=fallback)
+        if text == fallback:
+            return fallback
+        return f"{text} €"
+
+    @classmethod
+    def _fmt_signed_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
+        text = cls._fmt_de_number(value, decimals=decimals, signed=True, fallback=fallback)
+        if text == fallback:
+            return fallback
+        return f"{text} €"
+
+    @classmethod
+    def _fmt_pct(cls, value, decimals: int = 1, signed: bool = True, fallback: str = "–") -> str:
+        text = cls._fmt_de_number(value, decimals=decimals, signed=signed, fallback=fallback)
+        if text == fallback:
+            return fallback
+        return f"{text}%"
 
     @classmethod
     def _localize_ai_verdict(cls, verdict: str | None, fallback: str = "–") -> str:
@@ -7920,9 +7939,9 @@ class StockMonitor(hass.Hass):
         upper_hit = bool(state.get("max_price_triggered") or (max_price is not None and price is not None and price >= max_price))
         limits = []
         if min_price is not None:
-            limits.append(f"< {min_price:.2f} €")
+            limits.append(f"< {self._fmt_eur(min_price)}")
         if max_price is not None:
-            limits.append(f"> {max_price:.2f} €")
+            limits.append(f"> {self._fmt_eur(max_price)}")
         limits_text = " · ".join(limits)
         if lower_hit and upper_hit:
             return f"🔔 <strong>Preisgrenzen erreicht</strong> ({limits_text})"
@@ -8052,21 +8071,24 @@ class StockMonitor(hass.Hass):
             stop=self._display_stop(item)
             price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(item.get("buy_zone")); stop_text=self._fmt_eur(stop)
             day_text=self._fmt_pct(day)
-            sub_parts=[]
-            if day_text != "–": sub_parts.append(f"heute {day_text}")
-            if buy_text != "–": sub_parts.append(f"Kauf 1 {buy_text}")
-            if stop_text != "–": sub_parts.append(f"SL {stop_text}")
+            trade_parts=[]
+            if buy_text != "–": trade_parts.append(f"Kauf 1 {buy_text}")
+            if stop_text != "–": trade_parts.append(f"SL {stop_text}")
             alert_text = self._price_alert_text(ticker, cfg, item)
-            if alert_text: sub_parts.append(alert_text)
-            price_cell=f"**{price_text}**<br><small>{' · '.join(sub_parts)}</small>"
-            title=f"[**{name}**](#info-{ticker}) (`{ticker}`)<br><small>{role}</small>"
+            if alert_text: trade_parts.append(alert_text)
+            price_cell=f"**{price_text}**" + (f"<br><small>heute {day_text}</small>" if day_text != "–" else "")
+            title=f"[**{name}**](#info-{ticker}) (`{ticker}`)<br><small>{role}"
+            if trade_parts:
+                title += f"<br>{' · '.join(trade_parts)}"
+            title += "</small>"
             is_etf = bool(item.get("is_etf") or role == "ETF")
             p=item.get("pillars") or {}; sc=int(p.get("total",0)); score=("–" if is_etf else f"{'🟢' if sc>=70 else ('🟡' if sc>=45 else '🔴')} **{sc}**")
             if holding and shares>0:
                 pos_value_text=self._fmt_eur(item.get("pos_value"), decimals=0)
                 pnl_text=self._fmt_pct(item.get("pnl_pct"))
                 pnl_eur_text=self._fmt_signed_eur(item.get("pnl_eur"), decimals=0)
-                pos=f"{pos_value_text}<br><small>{shares:g} Stk. · Gesamt {pnl_text} ({pnl_eur_text})</small>"
+                shares_text=self._fmt_de_number(shares, decimals=3, trim=True)
+                pos=f"{pos_value_text}<br><small>{shares_text} Stk. · Gesamt {pnl_text} ({pnl_eur_text})</small>"
             else:
                 sig_w = item.get('signal') or {}
                 plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (0.5 if sig_w.get('watch_status') == 'ready' else 0.0)
@@ -8076,7 +8098,8 @@ class StockMonitor(hass.Hass):
                     q=self._finite_number(plan.get('total_qty'), 0.0)
                 else:
                     q=0.0
-                pos=(f"Kaufplan<br><small>Kauf 1 {buy_text} · {q:g} Stk.</small>" if q > 0
+                q_text=self._fmt_de_number(q, decimals=3, trim=True)
+                pos=(f"Kaufplan<br><small>Kauf 1 {buy_text} · {q_text} Stk.</small>" if q > 0
                      else f"Kaufplan<br><small>Kauf 1 {buy_text}</small>")
             sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
@@ -8085,7 +8108,7 @@ class StockMonitor(hass.Hass):
                 disagree=self._ai_rule_conflict(verdict, item.get("signal"))
                 age=self._ai_age_suffix(ticker, disk_cache)
                 ai_cell=f" {self._format_ai_verdict(verdict)}{' ⚡' if disagree else ''}{age} |"
-            row=f"| {title} | {price_cell} | {pos} | {score} | **{sig_label}** |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+            row=f"| {title} | {price_cell} | {pos} | {score} | {sig_label} |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         return ("\n".join(depot_rows) if has_d else "Aktuell keine Depot-Positionen."), ("\n".join(watch_rows) if has_w else "Aktuell keine Watchlist-Titel.")
 
@@ -8112,7 +8135,7 @@ class StockMonitor(hass.Hass):
             alert_text=self._price_alert_text(ticker, cfg, it)
             if holding:
                 line3=(
-                    f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · {self._finite_number(cfg.get('shares'), 0.0):g} Stk. · "
+                    f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · {self._fmt_de_number(cfg.get('shares'), decimals=3, trim=True)} Stk. · "
                     f"Gesamt {self._fmt_pct(it.get('pnl_pct'))} ({self._fmt_signed_eur(it.get('pnl_eur'), decimals=0)})"
                 )
                 trade_parts=[]
@@ -8128,15 +8151,16 @@ class StockMonitor(hass.Hass):
                     plan=self.calculate_position_plan([buy_zone], stop, mult, depot_value, self._is_crypto_symbol(ticker))
                     qty=self._finite_number(plan.get('total_qty'), 0.0)
                 plan_parts=[f"Kauf 1 {self._fmt_eur(buy_zone)}"] if buy_zone is not None else ["Kauf 1 –"]
-                if qty > 0: plan_parts.append(f"{qty:g} Stk.")
+                if qty > 0: plan_parts.append(f"{self._fmt_de_number(qty, decimals=3, trim=True)} Stk.")
                 if stop is not None: plan_parts.append(f"SL {self._fmt_eur(stop)}")
                 line3="Kaufplan: " + " · ".join(plan_parts)
                 line4=alert_text or role
-            lines=[line1,line2,line3,line4]
+            detail_lines=[line2,line3,line4]
             if show_ai and not is_etf:
                 verdict, _, _=self._ai_cache_values(ticker, disk_cache)
-                lines.append(f"KI: {self._format_ai_verdict(verdict)}{self._ai_age_suffix(ticker, disk_cache)}")
-            lines += [f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})", "---"]
+                detail_lines.append(f"KI: {self._format_ai_verdict(verdict)}{self._ai_age_suffix(ticker, disk_cache)}")
+            detail_lines.append(f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})")
+            lines=[line1] + [f"<small>{line}</small>" for line in detail_lines] + ["---"]
             (depot if holding else watch).append("\n".join(lines))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
 
@@ -8181,12 +8205,12 @@ class StockMonitor(hass.Hass):
             ai_line = self._ai_line(ticker, item, disk_cache)
             parts = [
                 f"[**{name}**](#info-{ticker}) · {label}",
-                f"`{ticker}` · Position {position} · G&V {pnl}",
+                f"<small>`{ticker}` · Position {position} · G&V {pnl}</small>",
                 "",
-                text,
+                f"<small>{text}</small>",
             ]
             if ai_line:
-                parts += ["", ai_line]
+                parts += ["", f"<small>{ai_line}</small>"]
             parts += ["", "---"]
             rows.append((self._action_priority(item), str(name).lower(), "\n".join(parts)))
         rows.sort(key=lambda row: (row[0], row[1]))
@@ -8219,13 +8243,13 @@ class StockMonitor(hass.Hass):
                 qty = self._finite_number(plan.get("total_qty"), 0.0)
                 if qty > 0:
                     plan_line = (
-                        f"{qty:g} Stk. · Limit {self._fmt_eur(buy_zone)} · ca. "
+                        f"{self._fmt_de_number(qty, decimals=3, trim=True)} Stk. · Limit {self._fmt_eur(buy_zone)} · ca. "
                         f"{self._fmt_eur(plan.get('total_amount'), decimals=0)} · Stopp {self._fmt_eur(stop)}"
                     )
-            parts = [f"**[{cfg.get('name', ticker)}](#info-{ticker})** · {label}", plan_line]
+            parts = [f"**[{cfg.get('name', ticker)}](#info-{ticker})** · {label}", f"<small>{plan_line}</small>"]
             ai_line = self._ai_line(ticker, item, disk_cache)
             if ai_line:
-                parts.append(ai_line)
+                parts.append(f"<small>{ai_line}</small>")
             prio = 0 if sig.get("is_buy") else 1
             rows.append((prio, -int((item.get("pillars") or {}).get("total", 0)), "  \n".join(parts)))
         rows.sort(key=lambda r: (r[0], r[1]))
