@@ -1,4 +1,4 @@
-# StockMonitor v0.2.6
+# StockMonitor v0.2.7
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -49,7 +49,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.2.6"
+    BUILD_VERSION = "0.2.7"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -1657,12 +1657,12 @@ class StockMonitor(hass.Hass):
 
     def _request_gemini_async(self, ticker: str, item: dict, force: bool = False):
         if not self._has_ai_access_configured():
-            return
+            return "deaktiviert"
         if (item or {}).get("is_etf") or self._is_etf_ticker(ticker):
-            return
+            return "übersprungen"
         t_u = str(ticker or "").strip().upper()
         if not t_u:
-            return
+            return "übersprungen"
         today_str = datetime.now().strftime("%Y-%m-%d")
 
         if not hasattr(self, "_gemini_sem"):
@@ -1672,7 +1672,7 @@ class StockMonitor(hass.Hass):
             disk_c = self._load_gemini_disk_cache()
             d_entry = disk_c.get(t_u) if isinstance(disk_c, dict) else None
             if isinstance(d_entry, dict) and d_entry.get("text"):
-                self.gemini_cache[t_u] = str(d_entry["text"])
+                self.gemini_cache[t_u] = self._normalize_ai_display_text(str(d_entry["text"]))
                 if d_entry.get("verdict"):
                     self.gemini_verdict_cache[t_u] = str(d_entry["verdict"])
                 self.gemini_cache_ts[t_u] = float(d_entry.get("ts") or time.time())
@@ -1690,20 +1690,21 @@ class StockMonitor(hass.Hass):
             if not last_day and self.gemini_cache_ts.get(t_u):
                 last_day = datetime.fromtimestamp(float(self.gemini_cache_ts[t_u])).strftime("%Y-%m-%d")
             if last_day == today_str:
-                return
+                return "aktuell"
 
         if t_u in self.gemini_inflight:
-            return
+            return "läuft"
 
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="ticker_second_opinion")
         if not allowed_ai:
-            self.gemini_cache[t_u] = f"⚠️ *{ai_msg}*"
-            return
+            self.log(f"KI-Investmentanalyse abgebrochen: Kontingent für {t_u} erschöpft ({ai_msg}).", level="INFO")
+            return "kontingent"
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="ticker_second_opinion", units=1)
 
         self.gemini_inflight.add(t_u)
         threading.Thread(target=self._run_gemini_worker, args=(t_u, item, force), daemon=True).start()
+        return "gestartet"
 
     def _run_gemini_worker(self, ticker: str, item: dict, force: bool = False):
         sem = getattr(self, "_gemini_sem", None)
@@ -2007,12 +2008,12 @@ class StockMonitor(hass.Hass):
         try:
             verdict = str(parsed.get("verdict", "WATCH")).upper().strip()
             v_icons = {
-                "BUY": "🟢 Kaufen (Neueinstieg prüfen)",
-                "ADD": "🟢 Aufstocken (Nachkauf prüfen)",
-                "HOLD": "✅ Halten (Position halten)",
-                "WATCH": "👀 Beobachten (Beobachten / Prüfen)",
-                "REDUCE": "🟠 Reduzieren (Teilreduzierung prüfen)",
-                "SELL": "🚨 Verkaufen (vollständiger Verkauf empfohlen)",
+                "BUY": "🟢 Kaufen",
+                "ADD": "🟢 Aufstocken",
+                "HOLD": "✅ Halten",
+                "WATCH": "👀 Beobachten",
+                "REDUCE": "🟠 Reduzieren",
+                "SELL": "🚨 Verkaufen",
             }
             v_badge = v_icons.get(verdict, self._localize_ai_verdict(verdict))
 
@@ -4488,6 +4489,98 @@ class StockMonitor(hass.Hass):
         self.briefing_timer_handle = self.run_daily(self.send_morning_briefing, target_t)
         self.log(f"Katalysatoren-/News-Vorlauf geplant für {pre_t.strftime('%H:%M')} Uhr; Morgen-Briefing für {target_t.strftime('%H:%M')} Uhr.")
 
+    def _select_daily_ai_analysis_candidates(self, evaluated_items: dict, limit: int = 20) -> list[tuple[str, dict]]:
+        """Priorisiert den täglichen KI-Lauf reproduzierbar und ohne Duplikate.
+
+        Reihenfolge: konkreter Handlungsbedarf, übrige Depotwerte, danach
+        kaufende/kaufbereite Watchlist-Titel. ETFs werden nicht analysiert.
+        """
+        actionable, holdings, watch_ready = [], [], []
+        for ticker, item in (evaluated_items or {}).items():
+            if not item or item.get("is_etf") or self._is_etf_ticker(ticker):
+                continue
+            cfg = self.watchlist.get(ticker) or {}
+            holding = self._finite_number(cfg.get("buy_in"), 0.0) > 0 and self._finite_number(cfg.get("shares"), 0.0) > 0
+            sig = item.get("signal") or {}
+            is_watch_candidate = (not holding) and bool(sig.get("is_buy") or sig.get("watch_status") == "ready")
+            has_action = bool(self._has_actionable_signal(item) or (not holding and sig.get("is_buy")))
+            sort_key = (
+                self._action_priority(item),
+                -self._finite_number(item.get("total_score"), 0.0),
+                str(item.get("name") or ticker).lower(),
+            )
+            row = (sort_key, str(ticker).upper(), item)
+            if has_action and (holding or is_watch_candidate):
+                actionable.append(row)
+            elif holding:
+                holdings.append(row)
+            elif is_watch_candidate:
+                watch_ready.append(row)
+
+        selected, seen = [], set()
+        for group in (sorted(actionable), sorted(holdings), sorted(watch_ready)):
+            for _, ticker, item in group:
+                if ticker in seen:
+                    continue
+                seen.add(ticker)
+                selected.append((ticker, item))
+                if len(selected) >= max(1, int(limit or 20)):
+                    return selected
+        return selected
+
+    def _queue_daily_ai_analyses(self, evaluated_items: dict, limit: int = 20) -> dict:
+        """Startet den priorisierten Tageslauf und stoppt sauber am Kontingent."""
+        lock = getattr(self, "_daily_ai_batch_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._daily_ai_batch_lock = lock
+        if not lock.acquire(blocking=False):
+            self.log("Täglicher KI-Analyselauf läuft bereits – paralleler Doppelstart übersprungen.", level="DEBUG")
+            return {"ausgewählt": 0, "gestartet": 0, "aktuell": 0, "abgebrochen": False}
+        candidates = self._select_daily_ai_analysis_candidates(evaluated_items, limit=limit)
+        stats = {"ausgewählt": len(candidates), "gestartet": 0, "aktuell": 0, "abgebrochen": False}
+        active_batch = []
+        try:
+            for ticker, item in candidates:
+                status = self._request_gemini_async(ticker, item, force=False)
+                if status == "kontingent":
+                    stats["abgebrochen"] = True
+                    self.log(
+                        f"Täglicher KI-Analyselauf wegen erschöpftem Kontingent beendet "
+                        f"({stats['gestartet']} neu gestartet, {stats['aktuell']} bereits aktuell, Limit {limit}).",
+                        level="INFO",
+                    )
+                    break
+                if status == "gestartet":
+                    stats["gestartet"] += 1
+                    active_batch.append(ticker)
+                elif status in ("aktuell", "läuft"):
+                    stats["aktuell"] += 1
+
+                # Zwei Analysen parallel; erst danach den nächsten Zweierblock
+                # starten. So laufen auch bei 20 Titeln keine Worker in den
+                # 60-Sekunden-Semaphor-Timeout.
+                if len(active_batch) >= 2:
+                    deadline = time.time() + 180
+                    while any(t in self.gemini_inflight for t in active_batch) and time.time() < deadline:
+                        time.sleep(0.5)
+                    active_batch = []
+                time.sleep(0.15)
+
+            if active_batch:
+                deadline = time.time() + 180
+                while any(t in self.gemini_inflight for t in active_batch) and time.time() < deadline:
+                    time.sleep(0.5)
+
+            if not stats["abgebrochen"]:
+                self.log(
+                    f"Täglicher KI-Analyselauf abgeschlossen/eingeplant: {stats['ausgewählt']} Titel, "
+                    f"{stats['gestartet']} neu gestartet, {stats['aktuell']} bereits aktuell/laufend (Obergrenze {limit})."
+                )
+            return stats
+        finally:
+            lock.release()
+
     def run_daily_catalysts_precheck(self, kwargs=None):
         """Läuft maximal einmal täglich 10 Minuten vor dem Briefing im Hintergrund."""
         if not self.license_client.has_active_subscription() or not self._has_ai_access_configured():
@@ -4499,20 +4592,15 @@ class StockMonitor(hass.Hass):
 
         def _bg_precheck():
             self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False)
-            ranked_items = sorted(
-                self.last_evaluated_items.items(),
-                key=lambda kv: (
-                    float((self.watchlist.get(kv[0]) or {}).get("buy_in", 0) or 0) > 0,
-                    float((kv[1] or {}).get("total_score", 0) or 0),
-                ),
-                reverse=True,
-            )
-            for idx_p, (t_p, it_p) in enumerate(ranked_items):
+            for t_p, it_p in self.last_evaluated_items.items():
                 if it_p:
                     self._get_feed_news_7d(t_p)
-                    if idx_p < 5:
-                        self._request_gemini_async(t_p, it_p, force=False)
-                    time.sleep(1.0)
+                    time.sleep(0.15)
+            threading.Thread(
+                target=self._queue_daily_ai_analyses,
+                args=(dict(self.last_evaluated_items), 20),
+                daemon=True,
+            ).start()
 
         threading.Thread(target=_bg_precheck, daemon=True).start()
 
@@ -4571,8 +4659,9 @@ class StockMonitor(hass.Hass):
 
         batch_size = 5
         quota_units = max(1, math.ceil(len(pending_tickers) / batch_size))
-        allowed_ai, _ = self.license_client.consume_ai_quota(units=quota_units, feature_name="daily_catalysts_news")
+        allowed_ai, quota_msg = self.license_client.consume_ai_quota(units=quota_units, feature_name="daily_catalysts_news")
         if not allowed_ai:
+            self.log(f"Katalysatoren-/KI-News-Lauf übersprungen: Kontingent erschöpft ({quota_msg}).", level="INFO")
             return
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="daily_catalysts_news", units=quota_units)
@@ -4596,7 +4685,7 @@ class StockMonitor(hass.Hass):
                 "Vertrags-/Übernahmefristen sowie relevante politische/gesetzliche Fristen (z. B. Haushalts-/Shutdown-Fristen, Zölle, FDA). "
                 "Wenn der exakte Tag noch nicht auf den Tag genau feststeht, aber der Termin vermutlich in den nächsten 30 Tagen liegt, "
                 "gib als 'date' z. B. 'YYYY-MM' oder 'ca. Mitte/Ende Monat' an.\n"
-                "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 2 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
+                "2. 'news': Nur wirklich relevante, bestätigte Unternehmensmeldungen DER LETZTEN 7 TAGE (max. 3 pro Aktie; leer lassen wenn nichts Relevantes vorliegt).\n\n"
                 "AKTIEN:\n" + "\n".join(roster) + "\n\n"
                 "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
                 '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}], '
@@ -4647,7 +4736,7 @@ class StockMonitor(hass.Hass):
                     })
 
                 clean_news = []
-                for n in (payload.get("news") or [])[:2]:
+                for n in (payload.get("news") or [])[:3]:
                     if not isinstance(n, dict):
                         continue
                     hl = str(n.get("headline") or "").strip()
@@ -5038,19 +5127,16 @@ class StockMonitor(hass.Hass):
 
         if self.license_client.has_active_subscription() and self._has_ai_access_configured() and self.last_evaluated_items:
             self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False)
-            ranked_items = sorted(
-                self.last_evaluated_items.items(),
-                key=lambda kv: (
-                    float((self.watchlist.get(kv[0]) or {}).get("buy_in", 0) or 0) > 0,
-                    float((kv[1] or {}).get("total_score", 0) or 0),
-                ),
-                reverse=True,
-            )
-            for idx_b, (t_b, it_b) in enumerate(ranked_items):
+            for t_b, it_b in self.last_evaluated_items.items():
                 if it_b:
                     self._get_feed_news_7d(t_b)
-                    if idx_b < 5:
-                        self._request_gemini_async(t_b, it_b, force=False)
+            # Fallback, falls Home Assistant beim 10-Minuten-Vorlauf noch nicht
+            # lief: tagesaktuelle/gerade laufende Analysen werden übersprungen.
+            threading.Thread(
+                target=self._queue_daily_ai_analyses,
+                args=(dict(self.last_evaluated_items), 20),
+                daemon=True,
+            ).start()
 
         scanner_opps = self.scanner_results.get("top_picks", [])
         full_briefing = self.build_morning_briefing(self.last_evaluated_items, scanner_opps)
@@ -5485,7 +5571,8 @@ class StockMonitor(hass.Hass):
         self.save_state()
         self.save_ui_prefs_cache()
         strat_log = new_entry.get("strategy", "auto")
-        self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log}")
+        alarm_log = self._price_alert_text(ticker, new_entry, None) or "kein Preisalarm"
+        self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log} | {alarm_log}")
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
         self.run_in(self.check_market, 1)
 
@@ -6105,21 +6192,25 @@ class StockMonitor(hass.Hass):
         role = vol_prof.get("role", "Core")
         is_holding = buy_in > 0 and shares > 0
         stop = float(sig.get("active_stop_loss") or trailing_stop_price or self.calculate_smart_sl(zones.get("buy_1") or price, support if support and support < (zones.get("buy_1") or price) else None, atr, vol_prof))
-        ai_verdict_raw = self.gemini_verdict_cache.get(ticker, "") if self.license_client.has_active_subscription() else ""
+        disk_cache = self._load_gemini_disk_cache() if self.license_client.has_active_subscription() else {}
+        ai_verdict_raw, ai_text, _ = self._ai_cache_values(ticker, disk_cache) if self.license_client.has_active_subscription() else ("", "", 0.0)
         ai_verdict = self._localize_ai_verdict(ai_verdict_raw, "")
         signal = "🟢 Nachkaufen" if (is_holding and sig.get("is_buy")) else ("🟢 Kaufen" if sig.get("is_buy") else ("🔴 Verkaufen" if sig.get("sell_stage") == 4 else ("🟠 Teilverkauf" if sig.get("sell_category") in ("strategic", "reduce") else ("🔍 Prüfen" if sig.get("sell_category") == "review" else ("✅ Halten" if is_holding else ("🎯 Kaufbereit" if sig.get("watch_status") == "ready" else ("⛔ Gesperrt" if sig.get("status_level") in ("Gesperrt", "Prüfung") else "👀 Beobachten")))))))
         score_icon = "🟢" if pillars["total"] >= 70 else ("🟡" if pillars["total"] >= 45 else "🔴")
         head = f"## {signal} · {name} (`{ticker}`)"
-        meta = f"**KI:** {ai_verdict or '–'} · **Score:** {score_icon} {pillars['total']}/100 · **Grund:** {sig.get('buy_reason') or sig.get('veto_reason') or sig.get('text','-')}"
+        ai_age = self._ai_age_suffix(ticker, disk_cache) if ai_verdict_raw else ""
+        meta = f"**KI:** {ai_verdict or '–'}{ai_age} · **Score:** {score_icon} {pillars['total']}/100 · **Grund:** {sig.get('buy_reason') or sig.get('veto_reason') or sig.get('text','-')}"
         pos_txt = f"{shares:g} Stk. · {price*shares:,.0f} € · G&V {pnl_pct:+.1f}%".replace(",", ".") if is_holding and pnl_pct is not None else "Watchlist / noch keine Position"
         fv_txt = "–"
         if self._has_intrinsic_fair_value(fair_value):
             diff = float(fair_value["diff_pct"]); fv_txt = "nicht belastbar (±150 %)" if abs(diff) >= 150 else f"DCF {fair_value['base']:.2f} € ({diff:+.0f}%)"
         elif fair_value and fair_value.get("analyst_consensus_eur") is not None:
             fv_txt = f"Konsens {float(fair_value['analyst_consensus_eur']):.2f} €"
+        alert_text = self._price_alert_text(ticker, self.watchlist.get(ticker) or {}, {"price": price}) or "–"
         lines = [head, meta, "", "### Auf einen Blick", "| Kennzahl | Wert |", "|---|---|",
                  f"| Kurs / Position | {price:.2f} € · {pos_txt} |", f"| Strategie | {role} |",
                  f"| Kauf 1 / Stopp | {zones['buy_1']:.2f} € / **{stop:.2f} €** |",
+                 f"| Preisalarme | {alert_text} |",
                  f"| Ziele | {zones['sell_1']:.2f} € · {zones['sell_2']:.2f} € · {zones['sell_3']:.2f} € |",
                  f"| CRV inkl. Gebühren | {rr_ratio:.2f}:1 |", f"| Fair Value | {fv_txt} |", "", "### Handlungsempfehlung", f"**{sig.get('text','-')}**"]
         if not is_holding:
@@ -6148,13 +6239,40 @@ class StockMonitor(hass.Hass):
         lines.append(" · ".join(cons) if cons else "Keine akuten Zusatzrisiken.")
         fcf = deep_fin.get("fcf") if deep_fin.get("fcf") is not None else fundamentals.get("free_cashflow")
         lines += ["", "### Fundamentaldaten & Investmentthese", f"Umsatz **{(fundamentals.get('revenue_growth') or 0)*100:+.1f}%** · Marge **{(fundamentals.get('operating_margins') or 0)*100:.1f}%** · FCF **{('positiv' if fcf is not None and float(fcf)>0 else 'negativ/n. a.')}** · Verwässerung **{float(deep_fin.get('dilution_yoy_pct') or 0):+.1f}%** · RS **{float(rel_strength_30d or 0):+.1f}%**", "", "### Termine, News & Radar"]
+        lines.append("#### Earnings & Termine")
         if days_to_earnings is not None: lines.append(f"- Earnings in **{days_to_earnings} Tagen**" + (" – bei Swing Teilgewinn vor Zahlen prüfen." if role == "Swing" and days_to_earnings < 5 else ""))
         cats = self._get_active_catalysts_for_ticker(ticker, days_to_earnings)
         for c in cats[:3]: lines.append(f"- {c.get('date') or 'Termin offen'}: {c.get('title')}")
-        for n in self._get_feed_news_7d(ticker)[:3]: lines.append(f"- {n.get('headline')}")
-        lines += ["", "---", "### 🤖 KI Investmentanalyse"]
+        if days_to_earnings is None and not cats:
+            lines.append("- Keine festen relevanten Termine erfasst.")
+
+        lines.append("#### Yahoo-News (letzte 7 Tage)")
+        yahoo_news = self._get_feed_news_7d(ticker)[:3]
+        for n in yahoo_news:
+            headline = str(n.get("headline") or "Meldung").replace("[", "(").replace("]", ")")
+            url = str(n.get("url") or "").strip()
+            headline_out = f"[{headline}]({url.replace(')', '%29')})" if url.startswith(("http://", "https://")) else headline
+            meta_news = " · ".join(x for x in (str(n.get("date") or "").strip(), str(n.get("source") or "").strip()) if x)
+            lines.append(f"- {headline_out}" + (f" — {meta_news}" if meta_news else ""))
+        if not yahoo_news:
+            lines.append("- Keine Yahoo-News der letzten 7 Tage verfügbar.")
+
+        lines.append("#### KI-News (letzte 7 Tage)")
+        intel_cache = self._load_ticker_intel_cache()
+        intel_entry = intel_cache.get(ticker.upper()) if isinstance(intel_cache, dict) else None
+        ai_news = (intel_entry.get("news") or [])[:3] if isinstance(intel_entry, dict) else []
+        for n in ai_news:
+            headline = str(n.get("headline") or "").strip()
+            if not headline:
+                continue
+            meta_news = " · ".join(x for x in (str(n.get("date") or "").strip(), str(n.get("source") or "").strip()) if x)
+            lines.append(f"- 🤖 **KI-Quelle:** {headline}" + (f" — {meta_news}" if meta_news else ""))
+        if not ai_news:
+            lines.append("- Keine zusätzlichen KI-News gespeichert.")
+
+        lines += ["", "---", f"### 🤖 KI Investmentanalyse{ai_age}"]
         if not self.license_client.has_active_subscription(): lines.append("🔒 *Abo-Feature.*")
-        elif ticker in self.gemini_cache: lines.append(self.gemini_cache[ticker])
+        elif ai_text: lines.append(ai_text)
         else: lines.append("⏳ *KI-Zweitmeinung wird im Hintergrund erstellt.*")
         return "\n".join(lines)
 
@@ -7687,6 +7805,13 @@ class StockMonitor(hass.Hass):
         return f"{number:.{decimals}f} €"
 
     @classmethod
+    def _fmt_signed_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
+        number = cls._finite_number(value)
+        if number is None:
+            return fallback
+        return f"{number:+.{decimals}f} €"
+
+    @classmethod
     def _fmt_pct(cls, value, decimals: int = 1, signed: bool = True, fallback: str = "–") -> str:
         number = cls._finite_number(value)
         if number is None:
@@ -7698,6 +7823,74 @@ class StockMonitor(hass.Hass):
     def _localize_ai_verdict(cls, verdict: str | None, fallback: str = "–") -> str:
         raw = str(verdict or "").strip().upper()
         return cls.AI_VERDICT_DE.get(raw, raw or fallback)
+
+    @staticmethod
+    def _normalize_ai_display_text(text: str) -> str:
+        """Bereinigt auch bereits gespeicherte 0.2.6-KI-Texte für die Anzeige."""
+        value = str(text or "")
+        replacements = {
+            "🟢 Kaufen (Neueinstieg prüfen)": "🟢 Kaufen",
+            "🟢 Aufstocken (Nachkauf prüfen)": "🟢 Aufstocken",
+            "✅ Halten (Position halten)": "✅ Halten",
+            "HOLD (Position halten)": "Halten",
+            "👀 Beobachten (Beobachten / Prüfen)": "👀 Beobachten",
+            "🟠 Reduzieren (Teilreduzierung prüfen)": "🟠 Reduzieren",
+            "🚨 Verkaufen (vollständiger Verkauf empfohlen)": "🚨 Verkaufen",
+        }
+        for old, new in replacements.items():
+            value = value.replace(old, new)
+        return value
+
+    def _ai_cache_values(self, ticker: str, disk_cache: dict | None = None) -> tuple[str, str, float]:
+        t_u = str(ticker or "").strip().upper()
+        entry = (disk_cache or {}).get(t_u) if isinstance(disk_cache, dict) else None
+        verdict = str(self.gemini_verdict_cache.get(t_u) or "").strip()
+        text = str(self.gemini_cache.get(t_u) or "")
+        ts = self._finite_number(self.gemini_cache_ts.get(t_u), 0.0)
+        if isinstance(entry, dict):
+            verdict = verdict or str(entry.get("verdict") or "").strip()
+            text = text or str(entry.get("text") or "")
+            ts = ts or self._finite_number(entry.get("ts"), 0.0)
+        return verdict, self._normalize_ai_display_text(text), float(ts or 0.0)
+
+    def _ai_age_suffix(self, ticker: str, disk_cache: dict | None = None, now_ts: float | None = None) -> str:
+        """Zeigt das Alter erst ab 24 Stunden, damit frische Urteile ruhig bleiben."""
+        _, _, ts = self._ai_cache_values(ticker, disk_cache)
+        if ts <= 0:
+            return ""
+        elapsed = max(0.0, float(now_ts if now_ts is not None else time.time()) - ts)
+        if elapsed < 86400:
+            return ""
+        days = max(1, int(elapsed // 86400))
+        return f" · vor {days} Tag" if days == 1 else f" · vor {days} Tagen"
+
+    def _price_alert_text(self, ticker: str, cfg: dict | None = None, item: dict | None = None) -> str:
+        """Formatiert gesetzte Preisalarme und hebt aktuell erreichte Grenzen hervor."""
+        config = cfg if isinstance(cfg, dict) else (self.watchlist.get(ticker) or {})
+        min_price = self._finite_number(config.get("min_price"))
+        max_price = self._finite_number(config.get("max_price"))
+        min_price = min_price if min_price is not None and min_price > 0 else None
+        max_price = max_price if max_price is not None and max_price > 0 else None
+        if min_price is None and max_price is None:
+            return ""
+
+        state = self.alert_state.get(str(ticker or "").upper(), {}) or {}
+        price = self._finite_number((item or {}).get("price"))
+        lower_hit = bool(state.get("min_price_triggered") or (min_price is not None and price is not None and price <= min_price))
+        upper_hit = bool(state.get("max_price_triggered") or (max_price is not None and price is not None and price >= max_price))
+        limits = []
+        if min_price is not None:
+            limits.append(f"< {min_price:.2f} €")
+        if max_price is not None:
+            limits.append(f"> {max_price:.2f} €")
+        limits_text = " · ".join(limits)
+        if lower_hit and upper_hit:
+            return f"🔔 <strong>Preisgrenzen erreicht</strong> ({limits_text})"
+        if lower_hit:
+            return f"🔔 <strong>Untergrenze erreicht</strong> ({limits_text})"
+        if upper_hit:
+            return f"🔔 <strong>Obergrenze erreicht</strong> ({limits_text})"
+        return f"🔔 {limits_text}"
 
     @staticmethod
     def _ai_rule_conflict(verdict: str | None, signal: dict | None) -> bool:
@@ -7792,7 +7985,8 @@ class StockMonitor(hass.Hass):
 
     def build_tables_markdown(self, evaluated_items: dict) -> tuple[str, str]:
         show_ai = self.license_client.has_active_subscription()
-        cols = "| Titel | Kurs | Position | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
+        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
         depot_rows, watch_rows = [cols, align], [cols, align]
         has_d = has_w = False
@@ -7806,8 +8000,11 @@ class StockMonitor(hass.Hass):
             price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(item.get("buy_zone")); stop_text=self._fmt_eur(stop)
             day_text=self._fmt_pct(day)
             sub_parts=[]
-            if day_text != "–": sub_parts.append(day_text)
-            sub_parts.extend((f"Kauf 1 {buy_text}", f"SL {stop_text}"))
+            if day_text != "–": sub_parts.append(f"heute {day_text}")
+            if buy_text != "–": sub_parts.append(f"Kauf 1 {buy_text}")
+            if stop_text != "–": sub_parts.append(f"SL {stop_text}")
+            alert_text = self._price_alert_text(ticker, cfg, item)
+            if alert_text: sub_parts.append(alert_text)
             price_cell=f"**{price_text}**<br><small>{' · '.join(sub_parts)}</small>"
             title=f"[**{name}**](#info-{ticker}) (`{ticker}`)<br><small>{role}</small>"
             is_etf = bool(item.get("is_etf") or role == "ETF")
@@ -7815,7 +8012,8 @@ class StockMonitor(hass.Hass):
             if holding and shares>0:
                 pos_value_text=self._fmt_eur(item.get("pos_value"), decimals=0)
                 pnl_text=self._fmt_pct(item.get("pnl_pct"))
-                pos=f"{pos_value_text}<br><small>{shares:g} Stk. · {pnl_text}</small>"
+                pnl_eur_text=self._fmt_signed_eur(item.get("pnl_eur"), decimals=0)
+                pos=f"{pos_value_text}<br><small>{shares:g} Stk. · Gesamt {pnl_text} ({pnl_eur_text})</small>"
             else:
                 sig_w = item.get('signal') or {}
                 plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (0.5 if sig_w.get('watch_status') == 'ready' else 0.0)
@@ -7830,9 +8028,10 @@ class StockMonitor(hass.Hass):
             sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
             if show_ai:
-                verdict=self.gemini_verdict_cache.get(ticker,"–")
+                verdict, _, _ = self._ai_cache_values(ticker, disk_cache)
                 disagree=self._ai_rule_conflict(verdict, item.get("signal"))
-                ai_cell=f" {self._localize_ai_verdict(verdict)}{' ⚡' if disagree else ''} |"
+                age=self._ai_age_suffix(ticker, disk_cache)
+                ai_cell=f" {self._localize_ai_verdict(verdict)}{' ⚡' if disagree else ''}{age} |"
             row=f"| {title} | {price_cell} | {pos} | {score} | **{sig_label}** |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         return ("\n".join(depot_rows) if has_d else "Aktuell keine Depot-Positionen."), ("\n".join(watch_rows) if has_w else "Aktuell keine Watchlist-Titel.")
@@ -7840,6 +8039,8 @@ class StockMonitor(hass.Hass):
     def build_mobile_markdown(self, evaluated_items: dict) -> tuple[str, str]:
         depot, watch = [], []
         show_ai = self.license_client.has_active_subscription()
+        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        depot_value = sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x)
         for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             it=evaluated_items.get(ticker)
             if not it: continue
@@ -7848,28 +8049,47 @@ class StockMonitor(hass.Hass):
             if not holding and self.is_watchlist_filter_active() and not self._has_watchlist_signal(it): continue
             label=self._compact_signal_label(it, holding)
             role=(it.get('vol_profile') or {}).get('role','Core'); is_etf=bool(it.get('is_etf') or role == 'ETF')
-            p=it.get("pillars") or {}; ai=(f" · KI {self._localize_ai_verdict(self.gemini_verdict_cache.get(ticker,'–'))}" if show_ai and not is_etf else "")
-            line1=f"### [**{cfg.get('name',ticker)}**](#info-{ticker}) · {self._fmt_eur(it.get('price'))} · {label}"
-            line2=(
-                f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · G&V {self._fmt_pct(it.get('pnl_pct'))}"
-                if holding else
-                f"Kauf 1 {self._fmt_eur(it.get('buy_zone'))} · SL {self._fmt_eur(self._display_stop(it))}"
-            )
+            p=it.get("pillars") or {}
             score_mobile="–" if is_etf else str(p.get('total',0))
-            line3=f"Score {score_mobile}{ai} · {role}"
-            line4=f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})"
-            (depot if holding else watch).append("\n".join((line1,line2,line3,line4,"---")))
+            line1=f"### [**{cfg.get('name',ticker)}**](#info-{ticker}) · {label} · Score {score_mobile}"
+            day_text=self._fmt_pct(it.get('day_chg_pct'))
+            line2=f"**Kurs {self._fmt_eur(it.get('price'))}**" + (f" · heute {day_text}" if day_text != "–" else "")
+            stop=self._display_stop(it)
+            buy_zone=self._finite_number(it.get('buy_zone'))
+            alert_text=self._price_alert_text(ticker, cfg, it)
+            if holding:
+                line3=(
+                    f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · {self._finite_number(cfg.get('shares'), 0.0):g} Stk. · "
+                    f"**Gesamt {self._fmt_pct(it.get('pnl_pct'))} ({self._fmt_signed_eur(it.get('pnl_eur'), decimals=0)})**"
+                )
+                trade_parts=[]
+                if buy_zone is not None: trade_parts.append(f"Kauf 1 {self._fmt_eur(buy_zone)}")
+                if stop is not None: trade_parts.append(f"SL {self._fmt_eur(stop)}")
+                if alert_text: trade_parts.append(alert_text)
+                line4=" · ".join(trade_parts) if trade_parts else role
+            else:
+                sig=it.get('signal') or {}
+                mult=(sig.get('tranche_mult') or 1.0) if sig.get('is_buy') else (0.5 if sig.get('watch_status') == 'ready' else 0.0)
+                qty=0.0
+                if buy_zone is not None and stop is not None:
+                    plan=self.calculate_position_plan([buy_zone], stop, mult, depot_value, self._is_crypto_symbol(ticker))
+                    qty=self._finite_number(plan.get('total_qty'), 0.0)
+                plan_parts=[f"Kauf 1 {self._fmt_eur(buy_zone)}"] if buy_zone is not None else ["Kauf 1 –"]
+                if qty > 0: plan_parts.append(f"{qty:g} Stk.")
+                if stop is not None: plan_parts.append(f"SL {self._fmt_eur(stop)}")
+                line3="Kaufplan: " + " · ".join(plan_parts)
+                line4=alert_text or role
+            lines=[line1,line2,line3,line4]
+            if show_ai and not is_etf:
+                verdict, _, _=self._ai_cache_values(ticker, disk_cache)
+                lines.append(f"🤖 KI: {self._localize_ai_verdict(verdict)}{self._ai_age_suffix(ticker, disk_cache)}")
+            lines += [f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})", "---"]
+            (depot if holding else watch).append("\n".join(lines))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
 
     def _ai_view(self, ticker: str, disk_cache: dict | None = None) -> tuple[str, str]:
         """Gespeichertes KI-Urteil und Kurzbegründung – verbraucht kein Kontingent."""
-        t_u = str(ticker or "").strip().upper()
-        verdict = str(self.gemini_verdict_cache.get(t_u) or "").strip()
-        text = str(self.gemini_cache.get(t_u) or "")
-        entry = (disk_cache or {}).get(t_u) if isinstance(disk_cache, dict) else None
-        if isinstance(entry, dict):
-            verdict = verdict or str(entry.get("verdict") or "").strip()
-            text = text or str(entry.get("text") or "")
+        verdict, text, _ = self._ai_cache_values(ticker, disk_cache)
         reason = ""
         match = re.search(r"\*\*Kurz gesagt:\*\*\s*(.+)", text)
         if match:
@@ -7884,8 +8104,9 @@ class StockMonitor(hass.Hass):
         if not verdict:
             return ""
         flash = " ⚡" if self._ai_rule_conflict(verdict, item.get("signal")) else ""
+        age = self._ai_age_suffix(ticker, disk_cache)
         reason_txt = f" – *{reason}*" if reason else ""
-        return f"🤖 KI: **{self._localize_ai_verdict(verdict)}**{flash}{reason_txt}"
+        return f"🤖 KI: **{self._localize_ai_verdict(verdict)}**{flash}{age}{reason_txt}"
 
     def build_actionable_depot_markdown(self, evaluated_items: dict) -> str:
         """Kompakte Cockpit-Liste mit echtem Handlungsbedarf, nach Dringlichkeit."""
