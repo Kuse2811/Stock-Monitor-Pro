@@ -1,0 +1,332 @@
+(() => {
+  const STOCK_MONITOR_UI_VERSION = "0.2.9";
+  if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
+  window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
+
+  let lastHandledAt = 0;
+  let lastHandledKey = "";
+
+  const toggleMap = {
+    "briefing-CLOSE": {
+      domain: "input_boolean",
+      service: "turn_off",
+      entity_id: "input_boolean.stock_show_briefing",
+    },
+    "scanner-core-TOGGLE": {
+      domain: "input_boolean",
+      service: "toggle",
+      entity_id: "input_boolean.stock_show_scanner_core_rank",
+    },
+    "scanner-swing-TOGGLE": {
+      domain: "input_boolean",
+      service: "toggle",
+      entity_id: "input_boolean.stock_show_scanner_swing_rank",
+    },
+  };
+
+  function getHass() {
+    const ha = document.querySelector("home-assistant");
+    if (ha && ha.hass) return ha.hass;
+    const main = document.querySelector("home-assistant-main");
+    return main && main.hass ? main.hass : null;
+  }
+
+  function isSupportedKey(key) {
+    if (!key) return false;
+    return (
+      Boolean(toggleMap[key]) ||
+      key === "gemini-qa-CLOSE" ||
+      key.startsWith("info-") ||
+      key.startsWith("add-") ||
+      key.startsWith("edit-") ||
+      key.startsWith("remove-")
+    );
+  }
+
+  function keyFromHref(href) {
+    const raw = String(href || "").trim();
+    if (!raw) return "";
+    try {
+      // Die HA-Markdown-Karte macht aus relativen Hash-Links häufig vollständige
+      // URLs. Deshalb nicht nur href="#info-…", sondern immer den URL-Hash lesen.
+      const url = new URL(raw, window.location.href);
+      const key = decodeURIComponent(url.hash || "").replace(/^#/, "").trim();
+      return isSupportedKey(key) ? key : "";
+    } catch (_) {
+      const key = raw.replace(/^.*#/, "").trim();
+      return isSupportedKey(key) ? key : "";
+    }
+  }
+
+  function extractKeyFromPath(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    for (const el of path) {
+      if (!el || typeof el.getAttribute !== "function") continue;
+
+      if (el.tagName === "A") {
+        const href = (el.getAttribute("href") || "").trim();
+        const key = keyFromHref(href);
+        if (key) return key;
+      }
+
+      const dataAction = (el.getAttribute("data-action") || "").trim();
+      if (isSupportedKey(dataAction)) return dataAction;
+
+      const dataKey = (el.getAttribute("data-key") || "").trim();
+      if (isSupportedKey(dataKey)) return dataKey;
+    }
+
+    if (ev.target && typeof ev.target.closest === "function") {
+      const a = ev.target.closest("a[href]");
+      if (a) {
+        const key = keyFromHref(a.getAttribute("href"));
+        if (isSupportedKey(key)) return key;
+      }
+    }
+
+    return "";
+  }
+
+  function extractChartUrlFromPath(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    for (const el of path) {
+      if (!el || el.tagName !== "A" || typeof el.getAttribute !== "function") continue;
+      const href = (el.getAttribute("href") || "").trim();
+      if (!href) continue;
+      let url;
+      try {
+        url = new URL(href, window.location.href);
+      } catch (_) {
+        continue;
+      }
+      const containsChartImage = Boolean(
+        typeof el.querySelector === "function" &&
+        el.querySelector("img[alt*='Kurschart'], img[src*='stock_chart']")
+      );
+      if (containsChartImage || /\/local\/stock_chart(?:\.|\/)/i.test(url.pathname)) {
+        return url.href;
+      }
+    }
+    return "";
+  }
+
+  function openChartFullscreen(url) {
+    let overlay = document.getElementById("stock-monitor-chart-fullscreen");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "stock-monitor-chart-fullscreen";
+      Object.assign(overlay.style, {
+        position: "fixed",
+        inset: "0",
+        zIndex: "100000",
+        display: "none",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "18px",
+        background: "rgba(3, 7, 18, 0.94)",
+        boxSizing: "border-box",
+        cursor: "zoom-out",
+      });
+      overlay.innerHTML = `
+        <button type="button" aria-label="Chart-Vollbild schließen"
+          style="position:absolute;top:14px;right:14px;z-index:2;border:0;border-radius:999px;padding:10px 14px;background:#fff;color:#111827;font-size:18px;cursor:pointer">✕</button>
+        <img alt="Kurschart in Großansicht"
+          style="display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:default;box-shadow:0 12px 48px rgba(0,0,0,.45);border-radius:10px" />`;
+      const close = () => {
+        overlay.style.display = "none";
+        document.documentElement.style.overflow = overlay.dataset.oldOverflow || "";
+      };
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay || event.target.tagName === "BUTTON") close();
+      });
+      window.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && overlay.style.display !== "none") close();
+      });
+      document.body.appendChild(overlay);
+    }
+    const image = overlay.querySelector("img");
+    image.src = url;
+    overlay.dataset.oldOverflow = document.documentElement.style.overflow || "";
+    document.documentElement.style.overflow = "hidden";
+    overlay.style.display = "flex";
+  }
+
+  function clearHashIfMatches(key) {
+    if (window.location.hash && window.location.hash.replace(/^#/, "").trim() === key) {
+      try {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_) {
+        window.location.hash = "";
+      }
+    }
+  }
+
+  function extractTicker(key, prefix) {
+    return key.slice(prefix.length).trim();
+  }
+
+  function dashboardBasePath() {
+    const parts = window.location.pathname.split("/").filter(Boolean);
+    const knownViews = new Set(["cockpit", "mobil", "portfolio", "analyse", "briefing", "einstellungen"]);
+    if (parts.length && knownViews.has(parts[parts.length - 1])) {
+      parts.pop();
+    }
+    return `/${parts.join("/")}`.replace(/\/+/g, "/");
+  }
+
+  function navigateToView(view) {
+    const target = `${dashboardBasePath()}/${String(view || "cockpit").replace(/^\/+/, "")}`.replace(/\/+/g, "/");
+    if (window.location.pathname !== target) {
+      history.pushState(null, "", target);
+    }
+    // Home Assistant reagiert auf dieses Ereignis wie bei seiner eigenen Navigation.
+    window.dispatchEvent(new Event("location-changed"));
+  }
+
+  function scrollToInvestmentAnalysis() {
+    const roots = [document];
+    const seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      const candidates = root.querySelectorAll
+        ? root.querySelectorAll("h1,h2,h3,h4,.title,[slot='heading'],ha-heading")
+        : [];
+      for (const el of candidates) {
+        const text = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (text === "Investmentanalyse" || text.startsWith("Investmentanalyse ")) {
+          const target = el.closest("ha-card") || el;
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+          return true;
+        }
+      }
+      if (root.querySelectorAll) {
+        for (const el of root.querySelectorAll("*")) {
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+        }
+      }
+    }
+    return false;
+  }
+
+  function scheduleInvestmentAnalysisScroll() {
+    [120, 450, 900, 1600].forEach((delay) => {
+      setTimeout(() => scrollToInvestmentAnalysis(), delay);
+    });
+  }
+
+  function dispatchAction(rawKey, attempt = 0) {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return false;
+    const key = String(rawKey || "").replace(/^#/, "").trim();
+    if (!isSupportedKey(key)) return false;
+
+    const now = Date.now();
+    if (key === lastHandledKey && now - lastHandledAt < 350) {
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    const hass = getHass();
+    if (!hass || typeof hass.callService !== "function") {
+      if (attempt < 15) {
+        setTimeout(() => dispatchAction(key, attempt + 1), 100);
+      }
+      return false;
+    }
+
+    lastHandledKey = key;
+    lastHandledAt = now;
+
+    if (toggleMap[key]) {
+      const cfg = toggleMap[key];
+      hass.callService(cfg.domain, cfg.service, { entity_id: cfg.entity_id });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key === "gemini-qa-CLOSE") {
+      hass.callService("script", "stock_clear_gemini_qa");
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key === "info-CLOSE") {
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: `info-CLOSE|${Date.now()}`,
+      });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key.startsWith("info-")) {
+      const ticker = extractTicker(key, "info-");
+      clearHashIfMatches(key);
+      // Sofort navigieren; das Sensor-Update der Analyse folgt asynchron.
+      navigateToView("analyse");
+      hass.callService("script", "stock_watchlist_info", { ticker });
+      scheduleInvestmentAnalysisScroll();
+      return true;
+    }
+
+    if (key.startsWith("add-")) {
+      const ticker = extractTicker(key, "add-");
+      hass.callService("script", "stock_scanner_watchlist_add", { ticker });
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key.startsWith("edit-")) {
+      const ticker = extractTicker(key, "edit-");
+      if (hass.services && hass.services.script && hass.services.script.stock_watchlist_edit) {
+        hass.callService("script", "stock_watchlist_edit", { ticker });
+      }
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    if (key.startsWith("remove-")) {
+      const ticker = extractTicker(key, "remove-");
+      if (hass.services && hass.services.script && hass.services.script.stock_watchlist_remove) {
+        hass.callService("script", "stock_watchlist_remove", { ticker });
+      }
+      clearHashIfMatches(key);
+      return true;
+    }
+
+    return false;
+  }
+
+  function onInteract(ev) {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
+    const chartUrl = extractChartUrlFromPath(ev);
+    if (chartUrl) {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      openChartFullscreen(chartUrl);
+      return;
+    }
+
+    const key = extractKeyFromPath(ev);
+    if (!isSupportedKey(key)) return;
+
+    if (typeof ev.preventDefault === "function") {
+      ev.preventDefault();
+    }
+    dispatchAction(key);
+  }
+
+  document.addEventListener("click", onInteract, true);
+  document.addEventListener("touchend", onInteract, { capture: true, passive: false });
+
+  window.addEventListener("hashchange", () => {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
+    const key = (window.location.hash || "").replace(/^#/, "").trim();
+    if (isSupportedKey(key)) {
+      dispatchAction(key);
+    }
+  });
+
+  console.info(`StockMonitor Klicksteuerung ${STOCK_MONITOR_UI_VERSION} geladen`);
+})();

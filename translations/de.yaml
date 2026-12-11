@@ -1,0 +1,14 @@
+configuration:
+  ntfy_click_url:
+    name: Klickziel für ntfy-Push
+    description: >-
+      Vollständige Adresse, die beim Tippen auf eine ntfy-Benachrichtigung geöffnet wird.
+      <inet-url> durch deine externe Home-Assistant-Adresse ersetzen, z. B.
+      https://home.example.de/stock-monitor/cockpit. Bei einem eigenen Dashboard
+      dessen Pfad eintragen. Solange der Platzhalter drinsteht, wird kein Link mitgeschickt.
+  ha_notify_click_url:
+    name: Klickziel für Home-Assistant-Push
+    description: >-
+      Standardmäßig öffnet ein Push das Cockpit des StockMonitor-Dashboards
+      (homeassistant://navigate/stock-monitor/cockpit). Für ein eigenes Dashboard
+      den Pfad anpassen, z. B. homeassistant://navigate/mein-dashboard/ansicht.
