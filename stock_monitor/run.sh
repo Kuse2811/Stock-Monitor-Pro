@@ -10,6 +10,10 @@ if [ -f /app/csv-upload-card.js ]; then
   cp /app/csv-upload-card.js /config/www/csv_upload_card.js
   echo "[OK] CSV-Upload-Karte nach /config/www/csv_upload_card.js kopiert"
 fi
+if [ -f /app/stock_monitor_dashboard_modern.yaml ]; then
+  cp /app/stock_monitor_dashboard_modern.yaml /config/stock_monitor_dashboard_modern.yaml
+  echo "[OK] Dashboard-YAML nach /config/stock_monitor_dashboard_modern.yaml kopiert"
+fi
 # Lovelace-Ressourcen werden nach der WebSocket-Authentifizierung über die
 # offizielle HA-API registriert; .storage wird niemals direkt verändert.
 echo "============================================================"

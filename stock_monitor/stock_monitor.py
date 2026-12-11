@@ -1,4 +1,4 @@
-# StockMonitor v4.2.1
+# StockMonitor v4.2.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -381,6 +381,7 @@ class StockMonitor(hass.Hass):
         self._chart_cache = {}
         self._csv_upload_chunks = {}
         self._csv_upload_lock = threading.Lock()
+        self._feed_news_lock = threading.Lock()
         self._action_button_seen = {}
         self.detected_mobile_services = {}
         self.dynamic_sector_cache = {}
@@ -598,7 +599,7 @@ class StockMonitor(hass.Hass):
             else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
-            f"StockMonitor v4.2.1 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
+            f"StockMonitor v4.2.2 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())}, "
             f"lokale Zeit: {datetime.now().astimezone().isoformat(timespec='seconds')})."
@@ -4872,9 +4873,33 @@ class StockMonitor(hass.Hass):
                 if c.get('date'): events.append((c['date'],f"**{it['name']} (`{t}`)**: {c['title']}"))
         events.sort(key=lambda x:x[0]); terms=["#### 7. Termine"]+[f"- {d}: {txt}" for d,txt in events[:5]]
         if len(terms)==1: terms.append("- Keine festen relevanten Termine erfasst.")
-        compact="Nichts zu tun" if not actions else " · ".join(re.sub(r"[*`]", "", x) for x in actions[:2])
-        self.last_briefing_compact_md=f"### Heute zu tun\n{compact}\n\n**Tagesfazit:** Depot {depot_val:,.0f} € · Cash {budget:,.0f} € · Marktampel {'⚠️ Vorsicht' if self.market_cautious else '✅ Normal'}".replace(",",".")
-        return "\n\n".join("\n".join(x) for x in (today,capital,risk_lines,cluster,scanner,ai,terms))
+        compact_lines = ["- ✅ Nichts zu tun."] if not actions else [
+            f"- {re.sub(r'[*`]', '', action)}" for action in actions[:3]
+        ]
+        self.last_briefing_compact_md=(
+            "### Heute zu tun\n\n"
+            + "\n\n".join(compact_lines)
+            + f"\n\n**Tagesfazit:** Depot {depot_val:,.0f} € · Cash {budget:,.0f} € · Marktampel "
+              f"{'⚠️ Vorsicht' if self.market_cautious else '✅ Normal'}"
+        ).replace(",", ".")
+        return self._normalize_briefing_markdown(
+            "\n\n".join("\n".join(x) for x in (today,capital,risk_lines,cluster,scanner,ai,terms))
+        )
+
+    @staticmethod
+    def _normalize_briefing_markdown(md_text: str) -> str:
+        """Repariert alte/gefaltete Briefing-Caches für die HA-Markdown-Karte."""
+        text = str(md_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not text:
+            return ""
+        # Ältere Dashboard-Versionen konnten Überschriften und Listen durch einen
+        # HTML-<details>-Block in eine Zeile falten. Die Struktur hier wieder
+        # explizit herstellen, ohne normale Gedankenstriche in Fließtext zu ändern.
+        text = re.sub(r"[ \t]+(?=#{3,6}\s)", "\n\n", text)
+        text = re.sub(r"[ \t]+(?=\d+\.\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️))", "\n", text)
+        text = re.sub(r"[ \t]+(?=-\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️|🛑))", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
 
     def _get_briefing_cache_path(self) -> str:
         base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else "/config/scripts"
@@ -4894,7 +4919,7 @@ class StockMonitor(hass.Hass):
 
     def _load_last_briefing(self) -> str:
         data = self._load_typed_json(self._get_briefing_cache_path(), dict, {}) or {}
-        return str(data.get("markdown") or "").strip()
+        return self._normalize_briefing_markdown(data.get("markdown") or "")
 
     def send_morning_briefing(self, event_name=None, data=None, kwargs=None):
         if not self.last_evaluated_items:
@@ -4962,7 +4987,16 @@ class StockMonitor(hass.Hass):
         )
 
     def _get_feed_news_7d(self, ticker: str) -> list[dict]:
-        """Holt wichtige Nachrichten der letzten 7 Tage ohne KI (max. 1x pro Tag)."""
+        """Holt Feed-News seriell, damit parallele Ansichten Yahoo nicht doppelt abfragen."""
+        lock = getattr(self, "_feed_news_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._feed_news_lock = lock
+        with lock:
+            return self._get_feed_news_7d_locked(ticker)
+
+    def _get_feed_news_7d_locked(self, ticker: str) -> list[dict]:
+        """Holt wichtige Nachrichten der letzten 7 Tage mit Erfolgs- und Fehler-Cache."""
         sym = str(ticker or "").strip().upper()
         if not sym or self._is_crypto_symbol(sym) or self._is_etf_ticker(sym):
             return []
@@ -4981,6 +5015,16 @@ class StockMonitor(hass.Hass):
         if isinstance(cached_entry, dict) and cached_entry.get("date") == today_str:
             items = cached_entry.get("items")
             return items if isinstance(items, list) else []
+
+        now_ts = time.time()
+        if isinstance(cached_entry, dict):
+            try:
+                retry_after = float(cached_entry.get("retry_after") or 0)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            if retry_after > now_ts:
+                items = cached_entry.get("items")
+                return items if isinstance(items, list) else []
 
         news_items = []
         try:
@@ -5040,10 +5084,33 @@ class StockMonitor(hass.Hass):
                 if len(news_items) >= 3:
                     break
         except Exception as e:
-            self.log(f"Feed-News (7T) Fehler für {sym}: {e}", level="DEBUG")
-            if isinstance(cached_entry, dict) and isinstance(cached_entry.get("items"), list):
-                return cached_entry["items"]
-            return []
+            prior_entry = cached_entry if isinstance(cached_entry, dict) else {}
+            stale_items = (
+                prior_entry.get("items")
+                if isinstance(prior_entry.get("items"), list)
+                else []
+            )
+            try:
+                error_count = min(6, int(prior_entry.get("error_count") or 0) + 1)
+            except (TypeError, ValueError):
+                error_count = 1
+            backoff_seconds = min(3600, 300 * (2 ** (error_count - 1)))
+            cache_data[sym] = {
+                "date": prior_entry.get("date", ""),
+                "items": stale_items,
+                "retry_after": now_ts + backoff_seconds,
+                "error_count": error_count,
+                "last_error": str(e)[:300],
+            }
+            try:
+                self._atomic_write_json(cache_path, cache_data)
+            except Exception as cache_error:
+                self.log(f"Feed-News-Fehlercache für {sym} konnte nicht gespeichert werden: {cache_error}", level="DEBUG")
+            self.log(
+                f"Feed-News (7T) Fehler für {sym}: {e}; erneuter Versuch frühestens in {backoff_seconds // 60} Minuten.",
+                level="DEBUG",
+            )
+            return stale_items
 
         cache_data[sym] = {
             "date": today_str,

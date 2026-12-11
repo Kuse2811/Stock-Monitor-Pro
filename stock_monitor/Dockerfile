@@ -34,7 +34,7 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 COPY ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py \
-     stock_monitor_click.js csv-upload-card.js run.sh /app/
+     stock_monitor_click.js csv-upload-card.js stock_monitor_dashboard_modern.yaml run.sh /app/
 RUN chmod 0755 /app/run.sh
 
 CMD ["/app/run.sh"]

@@ -2,7 +2,7 @@
   if (window.__stockClickHandlerBound) return;
   window.__stockClickHandlerBound = true;
 
-  const STOCK_MONITOR_UI_VERSION = "4.2.1";
+  const STOCK_MONITOR_UI_VERSION = "4.2.2";
 
   let lastHandledAt = 0;
   let lastHandledKey = "";
@@ -43,6 +43,21 @@
     );
   }
 
+  function keyFromHref(href) {
+    const raw = String(href || "").trim();
+    if (!raw) return "";
+    try {
+      // Die HA-Markdown-Karte macht aus relativen Hash-Links häufig vollständige
+      // URLs. Deshalb nicht nur href="#info-…", sondern immer den URL-Hash lesen.
+      const url = new URL(raw, window.location.href);
+      const key = decodeURIComponent(url.hash || "").replace(/^#/, "").trim();
+      return isSupportedKey(key) ? key : "";
+    } catch (_) {
+      const key = raw.replace(/^.*#/, "").trim();
+      return isSupportedKey(key) ? key : "";
+    }
+  }
+
   function extractKeyFromPath(ev) {
     const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
     for (const el of path) {
@@ -50,10 +65,8 @@
 
       if (el.tagName === "A") {
         const href = (el.getAttribute("href") || "").trim();
-        if (href.startsWith("#")) {
-          const key = href.replace(/^#/, "").trim();
-          if (isSupportedKey(key)) return key;
-        }
+        const key = keyFromHref(href);
+        if (key) return key;
       }
 
       const dataAction = (el.getAttribute("data-action") || "").trim();
@@ -64,14 +77,78 @@
     }
 
     if (ev.target && typeof ev.target.closest === "function") {
-      const a = ev.target.closest("a[href^='#']");
+      const a = ev.target.closest("a[href]");
       if (a) {
-        const key = (a.getAttribute("href") || "").replace(/^#/, "").trim();
+        const key = keyFromHref(a.getAttribute("href"));
         if (isSupportedKey(key)) return key;
       }
     }
 
     return "";
+  }
+
+  function extractChartUrlFromPath(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    for (const el of path) {
+      if (!el || el.tagName !== "A" || typeof el.getAttribute !== "function") continue;
+      const href = (el.getAttribute("href") || "").trim();
+      if (!href) continue;
+      let url;
+      try {
+        url = new URL(href, window.location.href);
+      } catch (_) {
+        continue;
+      }
+      const containsChartImage = Boolean(
+        typeof el.querySelector === "function" &&
+        el.querySelector("img[alt*='Kurschart'], img[src*='stock_chart']")
+      );
+      if (containsChartImage || /\/local\/stock_chart(?:\.|\/)/i.test(url.pathname)) {
+        return url.href;
+      }
+    }
+    return "";
+  }
+
+  function openChartFullscreen(url) {
+    let overlay = document.getElementById("stock-monitor-chart-fullscreen");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "stock-monitor-chart-fullscreen";
+      Object.assign(overlay.style, {
+        position: "fixed",
+        inset: "0",
+        zIndex: "100000",
+        display: "none",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "18px",
+        background: "rgba(3, 7, 18, 0.94)",
+        boxSizing: "border-box",
+        cursor: "zoom-out",
+      });
+      overlay.innerHTML = `
+        <button type="button" aria-label="Chart-Vollbild schließen"
+          style="position:absolute;top:14px;right:14px;z-index:2;border:0;border-radius:999px;padding:10px 14px;background:#fff;color:#111827;font-size:18px;cursor:pointer">✕</button>
+        <img alt="Kurschart in Großansicht"
+          style="display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:default;box-shadow:0 12px 48px rgba(0,0,0,.45);border-radius:10px" />`;
+      const close = () => {
+        overlay.style.display = "none";
+        document.documentElement.style.overflow = overlay.dataset.oldOverflow || "";
+      };
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay || event.target.tagName === "BUTTON") close();
+      });
+      window.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && overlay.style.display !== "none") close();
+      });
+      document.body.appendChild(overlay);
+    }
+    const image = overlay.querySelector("img");
+    image.src = url;
+    overlay.dataset.oldOverflow = document.documentElement.style.overflow || "";
+    document.documentElement.style.overflow = "hidden";
+    overlay.style.display = "flex";
   }
 
   function clearHashIfMatches(key) {
@@ -90,7 +167,7 @@
 
   function navigateToAnalysis() {
     const parts = window.location.pathname.split("/").filter(Boolean);
-    const knownViews = new Set(["cockpit", "portfolio", "analyse", "einstellungen"]);
+    const knownViews = new Set(["cockpit", "portfolio", "analyse", "briefing", "einstellungen"]);
     if (parts.length && knownViews.has(parts[parts.length - 1])) {
       parts.pop();
     }
@@ -138,9 +215,10 @@
 
     if (key.startsWith("info-")) {
       const ticker = extractTicker(key, "info-");
-      const result = hass.callService("script", "stock_watchlist_info", { ticker });
       clearHashIfMatches(key);
-      Promise.resolve(result).finally(navigateToAnalysis);
+      // Sofort navigieren; das Sensor-Update der Analyse folgt asynchron.
+      navigateToAnalysis();
+      hass.callService("script", "stock_watchlist_info", { ticker });
       return true;
     }
 
@@ -166,6 +244,14 @@
   }
 
   function onInteract(ev) {
+    const chartUrl = extractChartUrlFromPath(ev);
+    if (chartUrl) {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      openChartFullscreen(chartUrl);
+      return;
+    }
+
     const key = extractKeyFromPath(ev);
     if (!isSupportedKey(key)) return;
 
