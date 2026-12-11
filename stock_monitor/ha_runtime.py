@@ -9,7 +9,7 @@ import types
 import urllib.error
 import urllib.request
 
-RUNTIME_VERSION = "4.2.0"
+RUNTIME_VERSION = "4.2.1"
 
 
 class HassRuntime:

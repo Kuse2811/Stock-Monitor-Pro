@@ -1,4 +1,4 @@
-# StockMonitor v4.2.0
+# StockMonitor v4.2.1
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -598,7 +598,7 @@ class StockMonitor(hass.Hass):
             else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
-            f"StockMonitor v4.2.0 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
+            f"StockMonitor v4.2.1 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())}, "
             f"lokale Zeit: {datetime.now().astimezone().isoformat(timespec='seconds')})."
@@ -5472,9 +5472,15 @@ class StockMonitor(hass.Hass):
         if not ticker:
             return
 
-        if ticker == "CLOSE" or (ticker == self.selected_info_ticker and not force_gemini):
+        if ticker == "CLOSE":
             self.selected_info_ticker = None
             self.selected_chart_url = ""
+            self.refresh_summary_sensor()
+            return
+
+        # Ein erneuter Klick auf dieselbe Aktie aktualisiert die Detailansicht,
+        # schließt sie aber nicht. Schließen ist nur noch explizit über CLOSE möglich.
+        if ticker == self.selected_info_ticker and not force_gemini:
             self.refresh_summary_sensor()
             return
 
@@ -7224,7 +7230,9 @@ class StockMonitor(hass.Hass):
             near_ready = bool(price <= buy_zone * 1.03 and total_score >= 65 and eff_rr >= min_rr_b)
             return {
                 "is_buy": False,
-                "is_actionable": near_ready or total_score >= 75,
+                # Ein hoher Score allein ist noch kein Signal. Erst ein echter
+                # Kauf oder die belastbare Nähe zur Kaufzone ist handlungsrelevant.
+                "is_actionable": near_ready,
                 "opp_class": "C",
                 "sell_category": None,
                 "sell_stage": 0,
@@ -7477,40 +7485,133 @@ class StockMonitor(hass.Hass):
             res += f"\n\n{self.last_risk_summary_md}"
         return res
 
+    @staticmethod
+    def _finite_number(value, default=None):
+        """Wandelt optionale Marktwerte sicher in endliche Floats um."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return number if math.isfinite(number) else default
+
+    @classmethod
+    def _fmt_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
+        number = cls._finite_number(value)
+        if number is None:
+            return fallback
+        return f"{number:.{decimals}f} €"
+
+    @classmethod
+    def _fmt_pct(cls, value, decimals: int = 1, signed: bool = True, fallback: str = "–") -> str:
+        number = cls._finite_number(value)
+        if number is None:
+            return fallback
+        sign = "+" if signed else ""
+        return f"{number:{sign}.{decimals}f}%"
+
+    @staticmethod
+    def _compact_signal_label(item: dict, holding: bool) -> str:
+        sig = item.get("signal") or {}
+        if holding and sig.get("is_buy"):
+            return "🟢 Nachkaufen"
+        if not holding and sig.get("is_buy"):
+            return "🟢 Kaufen"
+        if int(sig.get("sell_stage") or 0) == 4:
+            return "🔴 Verkaufen"
+        if sig.get("sell_category") in ("strategic", "reduce"):
+            return "🟠 Teilverkauf"
+        if sig.get("sell_category") == "review":
+            return "🔍 Prüfen"
+        if holding:
+            return "✅ Halten"
+        if sig.get("watch_status") == "ready":
+            return "🎯 Kaufbereit"
+        if sig.get("status_level") in ("Gesperrt", "Prüfung"):
+            return "⛔ Gesperrt"
+        return "👀 Beobachten"
+
+    @staticmethod
+    def _has_actionable_signal(item: dict) -> bool:
+        """Nur echte Kauf-/Verkaufs-/Prüfsignale, nicht bloß hohe Scores."""
+        sig = item.get("signal") or {}
+        if sig.get("is_buy"):
+            return True
+        if int(sig.get("sell_stage") or 0) > 0:
+            return True
+        return sig.get("sell_category") in ("strategic", "reduce", "review")
+
+    @staticmethod
+    def _action_priority(item: dict) -> tuple[int, int]:
+        """Kleinere Werte sind dringlicher: Verkauf, Prüfung, Teilverkauf, Kauf."""
+        sig = item.get("signal") or {}
+        sell_stage = int(sig.get("sell_stage") or 0)
+        category = sig.get("sell_category")
+        if sell_stage == 4:
+            return 0, 0
+        if category == "review":
+            return 1, 0
+        if category in ("strategic", "reduce"):
+            return 2, -sell_stage
+        if sig.get("is_buy"):
+            return 3, 0
+        return 9, 0
+
+    def _display_stop(self, item: dict):
+        sig = item.get("signal") or {}
+        stop = self._finite_number(item.get("active_stop_loss"))
+        if stop is None:
+            stop = self._finite_number(sig.get("active_stop_loss"))
+        if stop is not None:
+            return stop
+        price = self._finite_number(item.get("price"))
+        if price is None:
+            return None
+        try:
+            return self._finite_number(self.calculate_smart_sl(
+                self._finite_number(item.get("buy_zone"), price),
+                self._finite_number(item.get("support")),
+                self._finite_number(item.get("atr")),
+                item.get("vol_profile") or {},
+            ))
+        except (TypeError, ValueError, KeyError):
+            return None
+
     def build_tables_markdown(self, evaluated_items: dict) -> tuple[str, str]:
         show_ai = self.license_client.has_active_subscription()
         cols = "| Titel | Kurs | Position | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
         depot_rows, watch_rows = [cols, align], [cols, align]
         has_d = has_w = False
-        def compact_signal(it, holding):
-            sig = it.get("signal") or {}
-            if holding and sig.get("is_buy"): return "🟢 Nachkaufen"
-            if not holding and sig.get("is_buy"): return "🟢 Kaufen"
-            if sig.get("sell_stage") == 4: return "🔴 Verkaufen"
-            if sig.get("sell_category") in ("strategic", "reduce"): return "🟠 Teilverkauf"
-            if sig.get("sell_category") == "review": return "🔍 Prüfen"
-            if holding: return "✅ Halten"
-            if sig.get("watch_status") == "ready": return "🎯 Kaufbereit"
-            if sig.get("status_level") in ("Gesperrt", "Prüfung"): return "⛔ Gesperrt"
-            return "👀 Beobachten"
         for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             item = evaluated_items.get(ticker); buy_in = float(cfg.get("buy_in",0) or 0); shares=float(cfg.get("shares",0) or 0); holding=buy_in>0
             if not item: continue
-            if holding and self.is_depot_filter_active() and not item.get("is_actionable"): continue
-            if not holding and self.is_watchlist_filter_active() and not item.get("is_actionable"): continue
+            if holding and self.is_depot_filter_active() and not self._has_actionable_signal(item): continue
+            if not holding and self.is_watchlist_filter_active() and not self._has_actionable_signal(item): continue
             name = cfg.get("name",ticker); role=(item.get("vol_profile") or {}).get("role","Core"); day=item.get("day_chg_pct")
-            stop=item.get("active_stop_loss") or (item.get("signal") or {}).get("active_stop_loss") or self.calculate_smart_sl(item.get("buy_zone") or item["price"], item.get("support"), item.get("atr"), item.get("vol_profile"))
-            price_cell=f"**{item['price']:.2f} €**<br><small>{day:+.1f}% · Kauf 1 {item.get('buy_zone',0):.2f} € · SL {float(stop):.2f} €</small>" if day is not None else f"**{item['price']:.2f} €**<br><small>Kauf 1 {item.get('buy_zone',0):.2f} € · SL {float(stop):.2f} €</small>"
+            stop=self._display_stop(item)
+            price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(item.get("buy_zone")); stop_text=self._fmt_eur(stop)
+            day_text=self._fmt_pct(day)
+            sub_parts=[]
+            if day_text != "–": sub_parts.append(day_text)
+            sub_parts.extend((f"Kauf 1 {buy_text}", f"SL {stop_text}"))
+            price_cell=f"**{price_text}**<br><small>{' · '.join(sub_parts)}</small>"
             title=f"[**{name}**](#info-{ticker}) (`{ticker}`)<br><small>{role}</small>"
             p=item.get("pillars") or {}; sc=int(p.get("total",0)); score=f"{'🟢' if sc>=70 else ('🟡' if sc>=45 else '🔴')} **{sc}**"
-            if holding and shares>0: pos=f"{item.get('pos_value',0):.0f} €<br><small>{shares:g} Stk. · {item.get('pnl_pct',0):+.1f}%</small>"
+            if holding and shares>0:
+                pos_value_text=self._fmt_eur(item.get("pos_value"), decimals=0)
+                pnl_text=self._fmt_pct(item.get("pnl_pct"))
+                pos=f"{pos_value_text}<br><small>{shares:g} Stk. · {pnl_text}</small>"
             else:
                 sig_w = item.get('signal') or {}
                 plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (0.5 if sig_w.get('watch_status') == 'ready' else 0.0)
-                plan=self.calculate_position_plan([item.get('buy_zone')], float(stop), plan_mult, sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x), self._is_crypto_symbol(ticker))
-                q=plan.get('total_qty',0); pos=f"Kaufplan<br><small>Kauf 1 {item.get('buy_zone',0):.2f} € · {q:g} Stk.</small>"
-            sig_label=compact_signal(item,holding)
+                buy_zone=self._finite_number(item.get('buy_zone'))
+                if buy_zone is not None and stop is not None:
+                    plan=self.calculate_position_plan([buy_zone], stop, plan_mult, sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x), self._is_crypto_symbol(ticker))
+                    q=self._finite_number(plan.get('total_qty'), 0.0)
+                else:
+                    q=0.0
+                pos=f"Kaufplan<br><small>Kauf 1 {buy_text} · {q:g} Stk.</small>"
+            sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
             if show_ai:
                 verdict=self.gemini_verdict_cache.get(ticker,"–"); rules=(item.get("signal") or {}).get("is_buy")
@@ -7527,22 +7628,45 @@ class StockMonitor(hass.Hass):
             it=evaluated_items.get(ticker)
             if not it: continue
             holding=float(cfg.get("buy_in",0) or 0)>0; sig=it.get("signal") or {}
-            if holding and sig.get("is_buy"): label="🟢 Nachkaufen"
-            elif not holding and sig.get("is_buy"): label="🟢 Kaufen"
-            elif sig.get("sell_stage")==4: label="🔴 Verkaufen"
-            elif sig.get("sell_category") in ("strategic","reduce"): label="🟠 Teilverkauf"
-            elif sig.get("sell_category")=="review": label="🔍 Prüfen"
-            elif holding: label="✅ Halten"
-            elif sig.get("watch_status")=="ready": label="🎯 Kaufbereit"
-            elif sig.get("status_level") in ("Gesperrt","Prüfung"): label="⛔ Gesperrt"
-            else: label="👀 Beobachten"
+            if holding and self.is_depot_filter_active() and not self._has_actionable_signal(it): continue
+            if not holding and self.is_watchlist_filter_active() and not self._has_actionable_signal(it): continue
+            label=self._compact_signal_label(it, holding)
             p=it.get("pillars") or {}; ai=(f" · KI {self.gemini_verdict_cache.get(ticker,'–')}" if show_ai else "")
-            line1=f"### [**{cfg.get('name',ticker)}**](#info-{ticker}) · {it['price']:.2f} € · {label}"
-            line2=(f"Position {it.get('pos_value',0):.0f} € · {it.get('pnl_pct',0):+.1f}%" if holding else f"Kauf 1 {it.get('buy_zone',0):.2f} € · SL {float(it.get('active_stop_loss') or sig.get('active_stop_loss') or 0):.2f} €")
+            line1=f"### [**{cfg.get('name',ticker)}**](#info-{ticker}) · {self._fmt_eur(it.get('price'))} · {label}"
+            line2=(
+                f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · G&V {self._fmt_pct(it.get('pnl_pct'))}"
+                if holding else
+                f"Kauf 1 {self._fmt_eur(it.get('buy_zone'))} · SL {self._fmt_eur(self._display_stop(it))}"
+            )
             line3=f"Score {p.get('total',0)}{ai} · {(it.get('vol_profile') or {}).get('role','Core')}"
             line4=f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})"
             (depot if holding else watch).append("\n".join((line1,line2,line3,line4,"---")))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
+
+    def build_actionable_depot_markdown(self, evaluated_items: dict) -> str:
+        """Kompakte Cockpit-Liste mit echtem Handlungsbedarf, nach Dringlichkeit."""
+        rows = []
+        for ticker, cfg in self._get_effective_watchlist().items():
+            buy_in = self._finite_number(cfg.get("buy_in"), 0.0)
+            shares = self._finite_number(cfg.get("shares"), 0.0)
+            item = evaluated_items.get(ticker)
+            if not item or buy_in <= 0 or shares <= 0 or not self._has_actionable_signal(item):
+                continue
+            sig = item.get("signal") or {}
+            label = self._compact_signal_label(item, True)
+            position = self._fmt_eur(item.get("pos_value"), decimals=0)
+            pnl = self._fmt_pct(item.get("pnl_pct"))
+            name = cfg.get("name", ticker)
+            text = str(sig.get("text") or item.get("recommendation") or "Bitte Position prüfen.").strip()
+            block = (
+                f"### [**{name}**](#info-{ticker}) · {label}\n"
+                f"`{ticker}` · Position {position} · G&V {pnl}\n\n{text}\n\n---"
+            )
+            rows.append((self._action_priority(item), str(name).lower(), block))
+        rows.sort(key=lambda row: (row[0], row[1]))
+        if not rows:
+            return "✅ Aktuell besteht im Depot kein konkreter Handlungsbedarf."
+        return "\n\n".join(row[2] for row in rows)
 
     def _build_fifo_tax_summary_md(self) -> str:
         self._recalculate_estimated_taxes()
@@ -7584,6 +7708,7 @@ class StockMonitor(hass.Hass):
     def refresh_summary_sensor(self):
         depot_md, watchlist_md = self.build_tables_markdown(self.last_evaluated_items)
         depot_mob_md, watchlist_mob_md = self.build_mobile_markdown(self.last_evaluated_items)
+        depot_actionable_md = self.build_actionable_depot_markdown(self.last_evaluated_items)
         backtest_md = self.update_backtest_metrics(self.last_evaluated_items)
         scanner_md, scanner_core_full_md, scanner_swing_full_md = self.build_scanner_markdown()
         fifo_tax_md = self._build_fifo_tax_summary_md()
@@ -7661,6 +7786,7 @@ class StockMonitor(hass.Hass):
         content_sensors = {
             "sensor.stock_monitor_depot": ("StockMonitor Depot", "markdown", depot_md),
             "sensor.stock_monitor_depot_mobile": ("StockMonitor Depot Mobil", "markdown", depot_mob_md),
+            "sensor.stock_monitor_depot_actionable": ("StockMonitor Handlungsbedarf im Depot", "markdown", depot_actionable_md),
             "sensor.stock_monitor_watchlist": ("StockMonitor Watchlist", "markdown", watchlist_md),
             "sensor.stock_monitor_watchlist_mobile": ("StockMonitor Watchlist Mobil", "markdown", watchlist_mob_md),
             "sensor.stock_monitor_backtest": ("StockMonitor Backtest", "markdown", backtest_md),

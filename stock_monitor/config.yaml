@@ -1,5 +1,5 @@
 name: "StockMonitor Pro"
-version: "0.2.1"
+version: "0.2.2"
 slug: "stock_monitor"
 description: "Depot-, Watchlist-, Chancen-Scanner- und KI-Analyse für Home Assistant"
 arch:
