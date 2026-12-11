@@ -33,6 +33,8 @@ views:
                 name: Cash-Reserve
               - entity: input_number.stock_position_risk_pct
                 name: Max. Risiko pro Position
+              - entity: input_datetime.stock_briefing_time
+                name: Briefing-Uhrzeit
               - entity: input_button.stock_opportunity_scan
                 name: Marktchancen jetzt scannen
               - entity: input_button.stock_send_briefing_now
@@ -53,20 +55,6 @@ views:
             content: >-
               {{ state_attr('sensor.stock_monitor_depot_actionable', 'markdown')
                  or '*Der Handlungsbedarf wird nach dem nächsten Marktcheck aufgebaut.*' }}
-      - type: grid
-        cards:
-          - type: heading
-            heading: Risiko & Depotstruktur
-            icon: mdi:shield-chart
-          - type: markdown
-            content: >-
-              {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
-                 or '*Risikobild wird aufgebaut.*' }}
-          - type: markdown
-            content: >-
-              {% set pie = state_attr('sensor.stock_monitor_risk', 'depot_pie_url') %}
-              {% if pie %}![Depotstruktur]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}
-
   - title: Portfolio
     path: portfolio
     icon: mdi:chart-donut-variant
@@ -128,6 +116,19 @@ views:
           - type: markdown
             content: >-
               <small>CSV-Daten werden lokal im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+      - type: grid
+        cards:
+          - type: heading
+            heading: Risiko & Klumpen
+            icon: mdi:shield-chart
+          - type: markdown
+            content: >-
+              {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
+                 or '*Risikobild wird aufgebaut.*' }}
+          - type: markdown
+            content: >-
+              {% set pie = state_attr('sensor.stock_monitor_risk', 'depot_pie_url') %}
+              {% if pie %}![Depotstruktur]({{ pie }}){% else %}*Diagramm wird erzeugt …*{% endif %}
       - type: grid
         cards:
           - type: heading
@@ -244,11 +245,6 @@ views:
             card:
               type: markdown
               content: "{{ state_attr('sensor.stock_monitor_scanner_swing', 'markdown') }}"
-      - type: grid
-        cards:
-          - type: heading
-            heading: Strategie-Backtest
-            icon: mdi:chart-timeline-variant
           - type: markdown
             title: Backtest
             content: >-
@@ -273,23 +269,11 @@ views:
       - type: grid
         cards:
           - type: heading
-            heading: Übersicht
-            icon: mdi:format-list-checks
+            heading: Weiterführend
+            icon: mdi:arrow-right-circle-outline
           - type: markdown
-            title: Heute zu tun
             content: >-
-              {{ state_attr('sensor.stock_monitor_briefing_compact', 'markdown')
-                 or '*Noch kein kompaktes Briefing.*' }}
-          - type: markdown
-            title: Risiko & Stressszenario
-            content: >-
-              {{ state_attr('sensor.stock_monitor_risk', 'risk_stresstest_md')
-                 or '*Risikobild wird aufgebaut.*' }}
-          - type: markdown
-            title: Backtest
-            content: >-
-              {{ state_attr('sensor.stock_monitor_backtest', 'markdown')
-                 or '*Noch keine Backtest-Daten.*' }}
+              [Risiko & Klumpen im Depot öffnen →](./portfolio)
 
   - title: Einstellungen
     path: einstellungen
@@ -388,7 +372,12 @@ views:
 
               <details><summary><b>🤖 KI</b></summary>
 
-              Die KI liefert BUY, ADD, HOLD, WATCH, REDUCE oder SELL samt Confidence. Das Regelwerk bleibt führend; ⚡ markiert einen Widerspruch. Die Tabellen zeigen nur das gespeicherte Urteil und verbrauchen dadurch kein zusätzliches Kontingent.
+              Die KI liefert Kaufen, Aufstocken, Halten, Beobachten, Reduzieren oder Verkaufen samt Confidence. Das Regelwerk bleibt führend; ⚡ markiert nur einen echten Richtungswiderspruch zwischen Kauf/Aufstocken und Reduzieren/Verkaufen. Die Tabellen zeigen nur das gespeicherte Urteil und verbrauchen dadurch kein zusätzliches Kontingent.
+              </details>
+
+              <details><summary><b>🧩 Eigenes Dashboard anpassen</b></summary>
+
+              Das Dashboard **StockMonitor** wird vom Add-on bei jedem Update automatisch aus `stock_monitor_dashboard_modern.yaml` aktualisiert und dabei überschrieben. Eigene Karten oder Layoutänderungen daher immer in einem separaten Dashboard anlegen.
               </details>
       - type: grid
         cards:

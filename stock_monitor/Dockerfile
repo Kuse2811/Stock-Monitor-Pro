@@ -8,7 +8,6 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Europe/Berlin
 
 COPY requirements.txt /tmp/requirements.txt
-
 RUN apk add --no-cache \
         libstdc++ \
         openblas \
@@ -33,8 +32,15 @@ RUN apk add --no-cache \
     && rm -f /tmp/requirements.txt
 
 WORKDIR /app
+
+# Version wird von Home Assistant beim Build automatisch übergeben
+# (--build-arg BUILD_VERSION=<version aus config.yaml>).
+ARG BUILD_VERSION
+
 COPY ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py \
      stock_monitor_click.js csv-upload-card.js stock_monitor_dashboard_modern.yaml run.sh /app/
-RUN chmod 0755 /app/run.sh
+
+RUN echo "${BUILD_VERSION:-0.0.0}" > /app/BUILD_VERSION \
+    && chmod 0755 /app/run.sh
 
 CMD ["/app/run.sh"]

@@ -1,8 +1,7 @@
 (() => {
-  if (window.__stockClickHandlerBound) return;
-  window.__stockClickHandlerBound = true;
-
-  const STOCK_MONITOR_UI_VERSION = "4.2.2";
+  const STOCK_MONITOR_UI_VERSION = "0.2.4";
+  if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
+  window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
   let lastHandledAt = 0;
   let lastHandledKey = "";
@@ -165,13 +164,17 @@
     return key.slice(prefix.length).trim();
   }
 
-  function navigateToAnalysis() {
+  function dashboardBasePath() {
     const parts = window.location.pathname.split("/").filter(Boolean);
-    const knownViews = new Set(["cockpit", "portfolio", "analyse", "briefing", "einstellungen"]);
+    const knownViews = new Set(["cockpit", "mobil", "portfolio", "analyse", "briefing", "einstellungen"]);
     if (parts.length && knownViews.has(parts[parts.length - 1])) {
       parts.pop();
     }
-    const target = `/${parts.join("/")}/analyse`.replace(/\/+/g, "/");
+    return `/${parts.join("/")}`.replace(/\/+/g, "/");
+  }
+
+  function navigateToView(view) {
+    const target = `${dashboardBasePath()}/${String(view || "cockpit").replace(/^\/+/, "")}`.replace(/\/+/g, "/");
     if (window.location.pathname !== target) {
       history.pushState(null, "", target);
     }
@@ -180,6 +183,7 @@
   }
 
   function dispatchAction(rawKey, attempt = 0) {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return false;
     const key = String(rawKey || "").replace(/^#/, "").trim();
     if (!isSupportedKey(key)) return false;
 
@@ -213,11 +217,20 @@
       return true;
     }
 
+    if (key === "info-CLOSE") {
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: `info-CLOSE|${Date.now()}`,
+      });
+      clearHashIfMatches(key);
+      return true;
+    }
+
     if (key.startsWith("info-")) {
       const ticker = extractTicker(key, "info-");
       clearHashIfMatches(key);
       // Sofort navigieren; das Sensor-Update der Analyse folgt asynchron.
-      navigateToAnalysis();
+      navigateToView("analyse");
       hass.callService("script", "stock_watchlist_info", { ticker });
       return true;
     }
@@ -244,6 +257,7 @@
   }
 
   function onInteract(ev) {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
     const chartUrl = extractChartUrlFromPath(ev);
     if (chartUrl) {
       if (typeof ev.preventDefault === "function") ev.preventDefault();
@@ -265,6 +279,7 @@
   document.addEventListener("touchend", onInteract, { capture: true, passive: false });
 
   window.addEventListener("hashchange", () => {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
     const key = (window.location.hash || "").replace(/^#/, "").trim();
     if (isSupportedKey(key)) {
       dispatchAction(key);

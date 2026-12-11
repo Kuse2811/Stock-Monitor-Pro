@@ -1,5 +1,6 @@
 from datetime import datetime, time as dt_time, timedelta
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import sys
@@ -9,7 +10,22 @@ import types
 import urllib.error
 import urllib.request
 
-RUNTIME_VERSION = "4.2.2"
+
+def _load_build_version() -> str:
+    for path in ("/app/BUILD_VERSION", os.path.join(os.path.dirname(__file__), "BUILD_VERSION")):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                value = handle.read().strip()
+            if value:
+                return value
+        except OSError:
+            continue
+    return "0.2.4"
+
+
+RUNTIME_VERSION = _load_build_version()
+DASHBOARD_URL_PATH = "stockmonitor"
+DASHBOARD_TITLE = "StockMonitor"
 
 
 class HassRuntime:
@@ -236,14 +252,33 @@ class HassRuntime:
             return
         ws_url = "ws://supervisor/core/websocket"
 
+        async def _ws_command(ws, asyncio_mod, next_id, payload, timeout=15):
+            """Sendet einen WS-Befehl und wartet auf genau dessen Ergebnis-ID."""
+            command_id = next_id()
+            message = dict(payload)
+            message["id"] = command_id
+            await ws.send(json.dumps(message))
+            while True:
+                raw = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=timeout))
+                if raw.get("type") == "result" and raw.get("id") == command_id:
+                    return raw
+
+        def _asset_version(file_name):
+            path = os.path.join("/app", file_name)
+            try:
+                with open(path, "rb") as handle:
+                    digest = hashlib.sha256(handle.read()).hexdigest()[:12]
+                return f"{RUNTIME_VERSION}-{digest}"
+            except OSError:
+                return RUNTIME_VERSION
+
         async def _ensure_lovelace_resources(ws, asyncio_mod, next_id):
             wanted = {
-                "/local/stock_monitor_click.js": f"/local/stock_monitor_click.js?v={RUNTIME_VERSION}",
-                "/local/csv_upload_card.js": f"/local/csv_upload_card.js?v={RUNTIME_VERSION}",
+                "/local/stock_monitor_click.js": f"/local/stock_monitor_click.js?v={_asset_version('stock_monitor_click.js')}",
+                "/local/csv_upload_card.js": f"/local/csv_upload_card.js?v={_asset_version('csv-upload-card.js')}",
             }
             try:
-                await ws.send(json.dumps({"id": next_id(), "type": "lovelace/resources"}))
-                raw = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
+                raw = await _ws_command(ws, asyncio_mod, next_id, {"type": "lovelace/resources"})
                 if raw.get("type") != "result" or not raw.get("success"):
                     self.log("Lovelace-Ressourcen konnten nicht per API gelesen werden (evtl. YAML-Modus).", level="WARNING")
                     return
@@ -257,17 +292,68 @@ class HassRuntime:
                     if existing:
                         if str(existing.get("url") or "") == versioned_url and str(existing.get("type") or existing.get("res_type") or "") == "module":
                             continue
-                        payload = {"id": next_id(), "type": "lovelace/resources/update",
+                        payload = {"type": "lovelace/resources/update",
                                    "resource_id": existing.get("id"), "res_type": "module", "url": versioned_url}
                     else:
-                        payload = {"id": next_id(), "type": "lovelace/resources/create",
+                        payload = {"type": "lovelace/resources/create",
                                    "res_type": "module", "url": versioned_url}
-                    await ws.send(json.dumps(payload))
-                    result = json.loads(await asyncio_mod.wait_for(ws.recv(), timeout=10))
+                    result = await _ws_command(ws, asyncio_mod, next_id, payload)
                     if result.get("type") != "result" or not result.get("success"):
                         self.log(f"Lovelace-Ressource {base_url} konnte nicht registriert werden: {result.get('error')}", level="WARNING")
             except Exception as e:
                 self.log(f"Lovelace-Ressourcenregistrierung übersprungen: {e}", level="DEBUG")
+
+        async def _ensure_stockmonitor_dashboard(ws, asyncio_mod, next_id):
+            """Legt das Storage-Dashboard an und überschreibt dessen Konfiguration."""
+            try:
+                import yaml
+                dashboard_path = "/app/stock_monitor_dashboard_modern.yaml"
+                with open(dashboard_path, "r", encoding="utf-8") as handle:
+                    dashboard_config = yaml.safe_load(handle)
+                if not isinstance(dashboard_config, dict) or not isinstance(dashboard_config.get("views"), list):
+                    raise ValueError("Dashboard-YAML enthält keine gültige views-Liste")
+
+                listed = await _ws_command(ws, asyncio_mod, next_id, {"type": "lovelace/dashboards/list"})
+                if not listed.get("success"):
+                    raise RuntimeError(f"Dashboard-Liste abgelehnt: {listed.get('error')}")
+                dashboards = listed.get("result") or []
+                existing = next(
+                    (item for item in dashboards if isinstance(item, dict) and item.get("url_path") == DASHBOARD_URL_PATH),
+                    None,
+                )
+                common = {
+                    "url_path": DASHBOARD_URL_PATH,
+                    "title": DASHBOARD_TITLE,
+                    "icon": "mdi:chart-line",
+                    "show_in_sidebar": True,
+                    "require_admin": False,
+                }
+                if existing is None:
+                    created = await _ws_command(
+                        ws, asyncio_mod, next_id,
+                        {"type": "lovelace/dashboards/create", "mode": "storage", **common},
+                    )
+                    if not created.get("success"):
+                        raise RuntimeError(f"Dashboard konnte nicht angelegt werden: {created.get('error')}")
+                    self.log(f"Dashboard '{DASHBOARD_TITLE}' in der Seitenleiste angelegt.")
+                elif existing.get("id"):
+                    updated = await _ws_command(
+                        ws, asyncio_mod, next_id,
+                        {"type": "lovelace/dashboards/update", "dashboard_id": existing["id"], **common},
+                    )
+                    if not updated.get("success"):
+                        self.log(f"Dashboard-Metadaten konnten nicht aktualisiert werden: {updated.get('error')}", level="WARNING")
+
+                saved = await _ws_command(
+                    ws, asyncio_mod, next_id,
+                    {"type": "lovelace/config/save", "url_path": DASHBOARD_URL_PATH, "config": dashboard_config},
+                    timeout=30,
+                )
+                if not saved.get("success"):
+                    raise RuntimeError(f"Dashboard-Konfiguration konnte nicht gespeichert werden: {saved.get('error')}")
+                self.log(f"Dashboard '{DASHBOARD_TITLE}' aus stock_monitor_dashboard_modern.yaml aktualisiert.")
+            except Exception as exc:
+                self.log(f"StockMonitor-Dashboard konnte nicht automatisch aktualisiert werden: {exc}", level="ERROR")
 
         async def _ws_loop():
             while not self._stop_event.is_set():
@@ -290,6 +376,7 @@ class HassRuntime:
                             return id_counter["value"]
 
                         await _ensure_lovelace_resources(ws, asyncio, next_id)
+                        await _ensure_stockmonitor_dashboard(ws, asyncio, next_id)
 
                         sub_id = next_id()
                         await ws.send(json.dumps({"id": sub_id, "type": "subscribe_events"}))
@@ -381,7 +468,7 @@ DEFAULT_ADDON_OPTIONS = {
     "ntfy_topic": "",
     "ntfy_token": "",
     "ntfy_click_url": "",
-    "ha_notify_click_url": "",
+    "ha_notify_click_url": "homeassistant://navigate/stockmonitor/cockpit",
     "smtp_server": "smtp.gmail.com",
     "smtp_port": 587,
     "smtp_sender": "",

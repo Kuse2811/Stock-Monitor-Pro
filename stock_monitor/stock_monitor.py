@@ -1,4 +1,4 @@
-# StockMonitor v4.2.2
+# StockMonitor v0.2.4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 from email.message import EmailMessage
@@ -38,6 +39,19 @@ from broker_utils import parse_broker_float, parse_tx_datetime, stable_transacti
 
 
 class StockMonitor(hass.Hass):
+
+    BUILD_VERSION = "0.2.4"
+    DASHBOARD_URL_PATH = "stockmonitor"
+    DASHBOARD_COCKPIT_PATH = "/stockmonitor/cockpit"
+    STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
+    AI_VERDICT_DE = {
+        "HOLD": "Halten",
+        "ADD": "Aufstocken",
+        "REDUCE": "Reduzieren",
+        "WATCH": "Beobachten",
+        "BUY": "Kaufen",
+        "SELL": "Verkaufen",
+    }
 
 
     # ==========================================
@@ -306,8 +320,9 @@ class StockMonitor(hass.Hass):
         )
         self.last_license_status = self.license_client.verify_with_server(force=True)
 
-        if not self.ntfy_click_url:
-            self.ntfy_click_url = self._resolve_ntfy_click_url()
+        # ntfy_click_url ist nur die externe Basis-URL; der feste Cockpit-Pfad
+        # wird zentral ergänzt. So muss kein Dashboard-Platzhalter gepflegt werden.
+        self.ntfy_click_url = self._resolve_ntfy_click_url()
 
         # Branchen-Zuordnung
         self.sector_map = {
@@ -599,7 +614,7 @@ class StockMonitor(hass.Hass):
             else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
         )
         self.log(
-            f"StockMonitor v4.2.2 gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
+            f"StockMonitor v{self.BUILD_VERSION} gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
             f"Push-Geräte: {list(self.detected_mobile_services.keys())}, "
             f"lokale Zeit: {datetime.now().astimezone().isoformat(timespec='seconds')})."
@@ -823,11 +838,19 @@ class StockMonitor(hass.Hass):
         budget, base_tranche = self.get_budget_and_tranche()
         investable = max(0.0, budget * (1.0 - self.get_cash_reserve_pct()))
         market_factor = 0.5 if self.market_cautious else 1.0
-        tranche_cap = max(0.0, base_tranche * max(0.0, tranche_mult) * market_factor)
+        # Eine leere/0-€-Kauftranche sperrt nicht mehr versehentlich den gesamten
+        # Kaufplan. In diesem Fall ist das tatsächlich verfügbare Kapital die
+        # Obergrenze; eine gesetzte Kauftranche bleibt weiterhin ein harter Cap.
+        effective_tranche = base_tranche if base_tranche > 0 else investable
+        tranche_cap = max(0.0, effective_tranche * max(0.0, tranche_mult) * market_factor)
         cash_cap = min(investable, tranche_cap, budget * self.max_budget_share_per_buy if budget > 0 else tranche_cap)
         entry0 = entries[0]
         risk_per_unit = max(0.01, entry0 - float(stop_loss))
-        risk_budget = max(0.0, total_depot_value * self.get_position_risk_pct()) if total_depot_value > 0 else cash_cap
+        # Risiko wird auf den Depotwert berechnet, bei einem noch leeren Depot
+        # ersatzweise auf das verfügbare/investierbare Kapital – nie auf die
+        # gerade freigegebene Kauftranche.
+        risk_capital_base = max(0.0, float(total_depot_value or 0.0)) or investable
+        risk_budget = max(0.0, risk_capital_base * self.get_position_risk_pct()) if risk_capital_base > 0 else cash_cap
         risk_qty = max(0.0, risk_budget - (2.0 * self.order_fee_eur)) / risk_per_unit if risk_budget > 0 else 0.0
         cash_qty = cash_cap / entry0 if entry0 > 0 else 0.0
         total_qty = min(risk_qty, cash_qty)
@@ -854,7 +877,7 @@ class StockMonitor(hass.Hass):
             stages.append({"level": idx, "limit": entry, "qty": qty, "amount": round(qty * entry, 2)})
         total_amount = round(sum(x["amount"] for x in stages), 2)
         risk_eur = round(sum(max(0.0, x["limit"] - stop_loss) * x["qty"] for x in stages) + (2 * self.order_fee_eur), 2)
-        return {"stages": stages, "total_qty": round(sum(x["qty"] for x in stages), 4), "total_amount": total_amount, "risk_eur": risk_eur, "risk_pct": self.get_position_risk_pct() * 100.0, "investable": investable, "tranche_cap": tranche_cap}
+        return {"stages": stages, "total_qty": round(sum(x["qty"] for x in stages), 4), "total_amount": total_amount, "risk_eur": risk_eur, "risk_pct": self.get_position_risk_pct() * 100.0, "risk_capital_base": risk_capital_base, "investable": investable, "tranche_cap": tranche_cap}
 
     @staticmethod
     def ratchet_stop(previous_stop: float | None, candidate_stop: float, buy_in: float = 0.0, target_1_done: bool = False) -> float:
@@ -864,6 +887,64 @@ class StockMonitor(hass.Hass):
         if target_1_done and buy_in > 0:
             result = max(result, float(buy_in))
         return round(result, 2)
+
+    @staticmethod
+    def _cap_new_stop_below_price(candidate_stop: float, price: float) -> float:
+        """Begrenzt nur neu zu speichernde Stopps; gültige Brüche bleiben unangetastet."""
+        px = float(price)
+        if px <= 0:
+            raise ValueError("Kurs muss positiv sein")
+        # Mindestens einen Cent bzw. 0,5 % Abstand lassen. Bei Penny-Stocks wird
+        # auf einen positiven Mindestwert zurückgefallen.
+        ceiling = max(0.01, min(px - 0.01, px * 0.995))
+        return round(max(0.01, min(float(candidate_stop), ceiling)), 2)
+
+    def _update_anchored_stop_state(
+        self, state: dict, price: float, buy_in: float, support: float | None,
+        atr: float | None, vol_prof: dict, anchored_at: str | None = None,
+    ) -> tuple[float, bool, bool]:
+        """Aktualisiert den verankerten Stopp mit sauberer Legacy-Migration.
+
+        Rückgabe: (Stopp, gültig unterschritten, in diesem Lauf neu verankert).
+        Ein alter 4.2.0-Stopp ohne Gültigkeitsmetadaten wird einmalig vom
+        aktuellen Kurs neu berechnet und löst in diesem Lauf keinen Verkauf aus.
+        Ein bereits gültiger Stopp wird bei einem Kursbruch dagegen nicht
+        abgesenkt; der Bruch bleibt ein echtes Verkaufssignal.
+        """
+        px = float(price)
+        previous = self._finite_number((state or {}).get("anchored_stop"))
+        metadata_valid = bool(
+            (state or {}).get("stop_valid")
+            and (state or {}).get("stop_anchor_version") == self.STOP_ANCHOR_VERSION
+            and (state or {}).get("stop_anchored_at")
+        )
+        support_now = support if support is not None and float(support) < px else None
+
+        if previous is None or not metadata_valid:
+            candidate = self.calculate_smart_sl(px, support_now, atr, vol_prof)
+            anchored = self._cap_new_stop_below_price(candidate, px)
+            state["anchored_stop"] = anchored
+            state["stop_valid"] = True
+            state["stop_anchor_version"] = self.STOP_ANCHOR_VERSION
+            state["stop_anchored_at"] = anchored_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+            state["stop_reanchored_from_legacy"] = previous is not None
+            return anchored, False, True
+
+        # Ein gültig gespeicherter Stopp über dem aktuellen Kurs bedeutet einen
+        # realen Gap/Bruch. Er darf weder abgesenkt noch als Altdatenfehler
+        # unterdrückt werden.
+        if px <= float(previous):
+            return round(float(previous), 2), True, False
+
+        candidate = self.calculate_smart_sl(px, support_now, atr, vol_prof)
+        candidate = self._cap_new_stop_below_price(candidate, px)
+        anchored = self.ratchet_stop(previous, candidate, buy_in, bool(state.get("sell_1")))
+        # In diesem Zweig liegt previous bereits unter px; dennoch defensiv nur
+        # einen neuen Wert unter dem Kurs speichern.
+        anchored = self._cap_new_stop_below_price(anchored, px)
+        if abs(anchored - float(previous)) >= 0.01:
+            state["anchored_stop"] = anchored
+        return anchored, False, False
 
     def calculate_core_crv(self, entry_price: float, zones: dict, stop_loss: float) -> float:
         target = (float(zones.get("sell_1") or entry_price) + float(zones.get("sell_2") or entry_price)) / 2.0
@@ -1927,14 +2008,14 @@ class StockMonitor(hass.Hass):
         try:
             verdict = str(parsed.get("verdict", "WATCH")).upper().strip()
             v_icons = {
-                "BUY": "🟢 BUY (Neueinstieg prüfen)",
-                "ADD": "🟢 ADD (Nachkauf prüfen)",
-                "HOLD": "✅ HOLD (Position halten)",
-                "WATCH": "👀 WATCH (Beobachten / Prüfen)",
-                "REDUCE": "🟠 REDUCE (Teilreduzierung prüfen)",
-                "SELL": "🚨 SELL (Vollständiger Verkauf empfohlen)",
+                "BUY": "🟢 Kaufen (Neueinstieg prüfen)",
+                "ADD": "🟢 Aufstocken (Nachkauf prüfen)",
+                "HOLD": "✅ Halten (Position halten)",
+                "WATCH": "👀 Beobachten (Beobachten / Prüfen)",
+                "REDUCE": "🟠 Reduzieren (Teilreduzierung prüfen)",
+                "SELL": "🚨 Verkaufen (vollständiger Verkauf empfohlen)",
             }
-            v_badge = v_icons.get(verdict, verdict)
+            v_badge = v_icons.get(verdict, self._localize_ai_verdict(verdict))
 
             raw_conf = str(parsed.get("confidence", "Mittel")).strip()
             conf_reason = str(parsed.get("confidence_reason", "")).strip()
@@ -1957,8 +2038,6 @@ class StockMonitor(hass.Hass):
                 conf_reason = f"{conf_reason} – {extra_note}" if conf_reason else extra_note
 
             headline_act = str(parsed.get("headline_action", "")).strip()
-            headline_line = f"**{verdict}** – *{headline_act}*\n" if headline_act else f"**{verdict}**\n"
-
             md_lines = [
                 f"**Unabhängiges Urteil:** **{v_badge}** · **Confidence:** `{final_conf}`",
                 f"**Kurz gesagt:** {parsed.get('summary', headline_act or parsed.get('final_action', '-'))}",
@@ -2187,7 +2266,15 @@ class StockMonitor(hass.Hass):
         # Unaufgelöste Platzhalter niemals an ntfy übertragen.
         if not explicit or "<" in explicit or ">" in explicit:
             return ""
-        return explicit if explicit.startswith(("http://", "https://")) else ""
+        try:
+            parsed = urllib.parse.urlsplit(explicit)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                return ""
+            # Der Nutzer gibt nur die externe Basis-URL an. Vorhandene alte
+            # Dashboard-Pfade werden absichtlich durch das verwaltete Cockpit ersetzt.
+            return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, self.DASHBOARD_COCKPIT_PATH, "", ""))
+        except ValueError:
+            return ""
 
     def _get_ha_notify_click_url(self) -> str:
         raw_args = getattr(self, "args", {}) or {}
@@ -2197,7 +2284,7 @@ class StockMonitor(hass.Hass):
             or ""
         ).strip()
         if not url or "<" in url or ">" in url:
-            return ""
+            return f"homeassistant://navigate{self.DASHBOARD_COCKPIT_PATH}"
         return url
 
     def _build_mobile_push_data(self, extra_data: dict | None = None) -> dict:
@@ -2333,6 +2420,10 @@ class StockMonitor(hass.Hass):
             "peak_price": None,
             "tsl_floor": None,
             "anchored_stop": None,
+            "stop_valid": False,
+            "stop_anchor_version": None,
+            "stop_anchored_at": None,
+            "stop_reanchored_from_legacy": False,
             "position_started_at": None,
             "initial_shares": None,
             "fixed_role": None,
@@ -5346,7 +5437,11 @@ class StockMonitor(hass.Hass):
                 if not is_existing:
                     self.alert_state[ticker] = self._default_ticker_state()
                 else:
-                    for k in ("peak_price", "tsl_floor", "anchored_stop", "position_started_at", "entry_thesis"):
+                    for k in (
+                        "peak_price", "tsl_floor", "anchored_stop", "stop_valid",
+                        "stop_anchor_version", "stop_anchored_at", "stop_reanchored_from_legacy",
+                        "position_started_at", "entry_thesis",
+                    ):
                         if old_state.get(k) is not None:
                             self.alert_state[ticker][k] = old_state[k]
                 self.alert_state[ticker]["fixed_role"] = chosen_role
@@ -5357,6 +5452,10 @@ class StockMonitor(hass.Hass):
                     self.alert_state[ticker]["initial_shares"] = None
                     self.alert_state[ticker]["tsl_floor"] = None
                     self.alert_state[ticker]["anchored_stop"] = None
+                    self.alert_state[ticker]["stop_valid"] = False
+                    self.alert_state[ticker]["stop_anchor_version"] = None
+                    self.alert_state[ticker]["stop_anchored_at"] = None
+                    self.alert_state[ticker]["stop_reanchored_from_legacy"] = False
                     self.alert_state[ticker]["position_started_at"] = None
                     self.alert_state[ticker]["entry_thesis"] = None
 
@@ -5988,7 +6087,8 @@ class StockMonitor(hass.Hass):
         role = vol_prof.get("role", "Core")
         is_holding = buy_in > 0 and shares > 0
         stop = float(sig.get("active_stop_loss") or trailing_stop_price or self.calculate_smart_sl(zones.get("buy_1") or price, support if support and support < (zones.get("buy_1") or price) else None, atr, vol_prof))
-        ai_verdict = self.gemini_verdict_cache.get(ticker, "") if self.license_client.has_active_subscription() else ""
+        ai_verdict_raw = self.gemini_verdict_cache.get(ticker, "") if self.license_client.has_active_subscription() else ""
+        ai_verdict = self._localize_ai_verdict(ai_verdict_raw, "")
         signal = "🟢 Nachkaufen" if (is_holding and sig.get("is_buy")) else ("🟢 Kaufen" if sig.get("is_buy") else ("🔴 Verkaufen" if sig.get("sell_stage") == 4 else ("🟠 Teilverkauf" if sig.get("sell_category") in ("strategic", "reduce") else ("🔍 Prüfen" if sig.get("sell_category") == "review" else ("✅ Halten" if is_holding else ("🎯 Kaufbereit" if sig.get("watch_status") == "ready" else ("⛔ Gesperrt" if sig.get("status_level") in ("Gesperrt", "Prüfung") else "👀 Beobachten")))))))
         score_icon = "🟢" if pillars["total"] >= 70 else ("🟡" if pillars["total"] >= 45 else "🔴")
         head = f"## {signal} · {name} (`{ticker}`)"
@@ -7364,7 +7464,7 @@ class StockMonitor(hass.Hass):
                 "zone_level": 0, "score": 0, "tranche_mult": 0, "weight_label": "",
                 "text": (
                     f"🔴 Verkaufen – {sl_std} – Verkauf von {sell_all_str} bei ca. {price:.2f} €{eur_part} – "
-                    f"Grund: Trailing-Stopp ({trailing_stop_price:.2f} €) unterschritten{overweight_hint}"
+                    f"Grund: gültiger aktiver Stopp ({trailing_stop_price:.2f} €) unterschritten{overweight_hint}"
                 ),
             }
 
@@ -7576,6 +7676,26 @@ class StockMonitor(hass.Hass):
         sign = "+" if signed else ""
         return f"{number:{sign}.{decimals}f}%"
 
+    @classmethod
+    def _localize_ai_verdict(cls, verdict: str | None, fallback: str = "–") -> str:
+        raw = str(verdict or "").strip().upper()
+        return cls.AI_VERDICT_DE.get(raw, raw or fallback)
+
+    @staticmethod
+    def _ai_rule_conflict(verdict: str | None, signal: dict | None) -> bool:
+        """⚡ nur bei entgegengesetzten Kauf- und Verkaufsrichtungen."""
+        raw = str(verdict or "").strip().upper()
+        sig = signal or {}
+        rule_buy = bool(sig.get("is_buy"))
+        rule_sell = bool(
+            int(sig.get("sell_stage") or 0) > 0
+            or sig.get("sell_category") in ("strategic", "reduce")
+        )
+        return bool(
+            (rule_buy and raw in ("SELL", "REDUCE"))
+            or (rule_sell and raw in ("BUY", "ADD"))
+        )
+
     @staticmethod
     def _compact_signal_label(item: dict, holding: bool) -> str:
         sig = item.get("signal") or {}
@@ -7624,6 +7744,8 @@ class StockMonitor(hass.Hass):
         return 9, 0
 
     def _display_stop(self, item: dict):
+        if item.get("is_etf") or (item.get("vol_profile") or {}).get("role") == "ETF":
+            return None
         sig = item.get("signal") or {}
         stop = self._finite_number(item.get("active_stop_loss"))
         if stop is None:
@@ -7663,7 +7785,8 @@ class StockMonitor(hass.Hass):
             sub_parts.extend((f"Kauf 1 {buy_text}", f"SL {stop_text}"))
             price_cell=f"**{price_text}**<br><small>{' · '.join(sub_parts)}</small>"
             title=f"[**{name}**](#info-{ticker}) (`{ticker}`)<br><small>{role}</small>"
-            p=item.get("pillars") or {}; sc=int(p.get("total",0)); score=f"{'🟢' if sc>=70 else ('🟡' if sc>=45 else '🔴')} **{sc}**"
+            is_etf = bool(item.get("is_etf") or role == "ETF")
+            p=item.get("pillars") or {}; sc=int(p.get("total",0)); score=("–" if is_etf else f"{'🟢' if sc>=70 else ('🟡' if sc>=45 else '🔴')} **{sc}**")
             if holding and shares>0:
                 pos_value_text=self._fmt_eur(item.get("pos_value"), decimals=0)
                 pnl_text=self._fmt_pct(item.get("pnl_pct"))
@@ -7681,9 +7804,9 @@ class StockMonitor(hass.Hass):
             sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
             if show_ai:
-                verdict=self.gemini_verdict_cache.get(ticker,"–"); rules=(item.get("signal") or {}).get("is_buy")
-                disagree=(verdict in ("SELL","REDUCE","WATCH") and rules) or (verdict in ("BUY","ADD") and not rules)
-                ai_cell=f" {verdict}{' ⚡' if disagree else ''} |"
+                verdict=self.gemini_verdict_cache.get(ticker,"–")
+                disagree=self._ai_rule_conflict(verdict, item.get("signal"))
+                ai_cell=f" {self._localize_ai_verdict(verdict)}{' ⚡' if disagree else ''} |"
             row=f"| {title} | {price_cell} | {pos} | {score} | **{sig_label}** |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         return ("\n".join(depot_rows) if has_d else "Aktuell keine Depot-Positionen."), ("\n".join(watch_rows) if has_w else "Aktuell keine Watchlist-Titel.")
@@ -7698,14 +7821,16 @@ class StockMonitor(hass.Hass):
             if holding and self.is_depot_filter_active() and not self._has_actionable_signal(it): continue
             if not holding and self.is_watchlist_filter_active() and not self._has_actionable_signal(it): continue
             label=self._compact_signal_label(it, holding)
-            p=it.get("pillars") or {}; ai=(f" · KI {self.gemini_verdict_cache.get(ticker,'–')}" if show_ai else "")
+            role=(it.get('vol_profile') or {}).get('role','Core'); is_etf=bool(it.get('is_etf') or role == 'ETF')
+            p=it.get("pillars") or {}; ai=(f" · KI {self._localize_ai_verdict(self.gemini_verdict_cache.get(ticker,'–'))}" if show_ai and not is_etf else "")
             line1=f"### [**{cfg.get('name',ticker)}**](#info-{ticker}) · {self._fmt_eur(it.get('price'))} · {label}"
             line2=(
                 f"Position {self._fmt_eur(it.get('pos_value'), decimals=0)} · G&V {self._fmt_pct(it.get('pnl_pct'))}"
                 if holding else
                 f"Kauf 1 {self._fmt_eur(it.get('buy_zone'))} · SL {self._fmt_eur(self._display_stop(it))}"
             )
-            line3=f"Score {p.get('total',0)}{ai} · {(it.get('vol_profile') or {}).get('role','Core')}"
+            score_mobile="–" if is_etf else str(p.get('total',0))
+            line3=f"Score {score_mobile}{ai} · {role}"
             line4=f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})"
             (depot if holding else watch).append("\n".join((line1,line2,line3,line4,"---")))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
@@ -8092,22 +8217,32 @@ class StockMonitor(hass.Hass):
                 trailing_stop_price = None
                 trailing_triggered = False
                 anchored_stop = None
+                anchored_stop_triggered = False
+                stop_reanchored = False
                 position_age_days = 0
                 if buy_in > 0 and shares > 0:
                     if not t_state.get("position_started_at"):
                         t_state["position_started_at"] = datetime.now().strftime("%Y-%m-%d")
                         state_changed = True
                     position_age_days = self._trading_days_since(t_state.get("position_started_at"))
-                    prev_anchored = t_state.get("anchored_stop")
-                    if prev_anchored is None:
-                        support_at_entry = support if support is not None and support < buy_in else None
-                        candidate_stop = self.calculate_smart_sl(buy_in, support_at_entry, atr, vol_prof)
-                    else:
-                        candidate_stop = self.calculate_smart_sl(price, support, atr, vol_prof)
-                    anchored_stop = self.ratchet_stop(prev_anchored, candidate_stop, buy_in, bool(t_state.get("sell_1")))
-                    if prev_anchored is None or abs(anchored_stop - float(prev_anchored)) >= 0.01:
-                        t_state["anchored_stop"] = anchored_stop
+                    prev_anchored = self._finite_number(t_state.get("anchored_stop"))
+                    prev_anchor_meta = (
+                        t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
+                        t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
+                    )
+                    anchored_stop, anchored_stop_triggered, stop_reanchored = self._update_anchored_stop_state(
+                        t_state, price, buy_in, support, atr, vol_prof
+                    )
+                    cur_anchor_meta = (
+                        t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
+                        t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
+                    )
+                    if stop_reanchored or prev_anchored != anchored_stop or prev_anchor_meta != cur_anchor_meta:
                         state_changed = True
+                    if stop_reanchored:
+                        self.log(
+                            f"Stopp für {ticker} einmalig vom aktuellen Kurs {price:.2f} € neu verankert: {anchored_stop:.2f} €"
+                        )
                     peak = t_state.get("peak_price")
                     if peak is None or price > float(peak):
                         peak = round(price, 2)
@@ -8131,9 +8266,12 @@ class StockMonitor(hass.Hass):
                             t_state["tsl_floor"] = new_floor
                             state_changed = True
                         trailing_stop_price = new_floor
-                active_stop_loss = max([x for x in (anchored_stop, trailing_stop_price, (buy_in if t_state.get("sell_1") else None)) if x is not None], default=None)
+                target_1_floor = buy_in if t_state.get("sell_1") else None
+                active_stop_loss = max([x for x in (anchored_stop, trailing_stop_price, target_1_floor) if x is not None], default=None)
+                valid_trailing_break = bool(trailing_stop_price is not None and price <= trailing_stop_price)
+                valid_target_floor_break = bool(target_1_floor is not None and price <= target_1_floor)
                 trailing_stop_price = active_stop_loss
-                trailing_triggered = bool(active_stop_loss is not None and price <= active_stop_loss)
+                trailing_triggered = bool(anchored_stop_triggered or valid_trailing_break or valid_target_floor_break)
 
                 entry_for_crv = zones["buy_1"] if buy_in <= 0 else price
                 if vol_prof.get("role") == "Swing":
@@ -8189,7 +8327,7 @@ class StockMonitor(hass.Hass):
                     elif s_stage == 4 and not t_state.get("trailing_stop"):
                         t_state["trailing_stop"] = True
                         state_changed = True
-                        self.send_ha_push(f"Trailing-Stopp: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                        self.send_ha_push(f"Stopp ausgelöst: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
 
                 if sig.get("is_buy"):
                     z_lvl = int(sig.get("zone_level") or 1)
