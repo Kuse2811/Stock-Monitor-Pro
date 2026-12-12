@@ -49,7 +49,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.3.3"
+    BUILD_VERSION = "0.3.4"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -8307,7 +8307,17 @@ class StockMonitor(hass.Hass):
             # Explizite Schriftgröße und enge Zeilenabstände statt <small>:
             # Die Companion-App skaliert <small> in Markdown-Karten je nach Theme
             # nahezu auf die normale Kartenschrift hoch.
-            line1=f"[**{cfg.get('name',ticker)}**](#info-{ticker}) · {label} · Score {score_mobile}"
+            # Innerhalb eines HTML-Blocks rendert die Home-Assistant-Markdown-Karte
+            # eingebettete Markdown-Links nicht zuverlässig. Besonders ab dem
+            # zweiten Titel wurden dadurch die Markdown-Zeichen sichtbar und die
+            # Kartenzeilen liefen zusammen. Der komplette Titelblock verwendet
+            # deshalb ausschließlich HTML.
+            name_html=html_lib.escape(str(cfg.get('name',ticker)))
+            ticker_attr=html_lib.escape(str(ticker), quote=True)
+            line1_html=(
+                f'<a href="#info-{ticker_attr}"><strong>{name_html}</strong></a>'
+                f" · {html_lib.escape(str(label))} · Score {html_lib.escape(str(score_mobile))}"
+            )
             day_text=self._fmt_pct(it.get('day_chg_pct'))
             line2=f"Kurs {self._fmt_eur(it.get('price'))}" + (f" · heute {day_text}" if day_text != "–" else "")
             stop=self._display_stop(it)
@@ -8339,10 +8349,20 @@ class StockMonitor(hass.Hass):
             if show_ai and not is_etf:
                 verdict, _, _=self._ai_cache_values(ticker, disk_cache)
                 detail_lines.append(f"KI: {self._format_ai_verdict(verdict)}{self._ai_age_suffix(ticker, disk_cache)}")
-            detail_lines.append(f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})")
-            mobile_style = "font-size:0.80rem;line-height:1.22;display:block;margin:0 0 2px 0"
-            lines = [f'<span style="{mobile_style}">{line1}</span>']
-            lines.extend(f'<span style="{mobile_style}">{line}</span>' for line in detail_lines)
+            mobile_style = "font-size:0.80rem;line-height:1.22;margin:0 0 6px 0"
+            line_style = "display:block;margin:0 0 2px 0"
+            action_html=(
+                f'<a href="#edit-{ticker_attr}">✏️ Bearbeiten</a> · '
+                f'<a href="#remove-{ticker_attr}">🗑️ Löschen</a>'
+            )
+            lines = [f'<div class="stock-monitor-mobile-item" style="{mobile_style}">']
+            lines.append(f'<div style="{line_style}">{line1_html}</div>')
+            lines.extend(
+                f'<div style="{line_style}">{html_lib.escape(str(line))}</div>'
+                for line in detail_lines
+            )
+            lines.append(f'<div style="{line_style}">{action_html}</div>')
+            lines.append('</div>')
             lines.append('<hr style="margin:6px 0;border:0;border-top:1px solid var(--divider-color)">')
             (depot if holding else watch).append("\n".join(lines))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
