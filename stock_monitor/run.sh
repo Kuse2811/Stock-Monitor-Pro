@@ -47,7 +47,7 @@ if os.path.exists("/data/options.json"):
         opts = json.load(f) or {}
 
 # ---------------------------------------------------------------------------
-# Startwerte für neue Helfer (ab 4.2.0). "initial:" wird NUR gesetzt, solange
+# Startwerte für neue Helfer. "initial:" wird NUR gesetzt, solange
 # der Helfer in Home Assistant noch nicht existiert (Erstinstallation).
 # Danach stellt HA die vom Nutzer eingestellten Werte selbst wieder her.
 # ---------------------------------------------------------------------------
@@ -62,6 +62,7 @@ HELPER_DEFAULTS = {
     "input_boolean.stock_chart_show_buy_in": "true",
     "input_boolean.stock_chart_show_volume": "true",
     "input_boolean.stock_chart_show_rsi": "true",
+    "input_boolean.stock_show_fifo": "true",
 }
 
 def _entity_exists(entity_id):
@@ -221,6 +222,9 @@ input_boolean:
     name: Nur Depot-Titel mit Signal
   stock_only_actionable:
     name: Nur Watchlist-Titel mit Signal
+  stock_show_fifo:
+    name: FIFO & Steuern anzeigen
+    icon: mdi:receipt-text-check__INIT_FIFO__
   stock_show_briefing:
     name: Morgen-Briefing einblenden
   stock_show_scanner_core_rank:
@@ -372,6 +376,7 @@ for placeholder, ent_id in (
     ("__INIT_BUYIN__", "input_boolean.stock_chart_show_buy_in"),
     ("__INIT_VOLUME__", "input_boolean.stock_chart_show_volume"),
     ("__INIT_RSI__", "input_boolean.stock_chart_show_rsi"),
+    ("__INIT_FIFO__", "input_boolean.stock_show_fifo"),
 ):
     entities_yaml = entities_yaml.replace(placeholder, init[ent_id])
 
