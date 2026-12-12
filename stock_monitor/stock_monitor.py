@@ -1,4 +1,4 @@
-# StockMonitor v0.3.0
+# StockMonitor v0.3.1
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -49,7 +49,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.3.0"
+    BUILD_VERSION = "0.3.1"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -1789,7 +1789,7 @@ class StockMonitor(hass.Hass):
                     other_series[t] = s
 
             if other_series:
-                df_c = pd.DataFrame({ticker: self.hist_returns_cache[ticker], **other_series}).dropna()
+                df_c = self._aligned_returns_frame({ticker: self.hist_returns_cache[ticker], **other_series})
                 if len(df_c) >= 20:
                     corrs = df_c.corr()[ticker].drop(ticker, errors="ignore")
                     if len(corrs) > 0:
@@ -3497,6 +3497,37 @@ class StockMonitor(hass.Hass):
             sub_parts.append(f"Gemini-BUY-Treffer: {round(g_wins / len(gemini_confirmed_30d) * 100)}%")
         return " · ".join(sub_parts)
 
+    @staticmethod
+    def _normalize_daily_series(series):
+        """Vereinheitlicht Zeitreihen auf naive Tagesdaten (lokales Börsendatum).
+
+        Yahoo liefert Indizes je nach Börse mit oder ohne Zeitzone. Beim
+        Zusammenführen mehrerer Titel bricht pandas sonst mit
+        „Cannot compare tz-naive and tz-aware timestamps“ ab.
+        """
+        if series is None or len(series) == 0:
+            return series
+        s = series.copy()
+        idx = list(s.index)
+        out = []
+        for ts in idx:
+            t = pd.Timestamp(ts)
+            if t.tzinfo is not None:
+                t = t.tz_localize(None)  # Wandzeit der Börse behalten
+            out.append(t.normalize())
+        s.index = pd.DatetimeIndex(out)
+        s = s[~s.index.duplicated(keep="last")]
+        return s.sort_index()
+
+    def _aligned_returns_frame(self, series_map: dict):
+        clean = {}
+        for t, ser in (series_map or {}).items():
+            try:
+                clean[t] = self._normalize_daily_series(ser)
+            except Exception as e:
+                self.log(f"Renditereihe für {t} nicht verwendbar ({e}) – aus Risiko-Berechnung ausgelassen.", level="DEBUG")
+        return pd.DataFrame(clean).dropna() if clean else pd.DataFrame()
+
     def compute_covariance_portfolio_metrics(self, evaluated_items: dict, total_depot_value: float) -> dict:
         if total_depot_value <= 0:
             return {}
@@ -3524,7 +3555,7 @@ class StockMonitor(hass.Hass):
         corr_30 = corr_90 = ann_vol_pct = var_20d_eur = None
 
         if len(depot_series) >= 2 and covered_weight >= 0.50:
-            df_ret = pd.DataFrame(depot_series).dropna()
+            df_ret = self._aligned_returns_frame(depot_series)
             if len(df_ret) >= 20:
                 w_vec = np.array([weights[c] for c in df_ret.columns], dtype=float)
                 w_vec = w_vec / w_vec.sum()
@@ -7043,7 +7074,8 @@ class StockMonitor(hass.Hass):
                 closes = hist["Close"].dropna().copy()
                 if len(closes) > 0:
                     last_idx = closes.index[-1]
-                    idx_tz = getattr(last_idx, "tzinfo", None) or timezone.utc
+                    index_tz = getattr(last_idx, "tzinfo", None)
+                    idx_tz = index_tz or timezone.utc
                     exchange_today = datetime.now(idx_tz).date()
                     last_bar_date = last_idx.date() if hasattr(last_idx, "date") else None
                     if last_bar_date == exchange_today:
@@ -7054,10 +7086,14 @@ class StockMonitor(hass.Hass):
                         # Vorbörse, Wochenende oder Feiertag: gestrige Tageskerze
                         # bewahren und den Live-Kurs als neue Beobachtung ergänzen.
                         prev_close = float(closes.iloc[-1])
+                        # Zeitstempel im selben Zeitzonen-Typ wie der Index anhängen;
+                        # sonst entsteht ein gemischter (naiv/aware) Index.
                         live_idx = pd.Timestamp(datetime.now(idx_tz))
+                        if index_tz is None:
+                            live_idx = live_idx.tz_localize(None)
                         closes.loc[live_idx] = last_price
                     if len(closes) >= 30 and not lightweight:
-                        self.hist_returns_cache[symbol] = closes.pct_change().dropna().tail(90)
+                        self.hist_returns_cache[symbol] = self._normalize_daily_series(closes.pct_change().dropna()).tail(90)
                     rsi, prev_rsi = self.calculate_rsi_pair(closes)
                     sma50 = self.calculate_sma(closes, self.sma_fast)
                     sma200 = self.calculate_sma(closes, self.sma_slow)
