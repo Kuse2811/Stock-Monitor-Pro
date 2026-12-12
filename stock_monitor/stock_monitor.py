@@ -1,4 +1,4 @@
-# StockMonitor v0.3.1
+# StockMonitor v0.3.3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -49,7 +49,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.3.1"
+    BUILD_VERSION = "0.3.3"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -2507,8 +2507,10 @@ class StockMonitor(hass.Hass):
             stock_map.update({str(k): float(v or 0.0) for k, v in yr_map.items()})
         total_realized = 0.0
         total_est_tax = 0.0
+        estimated_taxes_by_year = {}
         years = set(stock_map) | set(crypto_short_map) | set(crypto_free_map) | set(etf_map)
         for yr in years:
+            year_tax = 0.0
             stock_pnl = float(stock_map.get(yr, 0.0) or 0.0)
             crypto_short_pnl = float(crypto_short_map.get(yr, 0.0) or 0.0)
             crypto_free_pnl = float(crypto_free_map.get(yr, 0.0) or 0.0)
@@ -2519,13 +2521,16 @@ class StockMonitor(hass.Hass):
             etf_taxable = etf_pnl * (1.0 - self.etf_partial_exemption)
             capital_base = max(0.0, stock_pnl) + etf_taxable
             capital_taxable = max(0.0, capital_base - self.tax_allowance_eur)
-            total_est_tax += round(capital_taxable * self.tax_rate, 2)
+            year_tax += round(capital_taxable * self.tax_rate, 2)
             # §23 EStG: Freigrenze, nicht Freibetrag. Wird sie überschritten,
             # ist der gesamte positive kurzfristige Krypto-Gewinn steuerpflichtig.
             if crypto_short_pnl > self.crypto_tax_free_limit_eur:
-                total_est_tax += round(crypto_short_pnl * self.crypto_personal_tax_rate, 2)
+                year_tax += round(crypto_short_pnl * self.crypto_personal_tax_rate, 2)
+            estimated_taxes_by_year[str(yr)] = round(year_tax, 2)
+            total_est_tax += year_tax
         self.trade_history["realized_pnl_eur"] = round(total_realized, 2)
         self.trade_history["taxes_eur"] = round(total_est_tax, 2)
+        self.trade_history["estimated_taxes_by_year"] = estimated_taxes_by_year
         self.trade_history["tax_estimate_notice"] = (
             "Grobe Schätzung: Aktien-Topf + ETFs (Teilfreistellung) mit Sparer-Pauschbetrag; Krypto nach §23 EStG, "
             ">1 Jahr steuerfrei, sonst persönlicher Satz und Freigrenze. Keine Steuerberatung."
@@ -6303,6 +6308,7 @@ class StockMonitor(hass.Hass):
         role = vol_prof.get("role", "Core")
         is_holding = buy_in > 0 and shares > 0
         stop = float(sig.get("active_stop_loss") or trailing_stop_price or self.calculate_smart_sl(zones.get("buy_1") or price, support if support and support < (zones.get("buy_1") or price) else None, atr, vol_prof))
+        zones = self._buy_zones_above_stop(zones, stop)
         disk_cache = self._load_gemini_disk_cache() if self.license_client.has_active_subscription() else {}
         ai_verdict_raw, ai_text, _ = self._ai_cache_values(ticker, disk_cache) if self.license_client.has_active_subscription() else ("", "", 0.0)
         signal = "🟢 Nachkaufen" if (is_holding and sig.get("is_buy")) else ("🟢 Kaufen" if sig.get("is_buy") else ("🔴 Verkaufen" if sig.get("sell_stage") == 4 else ("🟠 Teilverkauf" if sig.get("sell_category") in ("strategic", "reduce") else ("🔍 Prüfen" if sig.get("sell_category") == "review" else ("✅ Halten" if is_holding else ("🎯 Kaufbereit" if sig.get("watch_status") == "ready" else ("⛔ Gesperrt" if sig.get("status_level") in ("Gesperrt", "Prüfung") else "👀 Beobachten")))))))
@@ -8201,6 +8207,31 @@ class StockMonitor(hass.Hass):
         except (TypeError, ValueError, KeyError):
             return None
 
+    def _buy_zones_above_stop(self, zones: dict | None, stop_loss: float | None) -> dict:
+        """Blendet Kaufstufen aus, die auf Cent gerundet nicht über dem Stopp liegen.
+
+        Die gespeicherten Zonen werden nicht verändert. Insbesondere bleiben die
+        bestehende Stopp-Verankerung und STOP_ANCHOR_VERSION unangetastet.
+        """
+        visible = dict(zones or {})
+        stop = self._finite_number(stop_loss)
+        if stop is None:
+            return visible
+        stop_rounded = round(stop, 2)
+        for key in ("buy_1", "buy_2", "buy_3"):
+            value = self._finite_number(visible.get(key))
+            if value is None or round(value, 2) <= stop_rounded:
+                visible[key] = None
+        return visible
+
+    def _display_buy_zone(self, item: dict) -> float | None:
+        zones = self._buy_zones_above_stop(item.get("zones") or {}, self._display_stop(item))
+        for key in ("buy_1", "buy_2", "buy_3"):
+            value = self._finite_number(zones.get(key))
+            if value is not None:
+                return value
+        return None
+
     def build_tables_markdown(self, evaluated_items: dict) -> tuple[str, str]:
         show_ai = self.license_client.has_active_subscription()
         disk_cache = self._load_gemini_disk_cache() if show_ai else {}
@@ -8215,7 +8246,7 @@ class StockMonitor(hass.Hass):
             if not holding and self.is_watchlist_filter_active() and not self._has_watchlist_signal(item): continue
             name = cfg.get("name",ticker); role=(item.get("vol_profile") or {}).get("role","Core"); day=item.get("day_chg_pct")
             stop=self._display_stop(item)
-            price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(item.get("buy_zone")); stop_text=self._fmt_eur(stop)
+            price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(self._display_buy_zone(item)); stop_text=self._fmt_eur(stop)
             day_text=self._fmt_pct(day)
             trade_parts=[]
             if buy_text != "–": trade_parts.append(f"Kauf 1 {buy_text}")
@@ -8238,7 +8269,7 @@ class StockMonitor(hass.Hass):
             else:
                 sig_w = item.get('signal') or {}
                 plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (0.5 if sig_w.get('watch_status') == 'ready' else 0.0)
-                buy_zone=self._finite_number(item.get('buy_zone'))
+                buy_zone=self._display_buy_zone(item)
                 if buy_zone is not None and stop is not None:
                     plan=self.calculate_position_plan([buy_zone], stop, plan_mult, sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x), self._is_crypto_symbol(ticker))
                     q=self._finite_number(plan.get('total_qty'), 0.0)
@@ -8273,13 +8304,14 @@ class StockMonitor(hass.Hass):
             role=(it.get('vol_profile') or {}).get('role','Core'); is_etf=bool(it.get('is_etf') or role == 'ETF')
             p=it.get("pillars") or {}
             score_mobile="–" if is_etf else str(p.get('total',0))
-            # Auf dem Handy bleibt nur der Name hervorgehoben; Signal und Score
-            # verwenden dieselbe kompakte Schrift wie die übrigen Kartendetails.
-            line1=f"<small>[**{cfg.get('name',ticker)}**](#info-{ticker}) · {label} · Score {score_mobile}</small>"
+            # Explizite Schriftgröße und enge Zeilenabstände statt <small>:
+            # Die Companion-App skaliert <small> in Markdown-Karten je nach Theme
+            # nahezu auf die normale Kartenschrift hoch.
+            line1=f"[**{cfg.get('name',ticker)}**](#info-{ticker}) · {label} · Score {score_mobile}"
             day_text=self._fmt_pct(it.get('day_chg_pct'))
             line2=f"Kurs {self._fmt_eur(it.get('price'))}" + (f" · heute {day_text}" if day_text != "–" else "")
             stop=self._display_stop(it)
-            buy_zone=self._finite_number(it.get('buy_zone'))
+            buy_zone=self._display_buy_zone(it)
             alert_text=self._price_alert_text(ticker, cfg, it)
             if holding:
                 line3=(
@@ -8308,7 +8340,10 @@ class StockMonitor(hass.Hass):
                 verdict, _, _=self._ai_cache_values(ticker, disk_cache)
                 detail_lines.append(f"KI: {self._format_ai_verdict(verdict)}{self._ai_age_suffix(ticker, disk_cache)}")
             detail_lines.append(f"[✏️ Bearbeiten](#edit-{ticker}) · [🗑️ Löschen](#remove-{ticker})")
-            lines=[line1] + [f"<small>{line}</small>" for line in detail_lines] + ["---"]
+            mobile_style = "font-size:0.80rem;line-height:1.22;display:block;margin:0 0 2px 0"
+            lines = [f'<span style="{mobile_style}">{line1}</span>']
+            lines.extend(f'<span style="{mobile_style}">{line}</span>' for line in detail_lines)
+            lines.append('<hr style="margin:6px 0;border:0;border-top:1px solid var(--divider-color)">')
             (depot if holding else watch).append("\n".join(lines))
         return ("\n".join(depot) if depot else "Aktuell keine Depot-Positionen."), ("\n".join(watch) if watch else "Aktuell keine Watchlist-Titel.")
 
@@ -8382,7 +8417,7 @@ class StockMonitor(hass.Hass):
             if not (sig.get("is_buy") or sig.get("watch_status") == "ready"):
                 continue
             label = self._compact_signal_label(item, False)
-            buy_zone = self._finite_number(item.get("buy_zone"))
+            buy_zone = self._display_buy_zone(item)
             stop = self._display_stop(item)
             plan_line = f"Limit {self._fmt_eur(buy_zone)} · Stopp {self._fmt_eur(stop)}"
             if buy_zone is not None and stop is not None:
@@ -8452,31 +8487,92 @@ class StockMonitor(hass.Hass):
         stale = (time.time() - ok_ts) > (2 * float(interval) + 300) or ratio < 0.5
         return datetime.fromtimestamp(ok_ts).strftime("%d.%m. %H:%M"), bool(stale)
 
-    def _build_fifo_tax_summary_md(self) -> str:
+    def _build_fifo_tax_compact_md(self) -> str:
+        """Kompakte Cockpit-Zusammenfassung; Details bleiben im Portfolio."""
         self._recalculate_estimated_taxes()
         th = self.trade_history or {}
-        year = str(datetime.now().year)
-        stock_y = float((th.get("realized_stock_by_year") or {}).get(year, 0.0) or 0.0)
-        crypto_short_y = float((th.get("realized_crypto_taxable_by_year") or {}).get(year, 0.0) or 0.0)
-        crypto_free_y = float((th.get("realized_crypto_taxfree_by_year") or {}).get(year, 0.0) or 0.0)
-        etf_y = float((th.get("realized_etf_by_year") or {}).get(year, 0.0) or 0.0)
+        realized = float(th.get("realized_pnl_eur", 0.0) or 0.0)
+        taxes = float(th.get("taxes_eur", 0.0) or 0.0)
+        net = realized - taxes
+        return (
+            f"**Realisierte Gewinne/Verluste:** {self._fmt_signed_eur(realized)}  \n"
+            f"**Steuern geschätzt:** {self._fmt_eur(taxes)} · **nach Steuerschätzung:** {self._fmt_signed_eur(net)}  \n"
+            f"[Ausführliche FIFO-Übersicht im Portfolio →](./portfolio)"
+        )
+
+    def _build_fifo_tax_summary_md(self) -> str:
+        """Ausführliche, aber HA-state-sichere FIFO- und Steuerübersicht."""
+        self._recalculate_estimated_taxes()
+        th = self.trade_history or {}
         total = float(th.get("realized_pnl_eur", 0.0) or 0.0)
         fees = float(th.get("fees_eur", 0.0) or 0.0)
         taxes = float(th.get("taxes_eur", 0.0) or 0.0)
         net = total - taxes
-        return (
-            f"### 🧾 FIFO, Gebühren & Steuern\n"
-            f"| Kennzahl | Wert |\n|---|---:|\n"
-            f"| Realisierte G&V gesamt | **{total:,.2f} €** |\n"
-            f"| Gebühren gesamt | **{fees:,.2f} €** |\n"
-            f"| Geschätzte Steuern | **{taxes:,.2f} €** |\n"
-            f"| Realisiert nach Steuerschätzung | **{net:,.2f} €** |\n"
-            f"| Aktien-G&V {year} | {stock_y:,.2f} € |\n"
-            f"| ETF-G&V {year} (vor {self.etf_partial_exemption * 100:.0f} % Teilfreistellung) | {etf_y:,.2f} € |\n"
-            f"| Krypto ≤ 1 Jahr {year} | {crypto_short_y:,.2f} € |\n"
-            f"| Krypto > 1 Jahr {year} (geschätzt steuerfrei) | {crypto_free_y:,.2f} € |\n\n"
-            f"<small>⚠️ {th.get('tax_estimate_notice', 'Grobe Schätzung, keine Steuerberatung.')}</small>"
-        ).replace(",", "X").replace(".", ",").replace("X", ".")
+
+        parts = [
+            "### 🧾 FIFO, Gebühren & Steuern",
+            "| Kennzahl | Wert |",
+            "|---|---:|",
+            f"| Realisierte Gewinne/Verluste gesamt | **{self._fmt_signed_eur(total)}** |",
+            f"| Gebühren gesamt | **{self._fmt_eur(fees)}** |",
+            f"| Geschätzte Steuern | **{self._fmt_eur(taxes)}** |",
+            f"| Nach Steuerschätzung | **{self._fmt_signed_eur(net)}** |",
+        ]
+
+        stock_map = th.get("realized_stock_by_year") or {}
+        etf_map = th.get("realized_etf_by_year") or {}
+        crypto_short_map = th.get("realized_crypto_taxable_by_year") or {}
+        crypto_free_map = th.get("realized_crypto_taxfree_by_year") or {}
+        tax_map = th.get("estimated_taxes_by_year") or {}
+        years = sorted(
+            {str(y) for m in (stock_map, etf_map, crypto_short_map, crypto_free_map, tax_map) for y in m},
+            reverse=True,
+        )
+        parts += ["", "#### Jahresübersicht", "| Jahr | Aktien | ETF | Krypto ≤ 1 Jahr | Krypto > 1 Jahr | Steuer geschätzt |", "|---:|---:|---:|---:|---:|---:|"]
+        if years:
+            for year in years:
+                parts.append(
+                    f"| {year} | {self._fmt_signed_eur(stock_map.get(year, 0.0))} | "
+                    f"{self._fmt_signed_eur(etf_map.get(year, 0.0))} | "
+                    f"{self._fmt_signed_eur(crypto_short_map.get(year, 0.0))} | "
+                    f"{self._fmt_signed_eur(crypto_free_map.get(year, 0.0))} | "
+                    f"{self._fmt_eur(tax_map.get(year, 0.0))} |"
+                )
+        else:
+            parts.append("| – | Noch keine realisierten Verkäufe | – | – | – | – |")
+
+        sells = [t for t in (th.get("trades") or []) if isinstance(t, dict) and str(t.get("type") or "").upper() == "SELL"]
+        parts += ["", "#### Letzte realisierte Verkäufe (max. 25)", "| Datum | Titel | Menge | Verkauf | FIFO-Kosten | Gebühren | G&V |", "|---|---|---:|---:|---:|---:|---:|"]
+        if sells:
+            for trade in reversed(sells[-25:]):
+                qty = self._finite_number(trade.get("shares"), 0.0) or 0.0
+                price = self._finite_number(trade.get("price"), 0.0) or 0.0
+                parts.append(
+                    f"| {str(trade.get('date') or '–')[:10]} | `{trade.get('ticker') or '–'}` | "
+                    f"{self._fmt_de_number(qty, decimals=4, trim=True)} | {self._fmt_eur(qty * price)} | "
+                    f"{self._fmt_eur(trade.get('fifo_cost_eur'))} | {self._fmt_eur(trade.get('fee'))} | "
+                    f"**{self._fmt_signed_eur(trade.get('realized_pnl_eur'))}** |"
+                )
+        else:
+            parts.append("| – | Noch keine Verkäufe importiert | – | – | – | – | – |")
+
+        lot_rows = []
+        for ticker, lots in sorted((th.get("fifo_lots") or {}).items()):
+            valid_lots = [lot for lot in (lots or []) if isinstance(lot, dict) and float(lot.get("shares") or 0.0) > 0]
+            if not valid_lots:
+                continue
+            shares = sum(float(lot.get("shares") or 0.0) for lot in valid_lots)
+            cost = sum(float(lot.get("shares") or 0.0) * float(lot.get("price") or 0.0) + float(lot.get("fee") or 0.0) for lot in valid_lots)
+            lot_rows.append((ticker, len(valid_lots), shares, cost))
+        parts += ["", "#### Offene FIFO-Lots", "| Titel | Lots | Bestand | FIFO-Kostenbasis |", "|---|---:|---:|---:|"]
+        if lot_rows:
+            for ticker, lot_count, shares, cost in lot_rows:
+                parts.append(f"| `{ticker}` | {lot_count} | {self._fmt_de_number(shares, decimals=4, trim=True)} | {self._fmt_eur(cost)} |")
+        else:
+            parts.append("| – | – | Keine offenen Lots | – |")
+
+        parts += ["", f"<small>⚠️ {th.get('tax_estimate_notice', 'Grobe Schätzung, keine Steuerberatung.')}</small>"]
+        return "\n".join(parts)
 
     @staticmethod
     def _bounded_ha_text(value, max_bytes: int = 12000) -> str:
@@ -8501,6 +8597,7 @@ class StockMonitor(hass.Hass):
         backtest_md = self.update_backtest_metrics(self.last_evaluated_items)
         scanner_md, scanner_core_full_md, scanner_swing_full_md = self.build_scanner_markdown()
         fifo_tax_md = self._build_fifo_tax_summary_md()
+        fifo_tax_compact_md = self._build_fifo_tax_compact_md()
         stock_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_stock_by_year") or {}).values())
         crypto_short_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_crypto_taxable_by_year") or {}).values())
         crypto_free_total = sum(float(v or 0.0) for v in (self.trade_history.get("realized_crypto_taxfree_by_year") or {}).values())
@@ -8598,6 +8695,7 @@ class StockMonitor(hass.Hass):
             "sensor.stock_monitor_scanner_core": ("StockMonitor Core-Rangliste", "markdown", scanner_core_full_md),
             "sensor.stock_monitor_scanner_swing": ("StockMonitor Swing-Rangliste", "markdown", scanner_swing_full_md),
             "sensor.stock_monitor_fifo": ("StockMonitor FIFO", "markdown", fifo_tax_md),
+            "sensor.stock_monitor_fifo_compact": ("StockMonitor FIFO kompakt", "markdown", fifo_tax_compact_md),
             "sensor.stock_monitor_briefing": ("StockMonitor Tagesbriefing", "markdown", self.last_morning_briefing_md),
             "sensor.stock_monitor_briefing_compact": ("StockMonitor Heute zu tun", "markdown", self.last_briefing_compact_md),
             "sensor.stock_monitor_gemini_review": ("StockMonitor KI-Depotcheck", "markdown", self.last_gemini_portfolio_review),
@@ -8924,6 +9022,12 @@ class StockMonitor(hass.Hass):
                 if sig.get("swing_eval"):
                     rr_ratio = sig["swing_eval"]["eval_crv"]
                 sig["active_stop_loss"] = active_stop_loss or smart_sl
+                display_zones = self._buy_zones_above_stop(zones, sig["active_stop_loss"])
+                if sig.get("is_buy") and not any(display_zones.get(k) is not None for k in ("buy_1", "buy_2", "buy_3")):
+                    sig["is_buy"] = False
+                    sig["tranche_mult"] = 0.0
+                    sig["buy_reason"] = None
+                    sig["text"] = "Keine Kaufstufe oberhalb des aktiven Stopps – nicht aufstocken."
 
                 if sig.get("is_buy"):
                     self.log_buy_signal_for_backtest(ticker, cfg.get("name", ticker), price, pillars["total"], vol_prof.get("role", "Core"))
@@ -8974,11 +9078,14 @@ class StockMonitor(hass.Hass):
                         t_state["cross"] = "death"
                         state_changed = True
 
+                # Ein nach Ziel 1 angehobener Stopp kann zusätzliche Kaufstufen
+                # ungültig machen; deshalb unmittelbar vor allen Ausgaben erneut filtern.
+                display_zones = self._buy_zones_above_stop(zones, sig.get("active_stop_loss"))
                 action_guide = self.build_action_guide(
                     cfg.get("name", ticker), ticker, price, mdata["day_chg_pct"], mdata["fx"],
                     buy_in, shares, float(t_state.get("initial_shares") or shares), pnl_pct,
                     rsi, sma50, sma200, sma200_slope, macd_bullish, perf_30d_pct, rel_strength_30d,
-                    atr, support, zones, weight_pct, total_depot_value, trailing_stop_price,
+                    atr, support, display_zones, weight_pct, total_depot_value, trailing_stop_price,
                     trailing_triggered, rvol, days_to_earnings, fundamentals, deep_fin,
                     fair_value, pillars, sig, rr_ratio, vol_prof, t_state.get("entry_thesis")
                 )
@@ -9011,8 +9118,8 @@ class StockMonitor(hass.Hass):
                     "fair_value": fair_value,
                     "pillars": pillars,
                     "total_score": pillars["total"],
-                    "zones": zones,
-                    "buy_zone": zones["buy_1"],
+                    "zones": display_zones,
+                    "buy_zone": next((display_zones.get(k) for k in ("buy_1", "buy_2", "buy_3") if display_zones.get(k) is not None), None),
                     "sell_zone": zones["sell_1"],
                     "trailing_stop_price": trailing_stop_price,
                     "active_stop_loss": active_stop_loss or smart_sl,
