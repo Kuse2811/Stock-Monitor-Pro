@@ -6,10 +6,72 @@ import math
 import re
 
 STYLES = {
-    "Defensiv": {"risk": 1.5, "score_a": 80, "score_b": 70, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten."},
-    "Ausgewogen": {"risk": 2.0, "score_a": 75, "score_b": 65, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten."},
-    "Offensiv": {"risk": 2.5, "score_a": 70, "score_b": 60, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten."},
+    "Defensiv": {"risk": 1.5, "score_a": 75, "score_b": 65, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten."},
+    "Ausgewogen": {"risk": 2.0, "score_a": 70, "score_b": 60, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten."},
+    "Offensiv": {"risk": 2.5, "score_a": 65, "score_b": 55, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten."},
 }
+
+def normalize_investment_style(value: str) -> str:
+    """Normalisiert ältere HA-Auswahlwerte mit Prozentzusatz auf Stilnamen."""
+    raw = str(value or "").strip()
+    if raw in STYLES:
+        return raw
+    for name in STYLES:
+        old_risk = {"Defensiv": r"1[,.]5", "Ausgewogen": r"2(?:[,.]0)?", "Offensiv": r"2[,.]5"}[name]
+        if re.fullmatch(rf"{re.escape(name)}\s*\(\s*{old_risk}\s*%\s*\)", raw, re.IGNORECASE):
+            return name
+    return "Ausgewogen"
+
+def realized_tax_breakdown(history: dict, year: str) -> dict:
+    """Brutto-Gewinn/Verlust nur aus eindeutig kategorisierten FIFO-Verkäufen.
+
+    Alte Transaktionen oder nur vorhandene Jahressummen erlauben keine
+    zuverlässige Aufteilung in positive und negative Buchungen.
+    """
+    year = str(year)
+    ledger = history or {}
+    keys = {
+        "Aktien": ("realized_stock_by_year",),
+        "ETFs": ("realized_etf_by_year",),
+        "Krypto": ("realized_crypto_taxable_by_year", "realized_crypto_taxfree_by_year"),
+    }
+    out = {}
+    for label, sources in keys.items():
+        net = round(sum(float((ledger.get(k) or {}).get(year) or 0) for k in sources), 2)
+        out[label] = {"net": net, "gain": None, "loss": None}
+        def sale_year(entry):
+            raw = str(entry.get("date") or "")
+            if len(raw) >= 4 and raw[:4].isdigit():
+                return raw[:4]
+            if len(raw) >= 10 and raw[6:10].isdigit():
+                return raw[6:10]  # 16.12.2026
+            return ""
+        records = [t for t in (ledger.get("trades") or []) if isinstance(t, dict)
+                   and t.get("type") == "SELL" and sale_year(t) == year]
+        # Falls eine Buchung des Jahres noch keine eindeutige Kategorie hat,
+        # werden keinerlei Gewinne oder Verluste hinzuerfunden.
+        if any(t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
+               not isinstance(t.get("realized_pnl_eur"), (int, float)) for t in records):
+            continue
+        asset_type = {"Aktien": "stock", "ETFs": "etf", "Krypto": "crypto"}[label]
+        own = [t for t in records if t.get("asset_type_at_sale") == asset_type]
+        if not own:
+            # Ohne mindestens einen eindeutig zugeordneten Verkauf lässt sich
+            # auch bei Netto 0 eine Gewinn-/Verlustaufteilung nicht belegen.
+            continue
+        if asset_type == "crypto":
+            if any(not isinstance(t.get("crypto_taxable_pnl_eur"), (int, float)) or
+                   not isinstance(t.get("crypto_taxfree_pnl_eur"), (int, float)) for t in own):
+                continue
+            # Tax maps are summed across short and long holding periods.
+            realized = [float(t["crypto_taxable_pnl_eur"]) + float(t["crypto_taxfree_pnl_eur"]) for t in own]
+        else:
+            realized = [float(t["realized_pnl_eur"]) for t in own]
+        if abs(sum(realized) - net) > max(.02, .011 * len(own)):
+            continue
+        out[label]["gain"] = round(sum(max(0., x) for x in realized), 2)
+        out[label]["loss"] = round(sum(min(0., x) for x in realized), 2)
+    return out
 
 def style_config(style: str) -> dict:
     return STYLES.get(str(style), STYLES["Ausgewogen"])

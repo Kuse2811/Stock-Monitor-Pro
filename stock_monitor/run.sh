@@ -199,6 +199,9 @@ input_number:
 input_select:
   stock_investment_style:
     name: Anlagestil
+    # Nur sichtbare Stilnamen. Ältere Zustände mit Prozent-Suffix werden im
+    # StockMonitor-UI-Prefs-Restore auf diese Optionen abgebildet; die
+    # zugehörigen Risiko-Prozentsätze stehen unverändert in sm_v040.py.
     options:
       - Defensiv
       - Ausgewogen

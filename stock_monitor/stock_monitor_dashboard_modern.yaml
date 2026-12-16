@@ -19,7 +19,7 @@ views:
         \ | int(0) }} / {{ state_attr(s, 'ai_daily_limit') | int(0) }} Einheiten  \n[Zum vollständigen Tagesbriefing →](./analyse)"
     - type: markdown
       title: Risiko-Ampel
-      content: "{{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')\n   or '*Risikobild wird aufgebaut.*' }}\n\n[Details im Depot →](./portfolio)"
+      content: "{{ state_attr('sensor.stock_monitor_risk', 'risk_ampel_md')\n   or '*Risikobild wird aufgebaut.*' }}\n\n[Details im Depot →](#risiko)"
     - type: conditional
       conditions:
       - condition: state
@@ -469,7 +469,7 @@ views:
             - entity: input_number.stock_cash_reserve_pct
               name: Cash-Reserve
             - entity: input_select.stock_investment_style
-              name: Anlagestil (Risiko 1,5 / 2 / 2,5 %)
+              name: Anlagestil
             - entity: input_boolean.stock_show_fifo
               name: Steuern anzeigen
           - type: markdown
@@ -540,7 +540,7 @@ views:
             - entity: input_number.stock_cash_reserve_pct
               name: Cash-Reserve
             - entity: input_select.stock_investment_style
-              name: Anlagestil (Risiko 1,5 / 2 / 2,5 %)
+              name: Anlagestil
             - entity: input_boolean.stock_show_fifo
               name: Steuern anzeigen
           - type: markdown
@@ -642,9 +642,9 @@ views:
           G&amp;V, Gebühren und eine unverbindliche Steuerschätzung, getrennt nach Aktien, ETFs und Krypto. ETF-Teilfreistellung und Krypto-Haltefrist
           werden berücksichtigt. Keine Steuerberatung. Die Karte kann über „Steuern anzeigen“ ausgeblendet werden.</p></details>
 
-          <details><summary><strong>⚖️ Anlagestil</strong></summary><p>Defensiv: 1,5 % Risiko, Mindest-Score A/B 80/70, CRV Core/Swing 2,2/1,6,
-          Ziel-1-Verkauf 30 %. Ausgewogen: 2 %, 75/65, 2,0/1,4, 25 %. Offensiv: 2,5 %, 70/60, 1,8/1,2, 20 %. Der Stil steuert die Regeln und die
-          KI und ersetzt einen separaten widersprüchlichen Risiko-Regler.</p></details>
+          <details><summary><strong>⚖️ Anlagestil</strong></summary><p>Defensiv: 1,5 % Risiko, Mindest-Score A/B 75/65, CRV Core/Swing 2,2/1,6,
+          Ziel-1-Verkauf 30 %. Ausgewogen: 2 %, 70/60, 2,0/1,4, 25 %. Offensiv: 2,5 %, 65/55, 1,8/1,2, 20 %. Der Stil steuert die Regeln und die
+          KI.</p></details>
 
           <details><summary><strong>🤖 KI-Lauf vor dem Briefing</strong></summary><p>Zehn Minuten vor dem Briefing startet – bei aktivem KI-Zugang
           – ein priorisierter Lauf für <strong>höchstens 20 Titel</strong>: zuerst konkreter Handlungsbedarf, dann übrige Depotwerte, danach kaufende

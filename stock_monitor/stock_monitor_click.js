@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.4.0";
+  const STOCK_MONITOR_UI_VERSION = "0.4.1";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -28,6 +28,7 @@
       Boolean(toggleMap[key]) ||
       key === "gemini-qa-CLOSE" ||
       key === "steuern" ||
+      key === "risiko" ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
       key.startsWith("edit-") ||
@@ -224,6 +225,97 @@
     });
   }
 
+  function scrollToPortfolioTaxCard() {
+    // Nicht versehentlich auf die Cockpit-Steuerkarte springen. Alle drei
+    // responsiven Portfolio-Layouts liegen in verschachtelten Shadow-DOMs.
+    if (!window.location.pathname.endsWith("/portfolio")) return false;
+    const roots = [document];
+    const seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      if (!root.querySelectorAll) continue;
+      const cards = root.querySelectorAll("ha-card, hui-markdown-card, ha-markdown");
+      for (const card of cards) {
+        if (!card.getClientRects().length ||
+            (typeof card.getBoundingClientRect === "function" &&
+             (card.getBoundingClientRect().width === 0 || card.getBoundingClientRect().height === 0))) continue;
+        const text = String(card.textContent || "").replace(/\s+/g, " ");
+        const content = card.shadowRoot?.textContent || "";
+        if ((text + content).includes("Aktuelles Jahr") && (text + content).includes("Steuern")) {
+          card.scrollIntoView({behavior: "smooth", block: "start", inline: "nearest"});
+          return true;
+        }
+      }
+      for (const heading of root.querySelectorAll("h1,h2,h3,h4,ha-heading")) {
+        const label = String(heading.textContent || "").trim();
+        if (label === "Steuern" || label === "🧾 Steuern") {
+          const card = heading.closest("ha-card") || heading;
+          if (card.getClientRects().length) {
+            card.scrollIntoView({behavior: "smooth", block: "start", inline: "nearest"});
+            return true;
+          }
+        }
+      }
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return false;
+  }
+
+  function schedulePortfolioTaxScroll() {
+    [250, 600, 1100, 1900, 3000].forEach(ms => {
+      setTimeout(() => scrollToPortfolioTaxCard(), ms);
+    });
+  }
+
+  function scrollToPortfolioRiskCard() {
+    // Drei responsive Layouts enthalten dieselbe Überschrift. Nur die
+    // tatsächlich sichtbare Karte im Portfolio ist das Navigationsziel.
+    if (!window.location.pathname.endsWith("/portfolio")) return false;
+    const roots = [document];
+    const seen = new Set();
+    const headingText = "Risiko, Klumpen & Depotgewichtung";
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      if (!root.querySelectorAll) continue;
+      for (const el of root.querySelectorAll("h1,h2,h3,h4,ha-heading,[slot='heading'],.title,ha-card")) {
+        const label = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        const shadowLabel = String(el.shadowRoot?.textContent || "").replace(/\s+/g, " ").trim();
+        if (label !== headingText && shadowLabel !== headingText) continue;
+        const card = el.closest("ha-card") || el;
+        if (!card.getClientRects().length ||
+            (typeof card.getBoundingClientRect === "function" &&
+             (card.getBoundingClientRect().width === 0 || card.getBoundingClientRect().height === 0))) continue;
+        // Stabile Zielmarke wird an der gerenderten, sichtbaren Karte gesetzt;
+        // ein Markdown-HTML-id würde von HA ggf. entfernt/sanitisiert.
+        card.id = "stockmonitor-risiko-ziel";
+        card.scrollIntoView({behavior: "smooth", block: "start", inline: "nearest"});
+        return true;
+      }
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return false;
+  }
+
+  function schedulePortfolioRiskScroll() {
+    // View-Wechsel und verschachtelte Shadow-DOMs werden asynchron aufgebaut.
+    const delays = [250, 600, 1100, 1900, 3000];
+    function retry(index) {
+      if (index >= delays.length) return;
+      setTimeout(() => {
+        if (!scrollToPortfolioRiskCard()) retry(index + 1);
+      }, index === 0 ? delays[0] : delays[index] - delays[index - 1]);
+    }
+    retry(0);
+  }
+
   function dispatchAction(rawKey, attempt = 0) {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return false;
     const key = String(rawKey || "").replace(/^#/, "").trim();
@@ -269,16 +361,15 @@
     }
 
     if (key === "steuern") {
-      clearHashIfMatches(key); navigateToView("portfolio");
-      [200, 500, 1100].forEach(ms => setTimeout(() => {
-        const visit = root => {
-          for (const el of root.querySelectorAll("h1,h2,h3,h4,.title,ha-heading")) {
-            if (String(el.textContent || "").trim() === "Steuern") { el.scrollIntoView({behavior:"smooth",block:"start"}); return true; }
-          }
-          for (const el of root.querySelectorAll("*")) if (el.shadowRoot && visit(el.shadowRoot)) return true;
-          return false;
-        }; visit(document);
-      }, ms));
+      clearHashIfMatches(key);
+      navigateToView("portfolio");
+      schedulePortfolioTaxScroll();
+      return true;
+    }
+    if (key === "risiko") {
+      clearHashIfMatches(key);
+      navigateToView("portfolio");
+      schedulePortfolioRiskScroll();
       return true;
     }
     if (key.startsWith("info-")) {
