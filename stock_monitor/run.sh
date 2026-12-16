@@ -54,6 +54,7 @@ SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 MARKER = "/data/sm_helper_defaults_applied.json"
 HELPER_DEFAULTS = {
     "input_number.stock_position_risk_pct": "2.0",
+    "input_select.stock_investment_style": "Ausgewogen",
     "input_select.stock_chart_period": "90 Tage",
     "input_boolean.stock_chart_show_sma": "true",
     "input_boolean.stock_chart_show_levels": "true",
@@ -141,6 +142,36 @@ input_number:
     step: 0.1
     unit_of_measurement: "%"
     mode: box__INIT_RISK__
+  stock_tax_stock_loss:
+    name: Verlusttopf Aktien (€)
+    min: 0
+    max: 10000000
+    step: 0.01
+    mode: box
+  stock_tax_other_loss:
+    name: Verlusttopf Sonstige (€)
+    min: 0
+    max: 10000000
+    step: 0.01
+    mode: box
+  stock_tax_paid:
+    name: Bereits einbehaltene Steuer (€)
+    min: 0
+    max: 1000000
+    step: 0.01
+    mode: box
+  stock_tax_manual_pnl:
+    name: G&V korrigieren ohne CSV (€)
+    min: -10000000
+    max: 10000000
+    step: 0.01
+    mode: box
+  stock_tax_manual_fees:
+    name: Gebühren korrigieren ohne CSV (€)
+    min: 0
+    max: 1000000
+    step: 0.01
+    mode: box
   stock_buy_in_input:
     name: Buy-In (€)
     min: 0
@@ -166,6 +197,12 @@ input_number:
     step: 0.01
     mode: box
 input_select:
+  stock_investment_style:
+    name: Anlagestil
+    options:
+      - Defensiv
+      - Ausgewogen
+      - Offensiv__INIT_STYLE__
   stock_strategy_input:
     name: Strategie
     options:
@@ -217,14 +254,10 @@ input_boolean:
   stock_only_actionable:
     name: Nur Watchlist-Titel mit Signal
   stock_show_fifo:
-    name: FIFO & Steuern anzeigen
+    name: Steuern anzeigen
     icon: mdi:receipt-text-check__INIT_FIFO__
   stock_show_briefing:
     name: Morgen-Briefing einblenden
-  stock_show_scanner_core_rank:
-    name: Core-Rangliste einblenden
-  stock_show_scanner_swing_rank:
-    name: Swing-Rangliste ein-/ausblenden
   stock_show_push_settings:
     name: Push-Einstellungen anzeigen
   stock_show_email_settings:
@@ -299,18 +332,6 @@ script:
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.stock_show_briefing
-  stock_scanner_core_toggle:
-    alias: Core-Rangliste ein-/ausblenden
-    sequence:
-      - action: input_boolean.toggle
-        target:
-          entity_id: input_boolean.stock_show_scanner_core_rank
-  stock_scanner_swing_toggle:
-    alias: Swing-Rangliste ein-/ausblenden
-    sequence:
-      - action: input_boolean.toggle
-        target:
-          entity_id: input_boolean.stock_show_scanner_swing_rank
   stock_watchlist_add:
     alias: Position speichern
     sequence:
@@ -362,6 +383,7 @@ script:
 """
 for placeholder, ent_id in (
     ("__INIT_RISK__", "input_number.stock_position_risk_pct"),
+    ("__INIT_STYLE__", "input_select.stock_investment_style"),
     ("__INIT_PERIOD__", "input_select.stock_chart_period"),
     ("__INIT_SMA__", "input_boolean.stock_chart_show_sma"),
     ("__INIT_LEVELS__", "input_boolean.stock_chart_show_levels"),

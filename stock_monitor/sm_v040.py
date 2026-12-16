@@ -1,0 +1,106 @@
+"""StockMonitor Pro 0.4.0: gemeinsam getestete, nebenwirkungsarme Handelsregeln."""
+from __future__ import annotations
+
+from datetime import date, datetime
+import math
+import re
+
+STYLES = {
+    "Defensiv": {"risk": 1.5, "score_a": 80, "score_b": 70, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten."},
+    "Ausgewogen": {"risk": 2.0, "score_a": 75, "score_b": 65, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten."},
+    "Offensiv": {"risk": 2.5, "score_a": 70, "score_b": 60, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten."},
+}
+
+def style_config(style: str) -> dict:
+    return STYLES.get(str(style), STYLES["Ausgewogen"])
+
+def eur_decimals(value: float) -> int:
+    v = abs(float(value))
+    return 6 if 0 < v < .01 else (4 if 0 < v < 1 else 2)
+
+def fmt_price(value: float) -> str:
+    return f"{float(value):,.{eur_decimals(value)}f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
+
+def tranche_fraction(score: float, crv: float, rsi: float | None, cautious: bool, style: str) -> float:
+    """Kontinuierliche Bewertung; gerundet auf 5-Prozent-Punkte, 25–100 %."""
+    r = 50 if rsi is None else max(0, min(100, float(rsi)))
+    raw = .25 + .32 * max(0, min(1, (float(score) - 55) / 35)) + .23 * max(0, min(1, (float(crv) - 1) / 2.5))
+    raw += .12 * (1 - abs(r - 45) / 55)
+    raw += {"Defensiv": -.08, "Ausgewogen": 0, "Offensiv": .08}.get(style, 0)
+    if cautious:
+        raw -= .15
+    return max(.25, min(1., round(raw * 20) / 20))
+
+def quantity_for_fraction(max_qty: float, fraction: float, crypto: bool = False) -> float:
+    val = max(0., float(max_qty) * max(0., min(1., fraction)))
+    return round(val, 6) if crypto else float(math.floor(val))
+
+def sell_one_fraction(style: str, score: float) -> float:
+    """Risikoorientierte Variation ±5 Prozentpunkte um den Stil-Basiswert."""
+    base = style_config(style)["sell_1"]
+    adj = .05 if score < 60 else (-.05 if score >= 85 else 0.)
+    return round(max(.10, min(.50, base + adj)), 2)
+
+def normalize_symbol(raw: str) -> str:
+    sym = str(raw or '').strip().upper().replace(' ', '')
+    if re.fullmatch(r'(BTC|ETH|SOL|SUI|VET|DOT|ADA|XRP|DOGE|AVAX|LINK)', sym):
+        return sym + '-EUR'
+    return sym
+
+def plausible_quote(symbol: str, price: float, quote_type: str = '') -> bool:
+    if not re.fullmatch(r'[A-Z0-9^][A-Z0-9.\-^=]{0,19}', symbol):
+        return False
+    try:
+        if not 0 < float(price) < 1e9 or not math.isfinite(float(price)):
+            return False
+    except (ValueError, TypeError):
+        return False
+    if symbol.endswith('-EUR') and quote_type and quote_type.upper() not in ('CRYPTOCURRENCY', 'CRYPTO'):
+        return False
+    return True
+
+def rotate_pool(existing: dict, newcomers: dict, *, capacity: int = 10, replace: int = 5, today: date | None = None) -> dict:
+    """Schont Neuzugänge zwei Kalendertage und rotiert höchstens fünf Alttitel pro Tag."""
+    today = today or date.today()
+    keep = dict(existing)
+    eligible = []
+    for sym, meta in keep.items():
+        entered = str(meta.get('entered_at') or '')[:10]
+        try:
+            age = (today - date.fromisoformat(entered)).days if entered else 99
+        except ValueError:
+            age = 99
+        if age >= 2:
+            eligible.append((float(meta.get('last_score', 50)), sym))
+    eligible.sort()
+    for _, sym in eligible[:min(replace, len(newcomers))]:
+        keep.pop(sym, None)
+    for sym, meta in newcomers.items():
+        if sym in keep:
+            continue
+        if len(keep) >= capacity:
+            break
+        keep[sym] = dict(meta, entered_at=today.isoformat())
+    return dict(sorted(keep.items(), key=lambda x: -float(x[1].get('last_score', 50)))[:capacity])
+
+def top_base(scores: dict[str, dict], limit: int = 20) -> dict:
+    return dict(sorted(scores.items(), key=lambda x: (-float(x[1].get('last_score', 0)), x[0]))[:limit])
+
+def estimate_tax_years(stock: dict, other: dict, crypto: dict, *, stock_carry=0., other_carry=0., paid: dict | None = None, allowance=1000., rate=.26375, crypto_limit=1000., crypto_rate=.35) -> tuple[dict, dict]:
+    """Vereinfachte Jahresrechnung mit separaten Verlustvorträgen und bereits bezahlter Steuer."""
+    paid = paid or {}
+    years = sorted(set(stock) | set(other) | set(crypto) | set(paid))
+    out = {}
+    for year in years:
+        a = float(stock.get(year, 0)) - stock_carry
+        b = float(other.get(year, 0)) - other_carry
+        stock_carry = max(0., -a)
+        other_carry = max(0., -b)
+        taxable = max(0., a) + max(0., b)
+        cp = float(crypto.get(year, 0))
+        gross = max(0., taxable - allowance) * rate + (max(0, cp) * crypto_rate if cp > crypto_limit else 0.)
+        out[str(year)] = round(max(0, gross - float(paid.get(year, 0))), 2)
+    return out, {"stock": round(stock_carry, 2), "other": round(other_carry, 2)}
+
+def stock_market_closed(moment: datetime) -> bool:
+    return moment.weekday() >= 5 or not (9 <= moment.hour < 23)

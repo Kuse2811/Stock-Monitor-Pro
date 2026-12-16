@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.3.0";
+  const STOCK_MONITOR_UI_VERSION = "0.4.0";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -12,16 +12,7 @@
       service: "turn_off",
       entity_id: "input_boolean.stock_show_briefing",
     },
-    "scanner-core-TOGGLE": {
-      domain: "input_boolean",
-      service: "toggle",
-      entity_id: "input_boolean.stock_show_scanner_core_rank",
-    },
-    "scanner-swing-TOGGLE": {
-      domain: "input_boolean",
-      service: "toggle",
-      entity_id: "input_boolean.stock_show_scanner_swing_rank",
-    },
+
   };
 
   function getHass() {
@@ -36,6 +27,7 @@
     return (
       Boolean(toggleMap[key]) ||
       key === "gemini-qa-CLOSE" ||
+      key === "steuern" ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
       key.startsWith("edit-") ||
@@ -103,7 +95,7 @@
         typeof el.querySelector === "function" &&
         el.querySelector("img[alt*='Kurschart'], img[src*='stock_chart']")
       );
-      if (containsChartImage || /\/local\/stock_chart(?:\.|\/)/i.test(url.pathname)) {
+      if (containsChartImage || /\/local\/stock_chart(?:_|\.|\/)/i.test(url.pathname)) {
         return url.href;
       }
     }
@@ -146,6 +138,22 @@
     }
     const image = overlay.querySelector("img");
     image.src = url;
+    const parsed = new URL(url, window.location.href);
+    const parts = parsed.pathname.match(/stock_chart_([A-Za-z0-9_-]+)_[^/]+\.png$/);
+    if (parts) {
+      const ticker = parts[1].replace(/_/g, ".");
+      const hass = getHass();
+      if (hass && typeof hass.callService === "function") {
+        hass.callService("input_text", "set_value", {entity_id:"input_text.stock_ui_action",value:`chart-FULL_${ticker}|${Date.now()}`});
+        const fullPath = parsed.pathname.replace(/\.png$/, "_full.png");
+        setTimeout(() => {
+          if (overlay.style.display === "none") return;
+          const hd = new Image();
+          hd.onload = () => { if (overlay.style.display !== "none") image.src = hd.src; };
+          hd.src = `${fullPath}?v=${Date.now()}`;
+        }, 1500);
+      }
+    }
     overlay.dataset.oldOverflow = document.documentElement.style.overflow || "";
     document.documentElement.style.overflow = "hidden";
     overlay.style.display = "flex";
@@ -260,11 +268,29 @@
       return true;
     }
 
+    if (key === "steuern") {
+      clearHashIfMatches(key); navigateToView("portfolio");
+      [200, 500, 1100].forEach(ms => setTimeout(() => {
+        const visit = root => {
+          for (const el of root.querySelectorAll("h1,h2,h3,h4,.title,ha-heading")) {
+            if (String(el.textContent || "").trim() === "Steuern") { el.scrollIntoView({behavior:"smooth",block:"start"}); return true; }
+          }
+          for (const el of root.querySelectorAll("*")) if (el.shadowRoot && visit(el.shadowRoot)) return true;
+          return false;
+        }; visit(document);
+      }, ms));
+      return true;
+    }
     if (key.startsWith("info-")) {
       const ticker = extractTicker(key, "info-");
       clearHashIfMatches(key);
       // Sofort navigieren; das Sensor-Update der Analyse folgt asynchron.
       navigateToView("analyse");
+      const notice = document.getElementById("stock-monitor-loading") || document.createElement("div");
+      notice.id = "stock-monitor-loading"; notice.textContent = "⏳ Analyse wird geladen …";
+      Object.assign(notice.style, {position:"fixed",bottom:"16px",right:"16px",padding:"12px 18px",background:"#1e293b",color:"white",zIndex:100001,borderRadius:"8px"});
+      document.body.appendChild(notice);
+      setTimeout(() => notice.remove(), 3000);
       hass.callService("script", "stock_watchlist_info", { ticker });
       scheduleInvestmentAnalysisScroll();
       return true;

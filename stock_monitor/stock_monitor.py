@@ -1,6 +1,7 @@
-# StockMonitor v0.3.3
+# StockMonitor v0.4.0
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
+from sm_v040 import STYLES, style_config, eur_decimals, fmt_price, tranche_fraction, sell_one_fraction, normalize_symbol, plausible_quote, rotate_pool, top_base, estimate_tax_years, stock_market_closed
 from datetime import datetime, time as dt_time, timedelta, timezone
 import hashlib
 import glob
@@ -49,7 +50,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.3.4"
+    BUILD_VERSION = "0.4.0"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -90,6 +91,12 @@ class StockMonitor(hass.Hass):
             "input_number.stock_buy_tranche": "float",
             "input_number.stock_cash_reserve_pct": "float",
             "input_number.stock_position_risk_pct": "float",
+            "input_select.stock_investment_style": "str",
+            "input_number.stock_tax_stock_loss": "float",
+            "input_number.stock_tax_other_loss": "float",
+            "input_number.stock_tax_paid": "float",
+            "input_number.stock_tax_manual_pnl": "float",
+            "input_number.stock_tax_manual_fees": "float",
             "input_select.stock_chart_period": "str",
             "input_boolean.stock_chart_show_sma": "bool",
             "input_boolean.stock_chart_show_levels": "bool",
@@ -103,8 +110,6 @@ class StockMonitor(hass.Hass):
             "input_boolean.stock_only_actionable": "bool",
             "input_boolean.stock_show_fifo": "bool",
             "input_boolean.stock_show_briefing": "bool",
-            "input_boolean.stock_show_scanner_core_rank": "bool",
-            "input_boolean.stock_show_scanner_swing_rank": "bool",
             "input_boolean.stock_show_push_settings": "bool",
             "input_boolean.stock_show_email_settings": "bool",
             "input_boolean.stock_push_briefing": "bool",
@@ -252,18 +257,18 @@ class StockMonitor(hass.Hass):
 
     def _on_any_pref_changed(self, entity, attribute, old, new, kwargs):
         self.save_ui_prefs_cache()
-        if entity in ("input_number.stock_available_budget", "input_number.stock_buy_tranche", "input_number.stock_cash_reserve_pct", "input_number.stock_position_risk_pct"):
+        if entity in ("input_number.stock_available_budget", "input_number.stock_buy_tranche", "input_number.stock_cash_reserve_pct", "input_number.stock_position_risk_pct", "input_select.stock_investment_style"):
             self.run_in(self.check_market, 1)
         elif entity in ("input_boolean.stock_only_actionable", "input_boolean.stock_depot_only_actionable"):
             self.refresh_summary_sensor()
         elif entity == "input_select.stock_chart_period" or entity.startswith("input_boolean.stock_chart_show_"):
             if self.selected_info_ticker:
-                self.refresh_summary_sensor()
+                self._refresh_analysis_only()
         elif entity == "input_datetime.stock_briefing_time":
             self._schedule_morning_briefing()
 
     def initialize(self):
-        self.interval_sec = int(self.args.get("interval_seconds", 300))
+        self.interval_sec = 300  # Volle Bewertung exakt alle fünf Minuten
         self.off_hours_interval_sec = int(self.args.get("off_hours_interval_seconds", 1800))
         self.gemini_api_key = str(self.args.get("gemini_api_key", "")).strip()
         self.gemini_model = str(self.args.get("gemini_model", "gemini-3.8-flash")).strip()
@@ -392,6 +397,9 @@ class StockMonitor(hass.Hass):
         self._symbol_currency_cache = {}
         self._batch_daily_history = {}
         self._chart_cache = {}
+        self._chart_cache_lock = threading.RLock()
+        self._chart_full_ready = {}
+        self._quote_tick_lock = threading.Lock()
         self._csv_upload_chunks = {}
         self._csv_upload_lock = threading.Lock()
         self._feed_news_lock = threading.Lock()
@@ -585,6 +593,9 @@ class StockMonitor(hass.Hass):
         self.listen_state(self.on_budget_changed, "input_number.stock_buy_tranche")
         self.listen_state(self.on_budget_changed, "input_number.stock_cash_reserve_pct")
         self.listen_state(self.on_budget_changed, "input_number.stock_position_risk_pct")
+        self.listen_state(self.on_budget_changed, "input_select.stock_investment_style")
+        for _tax_ent in ("input_number.stock_tax_stock_loss", "input_number.stock_tax_other_loss", "input_number.stock_tax_paid", "input_number.stock_tax_manual_pnl", "input_number.stock_tax_manual_fees"):
+            self.listen_state(self.on_filter_changed, _tax_ent)
         self.listen_state(self.on_filter_changed, "input_boolean.stock_only_actionable")
         self.listen_state(self.on_filter_changed, "input_boolean.stock_depot_only_actionable")
         self.listen_state(self.on_chart_period_changed, "input_select.stock_chart_period")
@@ -625,8 +636,6 @@ class StockMonitor(hass.Hass):
             "input_text.stock_ntfy_topic",
             "input_text.stock_push_devices",
             "input_text.stock_notify_email",
-            "input_boolean.stock_show_scanner_core_rank",
-            "input_boolean.stock_show_scanner_swing_rank",
             "input_boolean.stock_show_push_settings",
             "input_boolean.stock_show_email_settings",
             "input_boolean.stock_push_briefing",
@@ -638,7 +647,7 @@ class StockMonitor(hass.Hass):
             "input_boolean.stock_email_sell",
             "input_boolean.stock_email_general",
             "input_boolean.stock_setup_assistent_ausgeblendet",
-            "input_number.stock_position_risk_pct",
+            "input_select.stock_investment_style",
             "input_boolean.stock_chart_show_sma",
             "input_boolean.stock_chart_show_levels",
             "input_boolean.stock_chart_show_stop",
@@ -649,6 +658,7 @@ class StockMonitor(hass.Hass):
             self.listen_state(self._on_any_pref_changed, _pref_ent)
 
         self.run_every(self.scheduled_market_tick, "now+20", self.interval_sec)
+        self.run_every(self.scheduled_price_tick, "now+30", 120)
         self.run_daily(self.run_opportunity_scanner, dt_time(2, 30, 0))
         self._schedule_morning_briefing()
 
@@ -759,7 +769,7 @@ class StockMonitor(hass.Hass):
             return True
         if self.sector_map.get(sym) == "Krypto":
             return True
-        known_crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "DOGE", "LTC", "MATIC", "POL", "ATOM"}
+        known_crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "DOGE", "LTC", "MATIC", "POL", "ATOM", "VET", "SUI"}
         for suffix in ("-EUR", "-USD", "-GBP", "-CHF"):
             if sym.endswith(suffix):
                 base = sym[: -len(suffix)]
@@ -782,16 +792,14 @@ class StockMonitor(hass.Hass):
             return round(val_cfg / 100.0, 4)
         return 0.25
 
+    def get_investment_style(self) -> str:
+        name = str(self.get_state("input_select.stock_investment_style") or "Ausgewogen")
+        return name if name in STYLES else "Ausgewogen"
+
     def get_position_risk_pct(self) -> float:
         """Maximales geplantes Risiko bis zum Stopp; Standard 2 % des investierten Depots."""
-        raw = self.get_state("input_number.stock_position_risk_pct") if self.entity_exists("input_number.stock_position_risk_pct") else None
-        try:
-            val = float(raw)
-            if 0.1 <= val <= 10.0:
-                return val / 100.0
-        except (TypeError, ValueError):
-            pass
-        return max(0.001, min(0.10, self.default_position_risk_pct / 100.0))
+        # Der Stil ist die verbindliche Risiko-Voreinstellung; kein widersprechender zweiter Regler.
+        return style_config(self.get_investment_style())["risk"] / 100.0
 
     def _chart_bool(self, entity_id: str, default: bool = True) -> bool:
         if not self.entity_exists(entity_id):
@@ -837,11 +845,11 @@ class StockMonitor(hass.Hass):
         # Erst auf die im UI/Briefing sichtbaren Cent runden und danach gegen den
         # ebenfalls sichtbaren Stopp prüfen. Sonst kann z. B. 0,334 > 0,330 intern
         # gültig sein, obwohl anschließend beide Werte als 0,33 € erscheinen.
-        stop_rounded = round(float(stop_loss), 2)
+        stop_rounded = float(stop_loss)
         entries = [
-            (level, round(float(raw_entry), 2))
+            (level, float(raw_entry))
             for level, raw_entry in enumerate(entry_prices, 1)
-            if raw_entry and round(float(raw_entry), 2) > stop_rounded
+            if raw_entry and float(raw_entry) > stop_rounded
         ]
         if not entries:
             return {"stages": [], "total_qty": 0.0, "total_amount": 0.0, "risk_eur": 0.0, "risk_pct": self.get_position_risk_pct() * 100.0}
@@ -855,7 +863,7 @@ class StockMonitor(hass.Hass):
         tranche_cap = max(0.0, effective_tranche * max(0.0, tranche_mult) * market_factor)
         cash_cap = min(investable, tranche_cap, budget * self.max_budget_share_per_buy if budget > 0 else tranche_cap)
         entry0 = entries[0][1]
-        risk_per_unit = max(0.01, entry0 - float(stop_loss))
+        risk_per_unit = max(entry0 * 0.0001, entry0 - float(stop_loss))
         # Risiko wird auf den Depotwert berechnet, bei einem noch leeren Depot
         # ersatzweise auf das verfügbare/investierbare Kapital – nie auf die
         # gerade freigegebene Kauftranche.
@@ -867,7 +875,7 @@ class StockMonitor(hass.Hass):
         if not is_crypto:
             total_qty = float(max(0, math.floor(total_qty)))
         else:
-            total_qty = round(max(0.0, total_qty), 4)
+            total_qty = round(max(0.0, total_qty), 6)
         if total_qty <= 0:
             return {"stages": [], "total_qty": 0.0, "total_amount": 0.0, "risk_eur": 0.0, "risk_pct": self.get_position_risk_pct() * 100.0}
         weights = [0.50, 0.30, 0.20][:len(entries)]
@@ -878,7 +886,7 @@ class StockMonitor(hass.Hass):
             if idx == len(entries):
                 qty = total_qty - allocated
             elif is_crypto:
-                qty = round(total_qty * weight, 4)
+                qty = round(total_qty * weight, 6)
             else:
                 qty = float(math.floor(total_qty * weight))
             if qty <= 0:
@@ -892,11 +900,11 @@ class StockMonitor(hass.Hass):
     @staticmethod
     def ratchet_stop(previous_stop: float | None, candidate_stop: float, buy_in: float = 0.0, target_1_done: bool = False) -> float:
         """Ein verankerter Stopp darf nie sinken; nach Ziel 1 mindestens Einstand."""
-        floor = float(previous_stop or 0.01)
+        floor = float(previous_stop or (10 ** -eur_decimals(candidate_stop)))
         result = max(floor, float(candidate_stop))
         if target_1_done and buy_in > 0:
             result = max(result, float(buy_in))
-        return round(result, 2)
+        return round(result, eur_decimals(result))
 
     @staticmethod
     def _cap_new_stop_below_price(candidate_stop: float, price: float) -> float:
@@ -906,8 +914,9 @@ class StockMonitor(hass.Hass):
             raise ValueError("Kurs muss positiv sein")
         # Mindestens einen Cent bzw. 0,5 % Abstand lassen. Bei Penny-Stocks wird
         # auf einen positiven Mindestwert zurückgefallen.
-        ceiling = max(0.01, min(px - 0.01, px * 0.995))
-        return round(max(0.01, min(float(candidate_stop), ceiling)), 2)
+        step = max(px * .005, 10 ** -eur_decimals(px))
+        ceiling = max(px * .5, px - step)
+        return round(max(10 ** -eur_decimals(px), min(float(candidate_stop), ceiling)), eur_decimals(px))
 
     def _update_anchored_stop_state(
         self, state: dict, price: float, buy_in: float, support: float | None,
@@ -944,7 +953,7 @@ class StockMonitor(hass.Hass):
         # realen Gap/Bruch. Er darf weder abgesenkt noch als Altdatenfehler
         # unterdrückt werden.
         if px <= float(previous):
-            return round(float(previous), 2), True, False
+            return float(previous), True, False
 
         candidate = self.calculate_smart_sl(px, support_now, atr, vol_prof)
         candidate = self._cap_new_stop_below_price(candidate, px)
@@ -1746,7 +1755,7 @@ class StockMonitor(hass.Hass):
                 }
                 self._save_gemini_disk_cache(disk_c)
                 if self.selected_info_ticker == ticker:
-                    self.refresh_summary_sensor()
+                    self._refresh_analysis_only()
         except Exception as e:
             self.log(f"Gemini-Worker-Fehler ({ticker}): {e}", level="WARNING")
         finally:
@@ -1993,11 +2002,18 @@ class StockMonitor(hass.Hass):
             '  "confidence": "Hoch | Mittel | Niedrig",\n'
             '  "confidence_reason": "Kurze Begründung zur Sicherheitseinstufung"\n'
             "}\n\n"
+            f"Anlagestil: {self.get_investment_style()}. {style_config(self.get_investment_style())['prompt']}\n"
             "Hinweis für Krypto-Assets: Verwende bei Kryptowährungen stets den exakten Coin-Namen bzw. Ticker (z.B. ETH) "
             "und die Einheit 'Stück' oder 'Coins', niemals verfremdete Wörter.\n\n"
             f"Daten:\n{json.dumps(payload_summary, ensure_ascii=False)}"
         )
 
+        if self._is_crypto_symbol(ticker):
+            prompt = ("Analysiere diese Kryptowährung nach Trend, Volatilität und Marktumfeld, ohne Bilanz-, "+
+                      "FCF- oder DCF-Fragen. Antworte als JSON mit den Schlüsseln verdict, summary, final_action, "+
+                      "final_execution, final_reevaluation, entry_zone, target_price, invalidation_price, opportunity, "+
+                      "main_risk, counter_argument, confidence. " +
+                      f"Anlagestil: {self.get_investment_style()}. Daten: {json.dumps(payload_summary, ensure_ascii=False)}")
         raw_txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
         if not raw_txt:
             return f"⚠️ *Gemini-Analyse aktuell nicht erreichbar ({used_model}) – bitte kurz auf **Neu bewerten** klicken.*", ""
@@ -2009,10 +2025,15 @@ class StockMonitor(hass.Hass):
             footer = f"<small>✨ *Generiert von **{used_model}** · inkl. Web-/News-Check · {ts_str} Uhr*</small>"
 
         parsed = self._parse_gemini_json_resilient(raw_txt)
-        if not parsed:
-            self.log(f"Gemini JSON-Parse-Fehler ({ticker}): Antwort nicht als JSON verwertbar", level="WARNING")
+        required = ("verdict", "summary", "final_action", "final_execution", "final_reevaluation", "entry_zone", "target_price", "invalidation_price", "opportunity", "main_risk", "counter_argument")
+        if not parsed or any(not str(parsed.get(k) or "").strip() for k in required):
+            retry_prompt = prompt + "\nWICHTIG: Die vorige Antwort hatte fehlende Pflichtfelder. Gib alle angeforderten JSON-Schlüssel vollständig aus."
+            retry_raw, _, _ = self._call_gemini_api(retry_prompt, json_mode=True, enable_search=False)
+            parsed = self._parse_gemini_json_resilient(retry_raw or "")
+        if not parsed or any(not str(parsed.get(k) or "").strip() for k in required):
+            self.log(f"Gemini-Antwort unvollständig ({ticker}): Pflichtfelder fehlen", level="WARNING")
             return (
-                f"⚠️ *Die KI-Antwort war unvollständig oder nicht als gültiges JSON formatiert – bitte kurz auf **Neu bewerten** klicken.*\n\n{footer}",
+                f"⚠️ **KI-Antwort unvollständig** – Pflichtfelder fehlen trotz eines Neuversuchs.\n\n{footer}",
                 "",
             )
 
@@ -2076,7 +2097,7 @@ class StockMonitor(hass.Hass):
                 f"* **4. Größtes Risiko:** {parsed.get('main_risk', '-')}",
                 f"* **5. Gegenargument:** {parsed.get('counter_argument', '-')}",
                 f"* **6. Opportunitätskosten-Check:** {parsed.get('opportunity_cost', '-')}",
-                f"* **7. Kursmarken (mit Herleitung):**\n  * **Einstieg:** {parsed.get('entry_zone', '-')}\n  * **Kursziel:** {parsed.get('target_price', '-')}\n  * **Invalidation / Stopp:** {parsed.get('invalidation_price', '-')}",
+                f"* **7. Kursmarken (mit Herleitung):** {parsed.get('entry_zone', '-')}; Ziel {parsed.get('target_price', '-')}; Stopp {parsed.get('invalidation_price', '-')}",
                 f"* **8. Daten-Check:** {parsed.get('missing_data', 'Keine Auffälligkeiten')}",
                 "",
                 f"* **Was ist neu:** {parsed.get('whats_new', '-')}",
@@ -2090,7 +2111,7 @@ class StockMonitor(hass.Hass):
         except Exception as e:
             self.log(f"Gemini Formatierungsfehler ({ticker}): {e}", level="WARNING")
             return (
-                f"⚠️ *Die KI-Antwort war unvollständig oder nicht als gültiges JSON formatiert – bitte kurz auf **Neu bewerten** klicken.*\n\n{footer}",
+                f"⚠️ **KI-Antwort unvollständig** – Pflichtfelder fehlen trotz eines Neuversuchs.\n\n{footer}",
                 "",
             )
 
@@ -2505,34 +2526,33 @@ class StockMonitor(hass.Hass):
             # Einmalige, konservative Migration alter Daten: bisher gab es keine
             # Asset-Trennung, daher wird der Altbestand als Aktien-G&V behandelt.
             stock_map.update({str(k): float(v or 0.0) for k, v in yr_map.items()})
-        total_realized = 0.0
-        total_est_tax = 0.0
-        estimated_taxes_by_year = {}
-        years = set(stock_map) | set(crypto_short_map) | set(crypto_free_map) | set(etf_map)
-        for yr in years:
-            year_tax = 0.0
-            stock_pnl = float(stock_map.get(yr, 0.0) or 0.0)
-            crypto_short_pnl = float(crypto_short_map.get(yr, 0.0) or 0.0)
-            crypto_free_pnl = float(crypto_free_map.get(yr, 0.0) or 0.0)
-            etf_pnl = float(etf_map.get(yr, 0.0) or 0.0)
-            total_realized += stock_pnl + crypto_short_pnl + crypto_free_pnl + etf_pnl
-            # Aktienverluste sind nur mit Aktiengewinnen verrechenbar (Aktientopf).
-            # ETF-Ergebnisse (nach Teilfreistellung) laufen über den allgemeinen Topf.
-            etf_taxable = etf_pnl * (1.0 - self.etf_partial_exemption)
-            capital_base = max(0.0, stock_pnl) + etf_taxable
-            capital_taxable = max(0.0, capital_base - self.tax_allowance_eur)
-            year_tax += round(capital_taxable * self.tax_rate, 2)
-            # §23 EStG: Freigrenze, nicht Freibetrag. Wird sie überschritten,
-            # ist der gesamte positive kurzfristige Krypto-Gewinn steuerpflichtig.
-            if crypto_short_pnl > self.crypto_tax_free_limit_eur:
-                year_tax += round(crypto_short_pnl * self.crypto_personal_tax_rate, 2)
-            estimated_taxes_by_year[str(yr)] = round(year_tax, 2)
-            total_est_tax += year_tax
+        current_year = str(datetime.now().year)
+        manual = self.trade_history.setdefault("manual_tax", {})
+        def helper(name, default=0.0):
+            try:
+                raw = self.get_state("input_number." + name)
+                return float(raw) if raw not in (None, "unknown", "unavailable") else float(default)
+            except (TypeError, ValueError):
+                return float(default)
+        stock_carry = helper("stock_tax_stock_loss", manual.get("stock_carry", 0))
+        other_carry = helper("stock_tax_other_loss", manual.get("other_carry", 0))
+        paid = helper("stock_tax_paid", manual.get("paid", 0))
+        if not self.trade_history.get("trades"):
+            stock_map[current_year] = helper("stock_tax_manual_pnl", stock_map.get(current_year, manual.get("pnl", 0)))
+            self.trade_history["fees_eur"] = helper("stock_tax_manual_fees", manual.get("fees", 0))
+        # Die beiden Verlusttöpfe werden getrennt über die Kalenderjahre fortgeschrieben.
+        estimated, carries = estimate_tax_years(stock_map, {y: float(etf_map.get(y,0) or 0) * (1 - self.etf_partial_exemption) for y in set(etf_map) | set(stock_map)}, crypto_short_map,
+            stock_carry=stock_carry, other_carry=other_carry, paid={current_year: paid}, allowance=self.tax_allowance_eur, rate=self.tax_rate,
+            crypto_limit=self.crypto_tax_free_limit_eur, crypto_rate=self.crypto_personal_tax_rate)
+        total_realized = sum(float(v or 0) for m in (stock_map, crypto_short_map, crypto_free_map, etf_map) for v in m.values())
         self.trade_history["realized_pnl_eur"] = round(total_realized, 2)
-        self.trade_history["taxes_eur"] = round(total_est_tax, 2)
-        self.trade_history["estimated_taxes_by_year"] = estimated_taxes_by_year
+        self.trade_history["estimated_taxes_by_year"] = estimated
+        self.trade_history["taxes_eur"] = round(sum(estimated.values()), 2)
+        self.trade_history["loss_carry_stock_eur"] = carries["stock"]
+        self.trade_history["loss_carry_other_eur"] = carries["other"]
+        self.trade_history["paid_tax_eur"] = paid
         self.trade_history["tax_estimate_notice"] = (
-            "Grobe Schätzung: Aktien-Topf + ETFs (Teilfreistellung) mit Sparer-Pauschbetrag; Krypto nach §23 EStG, "
+            "Grobe Schätzung: Verlusttöpfe Aktien/Sonstige, ETF-Teilfreistellung, Sparer-Pauschbetrag; Krypto nach §23 EStG, "
             ">1 Jahr steuerfrei, sonst persönlicher Satz und Freigrenze. Keine Steuerberatung."
         )
 
@@ -3427,7 +3447,7 @@ class StockMonitor(hass.Hass):
 
     def update_backtest_metrics(self, evaluated_items: dict) -> str:
         if not self.signals_history:
-            return "Backtest 2.0: Noch keine historischen Kaufsignale protokolliert."
+            return "Noch keine historischen Kaufsignale protokolliert."
 
         today = datetime.now().date()
         changed = False
@@ -3487,7 +3507,7 @@ class StockMonitor(hass.Hass):
             self._atomic_write_json(self.signals_file, self.signals_history[-300:])
 
         if not completed_30d:
-            return f"Backtest 2.0: {len(self.signals_history)} Signale erfasst (30-Handelstage-Auswertung + MFE/MAE läuft)."
+            return f"{len(self.signals_history)} Signale erfasst (30-Handelstage-Auswertung + MFE/MAE läuft)."
 
         wins = sum(1 for r in completed_30d if r > 0)
         win_rate = round((wins / len(completed_30d)) * 100.0, 0)
@@ -3904,14 +3924,14 @@ class StockMonitor(hass.Hass):
 
                 kept_dyn = {}
                 for k_sym, k_meta in sorted(sp["dynamic"].items(), key=lambda x: x[1].get("last_score", 50), reverse=True):
-                    if len(kept_dyn) < 7 and float(k_meta.get("last_score", 50)) >= 45:
+                    if len(kept_dyn) < 10:
                         if self._validate_scanner_candidate(k_sym, k_meta.get("name", k_sym), k_meta.get("reason", ""), extract_sub_df(pre_batch_df, k_sym)):
                             kept_dyn[k_sym] = k_meta
                 sp["dynamic"] = kept_dyn
 
                 kept_gem = {}
                 for k_sym, k_meta in sorted(sp["gemini"].items(), key=lambda x: x[1].get("last_score", 50), reverse=True):
-                    if len(kept_gem) < 7 and float(k_meta.get("last_score", 50)) >= 45:
+                    if len(kept_gem) < 10:
                         if self._validate_scanner_candidate(k_sym, k_meta.get("name", k_sym), k_meta.get("reason", ""), extract_sub_df(pre_batch_df, k_sym)):
                             kept_gem[k_sym] = k_meta
                 sp["gemini"] = kept_gem
@@ -3920,12 +3940,12 @@ class StockMonitor(hass.Hass):
                 if mode == "Swing":
                     excluded_for_mode |= self.core_only_megacaps
 
-                need_dyn = 10 - len(sp["dynamic"])
+                need_dyn = 5 + max(0, 10 - len(sp["dynamic"]))
                 new_dyn = self._discover_new_dynamic_tickers(excluded_for_mode, strategy_mode=mode, needed=need_dyn)
                 sp["dynamic"].update(new_dyn)
                 excluded_for_mode |= set(sp["dynamic"].keys())
 
-                need_gem = 10 - len(sp["gemini"])
+                need_gem = 5 + max(0, 10 - len(sp["gemini"]))
                 new_gem = self._discover_gemini_scanner_tickers(excluded_for_mode, strategy_mode=mode, needed=need_gem)
                 sp["gemini"].update(new_gem)
 
@@ -3976,7 +3996,7 @@ class StockMonitor(hass.Hass):
                         continue
 
                     fx, _, _ = self._get_fx_to_eur(self._get_symbol_currency(symbol))
-                    price_eur = round(last_raw * fx, 2)
+                    price_eur = last_raw * fx
                     day_chg = round(((last_raw - prev_raw) / prev_raw) * 100.0, 1) if (prev_raw and prev_raw > 0) else None
                     rsi, prev_rsi = self.calculate_rsi_pair(closes)
                     sma50 = self.calculate_sma(closes, self.sma_fast)
@@ -3991,8 +4011,8 @@ class StockMonitor(hass.Hass):
                     rvol = self.calculate_rvol(sub)
                     rs_30d = round(perf_30d - sp500_30d, 1) if (perf_30d is not None and sp500_30d is not None) else None
 
-                    sma50_eur = round(sma50 * fx, 2) if sma50 is not None else None
-                    sma200_eur = round(sma200 * fx, 2) if sma200 is not None else None
+                    sma50_eur = sma50 * fx if sma50 is not None else None
+                    sma200_eur = sma200 * fx if sma200 is not None else None
                     atr_eur = round(atr_raw * fx, 2) if atr_raw is not None else None
                     support_eur = self.calculate_nearest_support(sub, price_eur, sma50_eur, sma200_eur)
 
@@ -4222,7 +4242,7 @@ class StockMonitor(hass.Hass):
                             if last_raw <= 0 or math.isnan(last_raw):
                                 continue
                             fx, _, _ = self._get_fx_to_eur(self._get_symbol_currency(t_sym))
-                            price_eur = round(last_raw * fx, 2)
+                            price_eur = last_raw * fx
                             day_chg = round(((last_raw - prev_raw) / prev_raw) * 100.0, 1) if (prev_raw and prev_raw > 0) else None
                             rsi, prev_rsi = self.calculate_rsi_pair(closes)
                             sma50 = self.calculate_sma(closes, self.sma_fast)
@@ -4233,8 +4253,8 @@ class StockMonitor(hass.Hass):
                             atr_raw = self.calculate_atr(extra_hist)
                             rvol = self.calculate_rvol(extra_hist)
                             rs_30d = round(perf_30d - sp500_30d, 1) if (perf_30d is not None and sp500_30d is not None) else None
-                            sma50_eur = round(sma50 * fx, 2) if sma50 is not None else None
-                            sma200_eur = round(sma200 * fx, 2) if sma200 is not None else None
+                            sma50_eur = sma50 * fx if sma50 is not None else None
+                            sma200_eur = sma200 * fx if sma200 is not None else None
                             atr_eur = round(atr_raw * fx, 2) if atr_raw is not None else None
                             support_eur = self.calculate_nearest_support(extra_hist, price_eur, sma50_eur, sma200_eur)
                             high_20d_eur = None
@@ -4286,7 +4306,6 @@ class StockMonitor(hass.Hass):
                         meta_s = dict(fitted_meta_by_role[mode].get(s) or sp["base"][s])
                         prev_streak = int(sp["base"][s].get("low_streak", 0) or 0)
                         meta_s["low_streak"] = (prev_streak + 1) if float(meta_s.get("last_score", 50)) < 52 else 0
-                        meta_s.pop("reason", None)
                         new_base[s] = meta_s
 
                 for s in role_syms_ordered:
@@ -4297,7 +4316,6 @@ class StockMonitor(hass.Hass):
                         new_gem[s] = dict(fitted_meta_by_role[mode][s])
                     elif len(new_dyn) < 10:
                         m_d = dict(fitted_meta_by_role[mode][s])
-                        m_d.pop("reason", None)
                         new_dyn[s] = m_d
                     elif len(new_gem) < 10:
                         new_gem[s] = dict(fitted_meta_by_role[mode][s])
@@ -4307,7 +4325,6 @@ class StockMonitor(hass.Hass):
                         break
                     if s not in new_base:
                         m_b = dict(fitted_meta_by_role[mode][s])
-                        m_b.pop("reason", None)
                         m_b["low_streak"] = 0
                         new_base[s] = m_b
                         new_dyn.pop(s, None)
@@ -4325,18 +4342,23 @@ class StockMonitor(hass.Hass):
                         m_g["reason"] = m_g.get("reason") or "Fit-Zuordnung"
                         new_gem[s] = m_g
 
-                sp["base"] = new_base
-                sp["dynamic"] = new_dyn
-                sp["gemini"] = new_gem
+                # Wettbewerb: die 20 punktbesten Titel bilden immer den Stammpool.
+                competitive_base = {sym: dict(fitted_meta_by_role[mode][sym]) for sym in role_syms_ordered}
+                sp["base"] = top_base(competitive_base, 20)
+                rest = [sym for sym in role_syms_ordered if sym not in sp["base"]]
+                today = datetime.now().date()
+                dyn_candidates = {sym: dict(fitted_meta_by_role[mode][sym]) for sym in rest if fitted_by_role[mode][sym].get("tier") != "gemini"}
+                gem_candidates = {sym: dict(fitted_meta_by_role[mode][sym]) for sym in rest if fitted_by_role[mode][sym].get("tier") == "gemini"}
+                sp["dynamic"] = rotate_pool({k:v for k,v in sp["dynamic"].items() if k not in sp["base"]}, dyn_candidates, today=today)
+                sp["gemini"] = rotate_pool({k:v for k,v in sp["gemini"].items() if k not in sp["base"]}, gem_candidates, today=today)
 
                 strict_list = [
                     dict(v, mode=mode)
                     for k, v in fitted_by_role[mode].items()
                     if v.get("mode") == mode
                 ]
-                strict_list.sort(key=lambda x: (float(x.get("score") or 0) + min(3.0, float(x.get("rr_ratio") or 0)) * 5.0), reverse=True)
-                balanced_list = self._enforce_sector_balance(strict_list, max_per_sector=10)
-                rankings_by_mode[mode] = balanced_list[:40]
+                strict_list.sort(key=lambda x: float(x.get("score") or 0), reverse=True)
+                rankings_by_mode[mode] = strict_list[:40]
 
             self.scanner_evaluated_items = new_scanner_eval_items
             self.scanner_pool = {
@@ -4413,12 +4435,13 @@ class StockMonitor(hass.Hass):
         else:
             rr_s = ""
         sc = p["score"]
-        min_rr = 1.4 if fit_role == "Swing" else 1.6
+        min_rr = style_config(self.get_investment_style())["crv_swing" if fit_role == "Swing" else "crv_core"]
         crv_badge = " · `Kein Einstieg (CRV)`" if float(p.get("rr_ratio") or 0.0) < min_rr else ""
         s_icon = "🟢" if sc >= 70 else ("🟡" if sc >= 45 else "🔴")
         return (
-            f"{idx}. [**{p['name']}**](#info-{sym}) [➕](#add-{sym}) (`{sym}`){st_str} · *{tier_badge}* · **{p['price']:.2f} €** · "
+            f"{idx}. [**{p['name']}**](#info-{sym}) [➕](#add-{sym}) (`{sym}`){st_str} · *{tier_badge}* · **{self._fmt_eur(p['price'])}** · "
             f"{s_icon} **{sc}/100** (Q:{p['quality']} B:{p['valuation']} M:{p['momentum']} R:{p['risk']}) · RSI {rsi_s}{rr_s}{crv_badge}{fv_str}"
+            + (f" · **KI:** {p.get('reason')}" if p.get("tier") == "gemini" and p.get("reason") else "")
         )
 
     def build_scanner_markdown(self) -> tuple[str, str, str]:
@@ -4449,7 +4472,7 @@ class StockMonitor(hass.Hass):
         for i, p in enumerate(core_new[:3], 1):
             header_lines.append(self._format_scanner_line(i, p, show_status_badge=False))
         header_lines.append("")
-        header_lines.append(f"[📋 Alle {len(core_list)} Core-Aktien ein-/ausblenden](#scanner-core-TOGGLE)")
+        header_lines.append(f"**Core-Rangliste:** {len(core_list)} Titel (unten)")
 
         header_lines.append("")
         header_lines.append("### ⚡ Swing – Neue Chancen")
@@ -4457,7 +4480,7 @@ class StockMonitor(hass.Hass):
         for i, p in enumerate(swing_new[:3], 1):
             header_lines.append(self._format_scanner_line(i, p, show_status_badge=False))
         header_lines.append("")
-        header_lines.append(f"[📋 Alle {len(swing_list)} Swing-Aktien ein-/ausblenden](#scanner-swing-TOGGLE)")
+        header_lines.append(f"**Swing-Rangliste:** {len(swing_list)} Titel (unten)")
         header_lines.append('\n<div style="margin:0;padding:0;font-size:1px;line-height:1px;height:1px;overflow:hidden;">&#8203;</div>')
 
         if promotions:
@@ -4475,14 +4498,14 @@ class StockMonitor(hass.Hass):
         ]
         for i, p in enumerate(core_list, 1):
             core_full_lines.append(self._format_scanner_line(i, p, show_status_badge=True))
-        core_full_lines.append("\n[❌ Core-Rangliste schließen](#scanner-core-TOGGLE)")
+
 
         swing_full_lines = [
             f"### ⚡ Alle {len(swing_list)} Swing-Aktien ({q_mode})\n"
         ]
         for i, p in enumerate(swing_list, 1):
             swing_full_lines.append(self._format_scanner_line(i, p, show_status_badge=True))
-        swing_full_lines.append("\n[❌ Swing-Rangliste schließen](#scanner-swing-TOGGLE)")
+
 
         return "\n".join(header_lines), "\n".join(core_full_lines), "\n".join(swing_full_lines)
 
@@ -4501,10 +4524,47 @@ class StockMonitor(hass.Hass):
         now_ts = time.time()
         active_win = self.is_active_market_window()
         elapsed = now_ts - self.last_market_check_ts
-        if not active_win:
-            if elapsed < (self.off_hours_interval_sec - 15):
+        if not active_win and elapsed < (300 - 15):
+            return
+        if not active_win and not any(self._is_crypto_symbol(t) for t in self.watchlist):
+            if elapsed < self.off_hours_interval_sec - 15:
                 return
         self.check_market(kwargs)
+
+    def scheduled_price_tick(self, kwargs):
+        """Zweiminütiger, gebündelter Preisabruf ohne Vollbewertung."""
+        if not self._quote_tick_lock.acquire(blocking=False):
+            return
+        def work():
+            try:
+                symbols = [t for t in self.watchlist if self.is_active_market_window() or self._is_crypto_symbol(t)]
+                if not symbols:
+                    return
+                df = yf.download(symbols, period="2d", interval="5m", group_by="ticker", progress=False, threads=True)
+                for t in symbols:
+                    try:
+                        sub = df[t] if isinstance(df.columns, pd.MultiIndex) else df
+                        close = float(sub["Close"].dropna().iloc[-1])
+                        if not math.isfinite(close) or close <= 0:
+                            continue
+                        fx, _, _ = self._get_fx_to_eur(self._get_symbol_currency(t))
+                        item = self.last_evaluated_items.get(t)
+                        if item is not None:
+                            item["price"] = close * fx
+                    except Exception as exc:
+                        self.log(f"Kurs-Tick {t}: {exc}", level="DEBUG")
+                depot_md, watch_md = self.build_tables_markdown(self.last_evaluated_items)
+                mob_depot, mob_watch = self.build_mobile_markdown(self.last_evaluated_items)
+                updated = datetime.now().astimezone().isoformat(timespec="seconds")
+                for entity, content in (("sensor.stock_monitor_depot", depot_md), ("sensor.stock_monitor_watchlist", watch_md),
+                                        ("sensor.stock_monitor_depot_mobile", mob_depot), ("sensor.stock_monitor_watchlist_mobile", mob_watch)):
+                    self.set_state(entity, state=updated, attributes={"markdown": self._bounded_ha_text(content)})
+                self.last_quote_ok_ts = time.time()
+            except Exception as exc:
+                self.log(f"Kurs-Tick: {exc}", level="WARNING")
+            finally:
+                self._quote_tick_lock.release()
+        threading.Thread(target=work, daemon=True).start()
 
     def on_briefing_time_changed(self, entity, attribute, old, new, kwargs):
         self._schedule_morning_briefing()
@@ -5109,6 +5169,8 @@ class StockMonitor(hass.Hass):
                     )
             if sig.get("status_level") in ("Gesperrt","Prüfung"): risks.append(("🛑",t,it,sig.get("veto_reason") or "Kauf gesperrt"))
         today=[f"### 🌅 {now_str}","#### 1. Heute zu tun"]+[f"{i+1}. {a}" for i,a in enumerate(actions[:3])]
+        if stock_market_closed(datetime.now()):
+            actions = [a.replace("heute kaufen", "Limit-Order für Montag vorbereiten").replace("Heute kaufen", "Limit-Order für Montag vorbereiten") if "-EUR" not in a else a for a in actions]
         if not actions: today.append("- ✅ **Nichts zu tun.** Keine bestätigte Kauf-, Teilverkaufs- oder Stop-Bedingung.")
         pnl=depot_val-cost
         capital=[
@@ -5137,10 +5199,11 @@ class StockMonitor(hass.Hass):
         if len(cluster)==1: cluster.append("- ✅ Positions- und Sektorlimits eingehalten.")
         scanner=["#### 5. Scanner-Fokus"]
         for o in (scanner_opps or [])[:3]:
-            rr=float(o.get('rr_ratio') or 0); badge="Kein Einstieg (CRV)" if rr < (1.4 if o.get('mode')=='Swing' else 1.6) else "Kaufplan in Detailansicht"
+            rr=float(o.get('rr_ratio') or 0); badge="Neu im Scanner · nicht in Watchlist" if o.get("holding_status") == "NEU" else "Bereits bekannt"
             scanner.append(
                 f"- **{o.get('name')} (`{o.get('ticker')}`)** · Score {o.get('score')} · "
-                f"CRV {self._fmt_de_number(rr, decimals=1)}:1 · *{badge}*"
+                f"CRV {self._fmt_de_number(rr, decimals=1)}:1 · *{badge}* "
+                f"[➕](#add-{o.get('ticker')})"
             )
         if len(scanner)==1: scanner.append("- Keine neuen Scanner-Kandidaten.")
         depot_t=[t for t,_,_ in holdings]; watch_t=[t for t,_ in watch]
@@ -5451,10 +5514,16 @@ class StockMonitor(hass.Hass):
         if not val or val in ("unknown", "unavailable"):
             return
 
+        if val.startswith("chart-FULL_"):
+            ticker = val[len("chart-FULL_"):].upper()
+            item = self.last_evaluated_items.get(ticker) or self.scanner_evaluated_items.get(ticker)
+            if item:
+                threading.Thread(target=lambda: self.generate_stock_chart(ticker, item, self.get_selected_chart_period(), full=True), daemon=True).start()
+            return
         if val == "info-CLOSE":
             self.selected_info_ticker = None
             self.selected_chart_url = ""
-            self.refresh_summary_sensor()
+            self._refresh_analysis_only()
         elif val.startswith("info-GEMINI_REFRESH_"):
             self.handle_info_stock("stock_monitor_info", {"ticker": val[len("info-"):]}, {})
         elif val.startswith("info-"):
@@ -5475,14 +5544,6 @@ class StockMonitor(hass.Hass):
             self.refresh_summary_sensor()
         elif val == "gemini-qa-CLOSE":
             self.handle_clear_qa_event("stock_monitor_clear_qa", {}, {})
-        elif val == "scanner-core-TOGGLE":
-            if self.entity_exists("input_boolean.stock_show_scanner_core_rank"):
-                self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_scanner_core_rank")
-            self.refresh_summary_sensor()
-        elif val == "scanner-swing-TOGGLE":
-            if self.entity_exists("input_boolean.stock_show_scanner_swing_rank"):
-                self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_scanner_swing_rank")
-            self.refresh_summary_sensor()
 
         if self.entity_exists("input_text.stock_ui_action"):
             self.call_service("input_text/set_value", entity_id="input_text.stock_ui_action", value="")
@@ -5497,7 +5558,7 @@ class StockMonitor(hass.Hass):
 
     def on_chart_period_changed(self, entity, attribute, old, new, kwargs):
         if self.selected_info_ticker:
-            self.refresh_summary_sensor()
+            self._refresh_analysis_only()
 
     def get_budget_and_tranche(self) -> tuple[float, float]:
         budget_raw = self.get_state("input_number.stock_available_budget")
@@ -5538,14 +5599,35 @@ class StockMonitor(hass.Hass):
             return mapped
         return "Sonstige"
 
+    def _set_form_status(self, message: str):
+        self.set_state("sensor.stock_monitor_form_status", state=datetime.now().isoformat(timespec="seconds"), attributes={"message": message})
+
+    def _validate_new_ticker(self, ticker: str) -> bool:
+        try:
+            obj = yf.Ticker(ticker)
+            info = obj.fast_info
+            price = info.get("last_price") or info.get("previous_close")
+            if not price:
+                history = obj.history(period="5d", interval="1d")
+                price = float(history["Close"].dropna().iloc[-1]) if history is not None and not history.empty else 0
+            qtype = str((obj.info or {}).get("quoteType") or "") if ticker.endswith("-EUR") else ""
+            return plausible_quote(ticker, price, qtype)
+        except Exception as exc:
+            self.log(f"Ticker-Prüfung {ticker} fehlgeschlagen: {exc}", level="WARNING")
+            return False
+
     def handle_add_stock(self, event_name, data, kwargs):
-        ticker = "-".join(str(data.get("ticker", "")).strip().upper().split())
+        ticker = normalize_symbol(data.get("ticker", ""))
         name = str(data.get("name", "")).strip() or ticker
         buy_in = float(data.get("buy_in", 0) or 0)
         shares = float(data.get("shares", 0) or 0)
 
         if not ticker:
             self.log("Kein Ticker angegeben.", level="WARNING")
+            return
+
+        if not self._validate_new_ticker(ticker):
+            self._set_form_status(f"❌ {ticker}: ungültiger Ticker oder keine plausiblen Kursdaten")
             return
 
         with self._state_guard:
@@ -5655,6 +5737,7 @@ class StockMonitor(hass.Hass):
         strat_log = new_entry.get("strategy", "auto")
         alarm_log = self._price_alert_text(ticker, new_entry, None) or "kein Preisalarm"
         self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log} | {alarm_log}")
+        self._set_form_status(f"✅ {name} gespeichert")
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
         self.run_in(self.check_market, 1)
 
@@ -5830,13 +5913,13 @@ class StockMonitor(hass.Hass):
         if ticker == "CLOSE":
             self.selected_info_ticker = None
             self.selected_chart_url = ""
-            self.refresh_summary_sensor()
+            self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"), attributes={"selected_info_md": "*Aktie im Depot oder in der Watchlist antippen.*", "selected_chart_url": ""})
             return
 
         # Ein erneuter Klick auf dieselbe Aktie aktualisiert die Detailansicht,
         # schließt sie aber nicht. Schließen ist nur noch explizit über CLOSE möglich.
         if ticker == self.selected_info_ticker and not force_gemini:
-            self.refresh_summary_sensor()
+            self._refresh_analysis_only()
             return
 
         scanner_tickers = {
@@ -5849,10 +5932,42 @@ class StockMonitor(hass.Hass):
             if item is None and ticker in scanner_tickers:
                 item = self._build_on_demand_scanner_item(ticker)
             if item:
-                self._get_feed_news_7d(ticker)
                 self._prefill_add_stock_form(ticker, item.get("name", ticker), (item.get("vol_profile") or {}).get("role"))
                 self._request_gemini_async(ticker, item, force=force_gemini)
-        self.refresh_summary_sensor()
+        self._refresh_analysis_only()
+        if item:
+            threading.Thread(target=lambda: self._get_feed_news_7d(ticker), daemon=True).start()
+
+    def _refresh_analysis_only(self):
+        """Analyse-Text sofort publizieren; Diagramm erst im Hintergrund rendern."""
+        ticker = self.selected_info_ticker
+        item = (self.last_evaluated_items.get(ticker) or self.scanner_evaluated_items.get(ticker)) if ticker else None
+        if not item:
+            return
+        guide = item.get("action_guide") or ""
+        try:
+            cfg = self.watchlist.get(ticker, {})
+            buy_in = float(cfg.get("buy_in", 0) or 0)
+            shares = float(cfg.get("shares", 0) or 0)
+            if not item.get("is_etf"):
+                guide = self.build_action_guide(item["name"], ticker, item["price"], item.get("day_chg_pct"), item.get("fx",1), buy_in, shares,
+                    float(self.alert_state.get(ticker,{}).get("initial_shares") or shares), item.get("pnl_pct"), item.get("rsi"), item.get("sma50"),
+                    item.get("sma200"), item.get("sma200_slope"), item.get("macd_bullish"), item.get("perf_30d_pct"),
+                    item.get("rel_strength_30d"), item.get("atr"), item.get("support"), item.get("zones") or {},
+                    item.get("weight_pct"), sum(float(it.get("pos_value") or 0) for it in self.last_evaluated_items.values() if it),
+                    item.get("trailing_stop_price"), item.get("trailing_triggered",False), item.get("rvol"), item.get("days_to_earnings"),
+                    item.get("fundamentals") or {}, item.get("deep_fin") or {}, item.get("fair_value") or {}, item.get("pillars") or {},
+                    item.get("signal") or {}, item.get("rr_ratio") or 0, item.get("vol_profile") or {}, self.alert_state.get(ticker,{}).get("entry_thesis"))
+        except Exception as exc:
+            self.log(f"Analyse-Text {ticker}: {exc}", level="WARNING")
+        if ticker in self.gemini_cache and self.gemini_cache[ticker]:
+            guide += "\n\n### KI-Zweitmeinung\n" + self.gemini_cache[ticker]
+        self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"), attributes={"selected_info_md": self._bounded_ha_text(guide), "selected_chart_url": "", "friendly_name": "StockMonitor Detailanalyse"})
+        def render():
+            url = self.generate_stock_chart(ticker, item, self.get_selected_chart_period())
+            if ticker == self.selected_info_ticker:
+                self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"), attributes={"selected_info_md": self._bounded_ha_text(guide), "selected_chart_url": url, "friendly_name": "StockMonitor Detailanalyse"})
+        threading.Thread(target=render, daemon=True).start()
 
     def handle_scanner_add_stock(self, event_name, data, kwargs):
         """Übernimmt einen Scanner-Treffer idempotent direkt in die Watchlist."""
@@ -5903,19 +6018,19 @@ class StockMonitor(hass.Hass):
                 self.call_service("input_boolean/toggle", entity_id="input_boolean.stock_show_briefing")
             self.refresh_summary_sensor()
 
-    def generate_stock_chart(self, ticker: str, item: dict, period_label: str) -> str:
+    def generate_stock_chart(self, ticker: str, item: dict, period_label: str, full: bool = False) -> str:
         target_www = sm_paths.normalize(str(getattr(self, "www_dir", "") or sm_paths.WWW_DIR).strip())
         os.makedirs(target_www, exist_ok=True)
-        chart_path = os.path.join(target_www, "stock_chart.png")
+        chart_path = os.path.join(target_www, f"stock_chart_{re.sub(r'[^A-Za-z0-9_-]', '_', ticker)}_{re.sub(r'[^A-Za-z0-9_-]', '_', period_label)}{'_full' if full else ''}.png")
         if Figure is None or FigureCanvasAgg is None:
             return ""
         opts = tuple(self._chart_bool(x, d) for x, d in (
             ("input_boolean.stock_chart_show_sma", True), ("input_boolean.stock_chart_show_levels", True),
             ("input_boolean.stock_chart_show_stop", True), ("input_boolean.stock_chart_show_buy_in", True),
             ("input_boolean.stock_chart_show_volume", True), ("input_boolean.stock_chart_show_rsi", True)))
-        cache_key = (ticker, period_label, round(float(item.get("price") or 0), 2), opts)
+        cache_key = (ticker, period_label, opts, full)
         cached = self._chart_cache.get(cache_key)
-        if cached and time.time() - float(cached.get("ts", 0)) < 60 and os.path.exists(chart_path):
+        if cached and time.time() - float(cached.get("ts", 0)) < 600 and os.path.exists(chart_path):
             return str(cached.get("url") or "")
         try:
             fx = float(item.get("fx") or 1.0)
@@ -5937,7 +6052,7 @@ class StockMonitor(hass.Hass):
             rows = 1 + int(show_vol) + int(show_rsi)
             heights = [3.2] + ([1.0] if show_vol else []) + ([1.0] if show_rsi else [])
             with self._plot_lock:
-                fig = Figure(figsize=(12.5, 4.8 + 1.4 * (rows - 1)), dpi=160, facecolor="#111827")
+                fig = Figure(figsize=((12.5 if full else 8), (4.8 if full else 3.5) + (1.4 if full else 1.0) * (rows - 1)), dpi=(160 if full else 110), facecolor="#111827")
                 FigureCanvasAgg(fig)
                 axes = fig.subplots(rows, 1, sharex=True, gridspec_kw={"height_ratios": heights}) if rows > 1 else [fig.add_subplot(1, 1, 1)]
                 if not isinstance(axes, (list, np.ndarray)):
@@ -5973,7 +6088,10 @@ class StockMonitor(hass.Hass):
                     ar.plot(closes.index, rsi_s.values, color="#22d3ee", lw=1.2); ar.axhline(70, color="#ef4444", ls="--", lw=.8); ar.axhline(30, color="#22c55e", ls="--", lw=.8); ar.set_ylim(0,100); ar.set_ylabel("RSI", color="#9ca3af", fontsize=8); ar.tick_params(colors="#9ca3af", labelsize=7); ar.grid(True, color="#374151", ls=":", lw=.4)
                 axes[-1].xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%H:%M" if period_label == "1 Tag" else "%d.%m.%y"))
                 fig.tight_layout(); tmp = f"{chart_path}.{os.getpid()}.tmp.png"; fig.savefig(tmp, facecolor=fig.get_facecolor(), bbox_inches="tight"); os.replace(tmp, chart_path)
-            url = f"/local/stock_chart.png?v={int(time.time())}"; self._chart_cache = {cache_key: {"ts": time.time(), "url": url}}; return url
+            url = f"/local/{os.path.basename(chart_path)}?v={int(time.time())}"
+            with self._chart_cache_lock:
+                self._chart_cache[cache_key] = {"ts": time.time(), "url": url}
+            return url
         except Exception as e:
             self.log(f"Chart-Fehler ({ticker}): {e}", level="WARNING"); return ""
 
@@ -6022,14 +6140,14 @@ class StockMonitor(hass.Hass):
     ) -> float:
         mult = float((vol_prof or {}).get("atr_sl_mult", 2.5))
         a = atr if (atr is not None and atr > 0) else (price * 0.04)
-        atr_stop = round(max(0.01, price - mult * a), 2)
+        atr_stop = round(max((10 ** -eur_decimals(price)), price - mult * a), eur_decimals(price))
 
         if support is not None and support < price * 0.985 and a > 0:
-            struct_stop = round(max(0.01, support - 0.5 * a), 2)
+            struct_stop = round(max((10 ** -eur_decimals(price)), support - 0.5 * a), eur_decimals(price))
             diff_in_atr = abs(struct_stop - atr_stop) / a
             if diff_in_atr <= 1.25:
                 if mult >= 2.5:
-                    return round(max(0.01, min(atr_stop, struct_stop)), 2)
+                    return round(max((10 ** -eur_decimals(price)), min(atr_stop, struct_stop)), eur_decimals(price))
                 if struct_stop <= price - (1.2 * a):
                     return struct_stop
         return atr_stop
@@ -6038,7 +6156,7 @@ class StockMonitor(hass.Hass):
         """CRV inklusive Kauf- und Verkaufsgebühr."""
         fee = self.order_fee_eur if order_fee_eur is None else max(0.0, float(order_fee_eur))
         use_qty = float(qty) if qty is not None and qty > 0 else max(1.0, 1000.0 / max(0.01, entry_price))
-        risk = max(0.01, (entry_price - stop_loss) * use_qty + (2.0 * fee))
+        risk = max(10 ** -eur_decimals(entry_price), (entry_price - stop_loss) * use_qty + (2.0 * fee))
         reward = max(0.0, (target_price - entry_price) * use_qty - (2.0 * fee))
         return round(reward / risk, 2)
 
@@ -6049,6 +6167,8 @@ class StockMonitor(hass.Hass):
         entry_price: float | None = None,
     ) -> dict:
         entry = float(entry_price or price)
+        precision = eur_decimals(entry)
+        min_px = 10 ** -precision
         a = atr if (atr is not None and atr > 0) else (entry * 0.035)
         support_for_entry = support if support is not None and support < entry else None
         base_pullback_sl = self.calculate_smart_sl(entry, support_for_entry, atr, vol_prof)
@@ -6060,9 +6180,9 @@ class StockMonitor(hass.Hass):
                 candidates.append(high_20d - 0.6 * a)
             if sma50 is not None and (entry * 0.88) <= sma50 < entry:
                 candidates.append(sma50 - 0.4 * a)
-            min_tech_sl = round(max(0.01, entry - 2.2 * a), 2)
-            max_tech_sl = round(max(0.01, entry - 1.2 * a), 2)
-            active_sl = round(max(base_pullback_sl, min(max_tech_sl, max(min_tech_sl, max(candidates) if candidates else entry - 1.6 * a))), 2)
+            min_tech_sl = round(max(min_px, entry - 2.2 * a), precision)
+            max_tech_sl = round(max(min_px, entry - 1.2 * a), precision)
+            active_sl = round(max(base_pullback_sl, min(max_tech_sl, max(min_tech_sl, max(candidates) if candidates else entry - 1.6 * a))), precision)
             stop_mode_lbl = "Breakout-/Momentum-Stopp"
         else:
             active_sl = base_pullback_sl
@@ -6070,13 +6190,13 @@ class StockMonitor(hass.Hass):
         raw_t1 = float(zones.get("sell_1") or (entry * 1.14))
         raw_t2 = float(zones.get("sell_2") or (entry * 1.25))
         raw_t3 = float(zones.get("sell_3") or (entry * 1.38))
-        plausible_t2_cap = round(max(raw_t1 * 1.06, entry + 4.8 * a), 2)
-        eff_t2 = round(min(raw_t2, plausible_t2_cap), 2)
+        plausible_t2_cap = round(max(raw_t1 * 1.06, entry + 4.8 * a), precision)
+        eff_t2 = round(min(raw_t2, plausible_t2_cap), precision)
         crv_1 = self.calculate_rr_ratio(entry, raw_t1, active_sl)
         crv_2 = self.calculate_rr_ratio(entry, eff_t2, active_sl)
         crv_3 = self.calculate_rr_ratio(entry, raw_t3, active_sl)
-        weighted_crv = round(0.20 * crv_1 + 0.80 * crv_2, 2)
-        eval_crv = round(min(crv_2, weighted_crv) if crv_2 > 0 else weighted_crv, 2)
+        weighted_crv = round(0.20 * crv_1 + 0.80 * crv_2, precision)
+        eval_crv = round(min(crv_2, weighted_crv) if crv_2 > 0 else weighted_crv, precision)
         return {"entry_price": entry, "stop_loss": active_sl, "stop_mode": stop_mode_lbl, "setup_type": setup_type,
                 "target_1": raw_t1, "target_2": eff_t2, "target_3": raw_t3,
                 "crv_1": crv_1, "crv_2": crv_2, "crv_3": crv_3, "weighted_crv": weighted_crv, "eval_crv": eval_crv}
@@ -6147,7 +6267,7 @@ class StockMonitor(hass.Hass):
         eb_g = deep_fin.get("ebitda_growth_yoy_pct")
 
         has_fund = any(x is not None for x in (rev_g, op_m, fcf, dil))
-        q = 50.0 if has_fund else 38.0
+        q = 50.0
 
         if rev_g is not None and periods_ok:
             rg = float(rev_g)
@@ -6207,7 +6327,7 @@ class StockMonitor(hass.Hass):
         fwd_pe = fundamentals.get("forward_pe")
         peg = fundamentals.get("peg_ratio")
         has_val = bool(has_intrinsic_fv or (fwd_pe is not None and fwd_pe > 0) or (peg is not None and peg > 0))
-        v = 50.0 if has_val else 42.0
+        v = 50.0
 
         if is_swing:
             slow_growth = rev_g is not None and periods_ok and float(rev_g) < 0.10
@@ -6256,13 +6376,10 @@ class StockMonitor(hass.Hass):
                 m += 12.0
             elif rsi >= 75.0:
                 m -= 10.0
-        if price <= buy_zone:
-            m += 8.0
-        elif price >= sell_zone:
-            m -= 6.0
+        # Kaufzone wirkt im Einstiegssignal, nicht nochmals im Momentum.
         momentum = int(round(max(0.0, min(100.0, m))))
 
-        r = 75.0 if has_fund else 55.0
+        r = 60.0
         dte = fundamentals.get("debt_to_equity")
         if dte is not None:
             dte_val = float(dte)
@@ -6329,7 +6446,8 @@ class StockMonitor(hass.Hass):
             fv_txt = f"Konsens {self._fmt_eur(fair_value['analyst_consensus_eur'])}"
         alert_text = self._price_alert_text(ticker, self.watchlist.get(ticker) or {}, {"price": price}) or "–"
         lines = [head, meta, "", "### Auf einen Blick", "| Kennzahl | Wert |", "|---|---|",
-                 f"| Kurs / Position | {self._fmt_eur(price)} · {pos_txt} |", f"| Strategie | {role} |",
+                 f"| Kurs / Position | {self._fmt_eur(price)} · {pos_txt} |",
+                 f"| Kaufkurs (Buy-In) | {self._fmt_eur(buy_in) if buy_in > 0 else '–'} |", f"| Strategie | {role} · Anlagestil {self.get_investment_style()} |",
                  f"| Kauf 1 / Stopp | {self._fmt_eur(zones.get('buy_1'))} / **{self._fmt_eur(stop)}** |",
                  f"| Preisalarme | {alert_text} |",
                  f"| Ziele | {self._fmt_eur(zones.get('sell_1'))} · {self._fmt_eur(zones.get('sell_2'))} · {self._fmt_eur(zones.get('sell_3'))} |",
@@ -6337,6 +6455,9 @@ class StockMonitor(hass.Hass):
         if not is_holding:
             plan_mult = (sig.get("tranche_mult") or 1.0) if sig.get("is_buy") else (0.5 if sig.get("watch_status") == "ready" else 0.0)
             plan = self.calculate_position_plan([zones.get("buy_1"), zones.get("buy_2"), zones.get("buy_3")], stop, plan_mult, total_depot_value, self._is_crypto_symbol(ticker))
+            if plan["stages"]:
+                first = plan["stages"][0]
+                lines += [f"**Kaufen: {self._fmt_de_number(first['qty'], decimals=6, trim=True)} Stk. · Limit {self._fmt_eur(first['limit'])} · ca. {self._fmt_eur(first['amount'], decimals=0)}**", f"*Score {pillars['total']}, CRV {rr_ratio:.1f}:1, Anlagestil {self.get_investment_style()}*"]
             lines += ["", "#### Konkreter Kaufplan", "| Stufe | Limit | Stück | Betrag |", "|---|---:|---:|---:|"]
             for st in plan["stages"]:
                 lines.append(
@@ -6412,7 +6533,7 @@ class StockMonitor(hass.Hass):
         if not cats:
             lines.append("- Keine relevanten Yahoo- oder KI-Termine in den nächsten 30 Tagen erfasst.")
 
-        lines.append("#### Yahoo-News (letzte 7 Tage)")
+        lines.append("#### News")
         yahoo_news = self._get_feed_news_7d(ticker)[:3]
         for n in yahoo_news:
             headline = str(n.get("headline") or "Meldung").replace("[", "(").replace("]", ")")
@@ -6421,7 +6542,7 @@ class StockMonitor(hass.Hass):
             meta_news = " · ".join(x for x in (str(n.get("date") or "").strip(), str(n.get("source") or "").strip()) if x)
             lines.append(f"- {headline_out}" + (f" — {meta_news}" if meta_news else ""))
         if not yahoo_news:
-            lines.append("- Keine Yahoo-News der letzten 7 Tage verfügbar.")
+            lines.append("- Keine News der letzten 7 Tage verfügbar.")
 
         lines += ["", "---", f"### 🤖 KI Investmentanalyse{ai_age}"]
         if not self.license_client.has_active_subscription(): lines.append("🔒 *Abo-Feature.*")
@@ -7126,12 +7247,12 @@ class StockMonitor(hass.Hass):
             days_to_earnings = self.get_days_to_earnings(ticker, symbol) if not lightweight else None
 
             fx, fx_status, fx_estimated = self._get_fx_to_eur(currency)
-            price_eur = round(last_price * fx, 2)
-            sma50_eur = round(sma50 * fx, 2) if sma50 is not None else None
-            sma200_eur = round(sma200 * fx, 2) if sma200 is not None else None
-            high_20d_eur = round(high_20d_raw * fx, 2) if high_20d_raw is not None else None
-            low_10d_eur = round(low_10d_raw * fx, 2) if low_10d_raw is not None else None
-            atr_eur = round(atr * fx, 2) if atr is not None else None
+            price_eur = last_price * fx
+            sma50_eur = sma50 * fx if sma50 is not None else None
+            sma200_eur = sma200 * fx if sma200 is not None else None
+            high_20d_eur = high_20d_raw * fx if high_20d_raw is not None else None
+            low_10d_eur = low_10d_raw * fx if low_10d_raw is not None else None
+            atr_eur = atr * fx if atr is not None else None
             support_eur = self.calculate_nearest_support(hist, price_eur, sma50_eur, sma200_eur) if not lightweight else None
 
             fundamentals = self.get_fundamentals_cached(symbol)
@@ -7181,6 +7302,8 @@ class StockMonitor(hass.Hass):
         reason: str = "Initial",
     ) -> dict:
         a = atr if (atr is not None and atr > 0) else (ref_price * 0.035)
+        precision = eur_decimals(ref_price)
+        min_px = 10 ** -precision
         t1, t2, t3 = (vol_prof or {}).get("target_pcts", (0.20, 0.35, 0.50))
 
         candidates = []
@@ -7194,36 +7317,36 @@ class StockMonitor(hass.Hass):
             candidates.append(sma200)
 
         if candidates:
-            buy_1 = round(max(candidates), 2)
+            buy_1 = round(max(candidates), precision)
         else:
-            buy_1 = round(max(0.01, ref_price - 1.0 * a), 2)
+            buy_1 = round(max(min_px, ref_price - 1.0 * a), precision)
 
-        buy_1 = max(round(ref_price * 0.88, 2), buy_1)
-        buy_2 = round(max(ref_price * 0.78, max(0.01, buy_1 - 1.0 * a)), 2)
-        buy_3 = round(max(ref_price * 0.70, max(0.01, buy_1 - 2.0 * a)), 2)
+        buy_1 = max(round(ref_price * 0.88, precision), buy_1)
+        buy_2 = round(max(ref_price * 0.78, max(min_px, buy_1 - 1.0 * a)), precision)
+        buy_3 = round(max(ref_price * 0.70, max(min_px, buy_1 - 2.0 * a)), precision)
 
         if buy_in > 0:
             if ref_price < buy_in * 0.80:
-                sell_1 = round(max(ref_price * (1.0 + t1), ref_price + 2.5 * a), 2)
-                sell_2 = round(max(sell_1 * 1.12, buy_in), 2)
-                sell_3 = round(max(buy_in * (1.0 + t1), sell_2 * 1.15), 2)
+                sell_1 = round(max(ref_price * (1.0 + t1), ref_price + 2.5 * a), precision)
+                sell_2 = round(max(sell_1 * 1.12, buy_in), precision)
+                sell_3 = round(max(buy_in * (1.0 + t1), sell_2 * 1.15), precision)
             else:
                 base_ref = max(buy_in, ref_price * 0.96)
-                sell_1 = round(max(base_ref * (1.0 + t1), ref_price + 2.2 * a), 2)
-                sell_2 = round(max(base_ref * (1.0 + t2), sell_1 + 1.5 * a), 2)
-                sell_3 = round(max(base_ref * (1.0 + t3), sell_2 + 1.8 * a), 2)
+                sell_1 = round(max(base_ref * (1.0 + t1), ref_price + 2.2 * a), precision)
+                sell_2 = round(max(base_ref * (1.0 + t2), sell_1 + 1.5 * a), precision)
+                sell_3 = round(max(base_ref * (1.0 + t3), sell_2 + 1.8 * a), precision)
         else:
-            sell_1 = round(max(ref_price * (1.0 + t1), ref_price + 2.2 * a), 2)
-            sell_2 = round(max(ref_price * (1.0 + t2), sell_1 + 1.5 * a), 2)
-            sell_3 = round(max(ref_price * (1.0 + t3), sell_2 + 1.8 * a), 2)
+            sell_1 = round(max(ref_price * (1.0 + t1), ref_price + 2.2 * a), precision)
+            sell_2 = round(max(ref_price * (1.0 + t2), sell_1 + 1.5 * a), precision)
+            sell_3 = round(max(ref_price * (1.0 + t3), sell_2 + 1.8 * a), precision)
 
-        sell_2 = max(sell_2, round(sell_1 * 1.08, 2))
-        sell_3 = max(sell_3, round(sell_2 * 1.08, 2))
+        sell_2 = max(sell_2, round(sell_1 * 1.08, precision))
+        sell_3 = max(sell_3, round(sell_2 * 1.08, precision))
 
         return {
             "buy_1": buy_1, "buy_2": buy_2, "buy_3": buy_3,
             "sell_1": sell_1, "sell_2": sell_2, "sell_3": sell_3,
-            "anchor_price": round(ref_price, 2),
+            "anchor_price": round(ref_price, precision),
             "anchor_atr": round(a, 4),
             "anchored_date": datetime.now().strftime("%Y-%m-%d"),
             "anchored_time": datetime.now().strftime("%H:%M"),
@@ -7280,19 +7403,19 @@ class StockMonitor(hass.Hass):
                 if cand_buy_1 > old_buy_1:
                     damped_up = old_buy_1 + (cand_buy_1 - old_buy_1) * 0.35
                     capped_up = min(damped_up, old_buy_1 * 1.025)
-                    adj_buy_1 = round(capped_up, 2)
+                    adj_buy_1 = round(capped_up, eur_decimals(capped_up))
                     reason_lbl = "Tagesabschluss (gedämpft +)"
                 elif cand_buy_1 < old_buy_1:
-                    adj_buy_1 = round(old_buy_1, 2)
+                    adj_buy_1 = round(old_buy_1, eur_decimals(old_buy_1))
                     reason_lbl = "Tagesabschluss (Kauf 1 gehalten)"
                 else:
-                    adj_buy_1 = round(old_buy_1, 2)
+                    adj_buy_1 = round(old_buy_1, eur_decimals(old_buy_1))
                     reason_lbl = "Tagesabschluss"
 
                 a_val = cur_a
                 raw_z["buy_1"] = adj_buy_1
-                raw_z["buy_2"] = round(min(float(raw_z["buy_2"]), max(0.01, adj_buy_1 - 1.0 * a_val)), 2)
-                raw_z["buy_3"] = round(min(float(raw_z["buy_3"]), max(0.01, adj_buy_1 - 2.0 * a_val)), 2)
+                raw_z["buy_2"] = round(min(float(raw_z["buy_2"]), max(10 ** -eur_decimals(adj_buy_1), adj_buy_1 - 1.0 * a_val)), eur_decimals(adj_buy_1))
+                raw_z["buy_3"] = round(min(float(raw_z["buy_3"]), max(10 ** -eur_decimals(adj_buy_1), adj_buy_1 - 2.0 * a_val)), eur_decimals(adj_buy_1))
                 raw_z["anchor_reason"] = reason_lbl
 
             raw_z["trend_regime"] = cur_regime
@@ -7306,8 +7429,7 @@ class StockMonitor(hass.Hass):
         base_mult = 1.00 if (rsi is not None and rsi < self.rsi_oversold) else (0.75 if (rsi is not None and rsi < 42.0) else 0.55)
         if rr_ratio >= 3.2:
             base_mult = min(1.0, base_mult + 0.15)
-        pct_lbl = int(round(base_mult * 100))
-        return base_mult, f"{pct_lbl}% Tranche"
+        return base_mult, "risikoangepasst"
 
     def evaluate_signal(
         self,
@@ -7568,13 +7690,13 @@ class StockMonitor(hass.Hass):
                 entry_price=entry_ref,
             )
             eff_rr = swing_eval["eval_crv"]
-            min_rr_a = 1.8
-            min_rr_b = 1.4
+            min_rr_a = style_config(self.get_investment_style())["crv_swing"]
+            min_rr_b = min_rr_a
         else:
             core_stop = self.calculate_smart_sl(entry_ref, support if support is not None and support < entry_ref else None, atr, vol_prof)
             eff_rr = self.calculate_core_crv(entry_ref, zones, core_stop)
-            min_rr_a = 2.0
-            min_rr_b = 1.6
+            min_rr_a = style_config(self.get_investment_style())["crv_core"]
+            min_rr_b = min_rr_a
 
         warn_suffix = f" [⚠️ Warnung: {status_reason}]" if status_level == "Warnung" else ""
         smart_sl_eval = swing_eval["stop_loss"] if swing_eval else self.calculate_smart_sl(price, support, atr, vol_prof)
@@ -7616,7 +7738,7 @@ class StockMonitor(hass.Hass):
                     "text": f"⛔ Aktuell kein Kauf – Grund: {clean_r}",
                 }
 
-            if total_score < 65:
+            if total_score < style_config(self.get_investment_style())["score_b"]:
                 parts_sc = []
                 if is_death:
                     parts_sc.append("Death Cross")
@@ -7637,10 +7759,10 @@ class StockMonitor(hass.Hass):
                 if swing_eval
                 else f"CRV {eff_rr:.1f}:1"
             )
-            if total_score >= 75 and eff_rr >= min_rr_a and class_a_trigger is not None:
+            if total_score >= style_config(self.get_investment_style())["score_a"] and eff_rr >= min_rr_a and class_a_trigger is not None:
                 mult, w_label = self._rsi_tranche_weight(rsi, eff_rr)
                 market_downgrade = self.market_cautious
-                mult = round(mult * fv_tranche_scale, 2)
+                mult = tranche_fraction(total_score, eff_rr, rsi, self.market_cautious, self.get_investment_style()) * fv_tranche_scale
                 why_a = f"{class_a_trigger}, Score {total_score}/100, {crv_detail_tag} ({role})"
                 return {
                     "is_buy": True,
@@ -7660,8 +7782,8 @@ class StockMonitor(hass.Hass):
                     "text": f"🟢 Kaufen – {'Klasse B (Marktampel)' if market_downgrade else 'Klasse A'} ({role}): {why_a}{warn_suffix}",
                 }
 
-            if total_score >= 65 and eff_rr >= min_rr_b and class_b_trigger is not None:
-                mult_b = round(min(0.50, 0.50 * fv_tranche_scale), 2)
+            if total_score >= style_config(self.get_investment_style())["score_b"] and eff_rr >= min_rr_b and class_b_trigger is not None:
+                mult_b = tranche_fraction(total_score, eff_rr, rsi, self.market_cautious, self.get_investment_style()) * fv_tranche_scale
                 why_b = f"{class_b_trigger}, Score {total_score}/100, {crv_detail_tag} ({role})"
                 return {
                     "is_buy": True,
@@ -7674,7 +7796,7 @@ class StockMonitor(hass.Hass):
                     "zone_level": zone_level,
                     "score": float(total_score) + (eff_rr * 4.0),
                     "tranche_mult": mult_b,
-                    "weight_label": "Klasse B · max. 50% Tranche",
+                    "weight_label": "Klasse B",
                     "buy_reason": why_b,
                     "swing_eval": swing_eval,
                     "watch_status": "buy",
@@ -7687,8 +7809,8 @@ class StockMonitor(hass.Hass):
             elif in_buy_zone:
                 wait_hint = f"in Kaufzone {zone_level}, warte auf Stabilisierung"
             else:
-                wait_hint = f"warte auf Kaufzone 1 ({buy_zone:.2f} €)"
-            near_ready = bool(price <= buy_zone * 1.03 and total_score >= 65 and eff_rr >= min_rr_b)
+                wait_hint = f"warte auf Kaufzone 1 ({self._fmt_eur(buy_zone)})"
+            near_ready = bool(price <= buy_zone * 1.03 and total_score >= style_config(self.get_investment_style())["score_b"] and eff_rr >= min_rr_b)
             return {
                 "is_buy": False,
                 # Ein hoher Score allein ist noch kein Signal. Erst ein echter
@@ -7763,7 +7885,7 @@ class StockMonitor(hass.Hass):
             }
 
         if price >= zones["sell_3"] and not s3_done:
-            q_trim, e_trim, q_str = _calc_trim(0.20)
+            q_trim, e_trim, q_str = _calc_trim(sell_one_fraction(self.get_investment_style(), total_score))
             rem_q = max(0.0, round(shares - q_trim, 4))
             rem_str = f"{rem_q:.3f} {unit_lbl}" if is_crypto else f"{int(round(rem_q))} {unit_lbl}"
             return {
@@ -7778,7 +7900,7 @@ class StockMonitor(hass.Hass):
             }
 
         if price >= zones["sell_2"] and not s2_done:
-            q_trim, e_trim, q_str = _calc_trim(0.20)
+            q_trim, e_trim, q_str = _calc_trim(sell_one_fraction(self.get_investment_style(), total_score))
             rem_q = max(0.0, round(shares - q_trim, 4))
             rem_str = f"{rem_q:.3f} {unit_lbl}" if is_crypto else f"{int(round(rem_q))} {unit_lbl}"
             return {
@@ -7793,7 +7915,7 @@ class StockMonitor(hass.Hass):
             }
 
         if price >= zones["sell_1"] and not s1_done:
-            q_trim, e_trim, q_str = _calc_trim(0.20)
+            q_trim, e_trim, q_str = _calc_trim(sell_one_fraction(self.get_investment_style(), total_score))
             rem_q = max(0.0, round(shares - q_trim, 4))
             rem_str = f"{rem_q:.3f} {unit_lbl}" if is_crypto else f"{int(round(rem_q))} {unit_lbl}"
             return {
@@ -7841,11 +7963,11 @@ class StockMonitor(hass.Hass):
                 if swing_eval
                 else f"CRV {eff_rr:.1f}:1"
             )
-            if in_buy_zone and total_score >= 75 and eff_rr >= min_rr_a and full_stabilization:
+            if in_buy_zone and total_score >= style_config(self.get_investment_style())["score_a"] and eff_rr >= min_rr_a and full_stabilization:
                 mult, w_label = self._rsi_tranche_weight(rsi, eff_rr)
                 if w_pct >= warn_w:
                     mult = min(mult, 0.50)
-                mult = round(mult * fv_tranche_scale, 2)
+                mult = tranche_fraction(total_score, eff_rr, rsi, self.market_cautious, self.get_investment_style()) * fv_tranche_scale
                 why_add_a = f"Kaufzone {max(zone_level, 1)} erreicht, Score {total_score}/100, {crv_add_tag}"
                 return {
                     "is_buy": True, "is_actionable": True, "opp_class": "A",
@@ -7857,15 +7979,15 @@ class StockMonitor(hass.Hass):
                     "swing_eval": swing_eval,
                     "text": f"🟢 Nachkaufen – Klasse A: {why_add_a}{warn_suffix}{overweight_hint}{time_stop_suffix}",
                 }
-            if in_buy_zone and total_score >= 65 and eff_rr >= min_rr_b and early_stabilization:
-                mult_b = round(min(0.50, 0.50 * fv_tranche_scale), 2)
+            if in_buy_zone and total_score >= style_config(self.get_investment_style())["score_b"] and eff_rr >= min_rr_b and early_stabilization:
+                mult_b = tranche_fraction(total_score, eff_rr, rsi, self.market_cautious, self.get_investment_style()) * fv_tranche_scale
                 why_add_b = f"Kaufzone {max(zone_level, 1)}, Score {total_score}/100, {crv_add_tag}"
                 return {
                     "is_buy": True, "is_actionable": True, "opp_class": "B",
                     "sell_category": None, "sell_stage": 0, "status_level": status_level,
                     "veto_reason": None, "zone_level": max(zone_level, 1),
                     "score": float(total_score) + 5.0, "tranche_mult": mult_b,
-                    "weight_label": "Klasse B · max. 50% Tranche",
+                    "weight_label": "Klasse B",
                     "buy_reason": why_add_b,
                     "swing_eval": swing_eval,
                     "text": f"🟢 Nachkaufen – Klasse B: {why_add_b}{warn_suffix}{overweight_hint}{time_stop_suffix}",
@@ -7977,6 +8099,9 @@ class StockMonitor(hass.Hass):
 
     @classmethod
     def _fmt_eur(cls, value, decimals: int = 2, fallback: str = "–") -> str:
+        number = cls._finite_number(value)
+        if number is not None and decimals == 2:
+            decimals = eur_decimals(number)
         text = cls._fmt_de_number(value, decimals=decimals, fallback=fallback)
         if text == fallback:
             return fallback
@@ -8217,10 +8342,10 @@ class StockMonitor(hass.Hass):
         stop = self._finite_number(stop_loss)
         if stop is None:
             return visible
-        stop_rounded = round(stop, 2)
+        stop_rounded = float(stop)
         for key in ("buy_1", "buy_2", "buy_3"):
             value = self._finite_number(visible.get(key))
-            if value is None or round(value, 2) <= stop_rounded:
+            if value is None or float(value) <= stop_rounded:
                 visible[key] = None
         return visible
 
@@ -8373,8 +8498,7 @@ class StockMonitor(hass.Hass):
         reason = ""
         match = re.search(r"\*\*Kurz gesagt:\*\*\s*(.+)", text)
         if match:
-            first = re.split(r"(?<=[.!?])\s+", match.group(1).strip())[0].strip().strip("*")
-            reason = first if len(first) <= 170 else first[:167].rstrip() + "…"
+            reason = match.group(1).strip().strip("*")[:600]
         return verdict, reason
 
     def _ai_line(self, ticker: str, item: dict, disk_cache: dict | None) -> str:
@@ -8508,90 +8632,38 @@ class StockMonitor(hass.Hass):
         return datetime.fromtimestamp(ok_ts).strftime("%d.%m. %H:%M"), bool(stale)
 
     def _build_fifo_tax_compact_md(self) -> str:
-        """Kompakte Cockpit-Zusammenfassung; Details bleiben im Portfolio."""
         self._recalculate_estimated_taxes()
         th = self.trade_history or {}
-        realized = float(th.get("realized_pnl_eur", 0.0) or 0.0)
-        taxes = float(th.get("taxes_eur", 0.0) or 0.0)
-        net = realized - taxes
-        return (
-            f"**Realisierte Gewinne/Verluste:** {self._fmt_signed_eur(realized)}  \n"
-            f"**Steuern geschätzt:** {self._fmt_eur(taxes)} · **nach Steuerschätzung:** {self._fmt_signed_eur(net)}  \n"
-            f"[Ausführliche FIFO-Übersicht im Portfolio →](./portfolio)"
-        )
+        yr = str(datetime.now().year)
+        pnl = sum(float((th.get(k) or {}).get(yr) or 0) for k in ("realized_stock_by_year", "realized_etf_by_year", "realized_crypto_taxable_by_year", "realized_crypto_taxfree_by_year"))
+        tax = (th.get("estimated_taxes_by_year") or {}).get(yr, 0)
+        return (f"**Steuern · {yr}**  \n**Realisierte G&V:** {self._fmt_signed_eur(pnl)}  \n"
+                f"**Gebühren:** {self._fmt_eur(th.get('fees_eur',0))}  \n**Steuern geschätzt:** {self._fmt_eur(tax)}  \n"
+                f"[Ausführliche Übersicht im Portfolio →](#steuern)")
 
     def _build_fifo_tax_summary_md(self) -> str:
-        """Ausführliche, aber HA-state-sichere FIFO- und Steuerübersicht."""
         self._recalculate_estimated_taxes()
         th = self.trade_history or {}
-        total = float(th.get("realized_pnl_eur", 0.0) or 0.0)
-        fees = float(th.get("fees_eur", 0.0) or 0.0)
-        taxes = float(th.get("taxes_eur", 0.0) or 0.0)
-        net = total - taxes
-
-        parts = [
-            "### 🧾 FIFO, Gebühren & Steuern",
-            "| Kennzahl | Wert |",
-            "|---|---:|",
-            f"| Realisierte Gewinne/Verluste gesamt | **{self._fmt_signed_eur(total)}** |",
-            f"| Gebühren gesamt | **{self._fmt_eur(fees)}** |",
-            f"| Geschätzte Steuern | **{self._fmt_eur(taxes)}** |",
-            f"| Nach Steuerschätzung | **{self._fmt_signed_eur(net)}** |",
-        ]
-
-        stock_map = th.get("realized_stock_by_year") or {}
-        etf_map = th.get("realized_etf_by_year") or {}
-        crypto_short_map = th.get("realized_crypto_taxable_by_year") or {}
-        crypto_free_map = th.get("realized_crypto_taxfree_by_year") or {}
-        tax_map = th.get("estimated_taxes_by_year") or {}
-        years = sorted(
-            {str(y) for m in (stock_map, etf_map, crypto_short_map, crypto_free_map, tax_map) for y in m},
-            reverse=True,
-        )
-        parts += ["", "#### Jahresübersicht", "| Jahr | Aktien | ETF | Krypto ≤ 1 Jahr | Krypto > 1 Jahr | Steuer geschätzt |", "|---:|---:|---:|---:|---:|---:|"]
-        if years:
-            for year in years:
-                parts.append(
-                    f"| {year} | {self._fmt_signed_eur(stock_map.get(year, 0.0))} | "
-                    f"{self._fmt_signed_eur(etf_map.get(year, 0.0))} | "
-                    f"{self._fmt_signed_eur(crypto_short_map.get(year, 0.0))} | "
-                    f"{self._fmt_signed_eur(crypto_free_map.get(year, 0.0))} | "
-                    f"{self._fmt_eur(tax_map.get(year, 0.0))} |"
-                )
-        else:
-            parts.append("| – | Noch keine realisierten Verkäufe | – | – | – | – |")
-
-        sells = [t for t in (th.get("trades") or []) if isinstance(t, dict) and str(t.get("type") or "").upper() == "SELL"]
-        parts += ["", "#### Letzte realisierte Verkäufe (max. 25)", "| Datum | Titel | Menge | Verkauf | FIFO-Kosten | Gebühren | G&V |", "|---|---|---:|---:|---:|---:|---:|"]
-        if sells:
-            for trade in reversed(sells[-25:]):
-                qty = self._finite_number(trade.get("shares"), 0.0) or 0.0
-                price = self._finite_number(trade.get("price"), 0.0) or 0.0
-                parts.append(
-                    f"| {str(trade.get('date') or '–')[:10]} | `{trade.get('ticker') or '–'}` | "
-                    f"{self._fmt_de_number(qty, decimals=4, trim=True)} | {self._fmt_eur(qty * price)} | "
-                    f"{self._fmt_eur(trade.get('fifo_cost_eur'))} | {self._fmt_eur(trade.get('fee'))} | "
-                    f"**{self._fmt_signed_eur(trade.get('realized_pnl_eur'))}** |"
-                )
-        else:
-            parts.append("| – | Noch keine Verkäufe importiert | – | – | – | – | – |")
-
-        lot_rows = []
-        for ticker, lots in sorted((th.get("fifo_lots") or {}).items()):
-            valid_lots = [lot for lot in (lots or []) if isinstance(lot, dict) and float(lot.get("shares") or 0.0) > 0]
-            if not valid_lots:
-                continue
-            shares = sum(float(lot.get("shares") or 0.0) for lot in valid_lots)
-            cost = sum(float(lot.get("shares") or 0.0) * float(lot.get("price") or 0.0) + float(lot.get("fee") or 0.0) for lot in valid_lots)
-            lot_rows.append((ticker, len(valid_lots), shares, cost))
-        parts += ["", "#### Offene FIFO-Lots", "| Titel | Lots | Bestand | FIFO-Kostenbasis |", "|---|---:|---:|---:|"]
-        if lot_rows:
-            for ticker, lot_count, shares, cost in lot_rows:
-                parts.append(f"| `{ticker}` | {lot_count} | {self._fmt_de_number(shares, decimals=4, trim=True)} | {self._fmt_eur(cost)} |")
-        else:
-            parts.append("| – | – | Keine offenen Lots | – |")
-
-        parts += ["", f"<small>⚠️ {th.get('tax_estimate_notice', 'Grobe Schätzung, keine Steuerberatung.')}</small>"]
+        yr = str(datetime.now().year)
+        stock = th.get("realized_stock_by_year") or {}
+        etf = th.get("realized_etf_by_year") or {}
+        crypto = th.get("realized_crypto_taxable_by_year") or {}
+        free = th.get("realized_crypto_taxfree_by_year") or {}
+        taxes = th.get("estimated_taxes_by_year") or {}
+        pnl = sum(float(m.get(yr,0) or 0) for m in (stock, etf, crypto, free))
+        parts = ["### 🧾 Steuern", f"#### Aktuelles Jahr {yr}", "| Kennzahl | Wert |", "|---|---:|",
+                 f"| Realisierte G&V | {self._fmt_signed_eur(pnl)} |", f"| Gebühren gesamt | {self._fmt_eur(th.get('fees_eur',0))} |",
+                 f"| Geschätzte Steuer (nach Einbehalt) | {self._fmt_eur(taxes.get(yr,0))} |",
+                 f"| Verlusttopf Aktien | {self._fmt_eur(th.get('loss_carry_stock_eur',0))} |",
+                 f"| Verlusttopf Sonstige | {self._fmt_eur(th.get('loss_carry_other_eur',0))} |",
+                 f"| Bereits einbehaltene Steuer | {self._fmt_eur(th.get('paid_tax_eur',0))} |",
+                 "", "#### Jahresübersicht vergangener Jahre", "| Jahr | Aktien | ETF | Krypto ≤ 1 Jahr | Krypto > 1 Jahr | Steuer geschätzt |", "|---:|---:|---:|---:|---:|---:|"]
+        years = sorted(({str(y) for m in (stock,etf,crypto,free,taxes) for y in m}) - {yr}, reverse=True)
+        for year in years:
+            parts.append(f"| {year} | {self._fmt_signed_eur(stock.get(year,0))} | {self._fmt_signed_eur(etf.get(year,0))} | {self._fmt_signed_eur(crypto.get(year,0))} | {self._fmt_signed_eur(free.get(year,0))} | {self._fmt_eur(taxes.get(year,0))} |")
+        if not years:
+            parts.append("| – | Keine Vorjahresdaten | – | – | – | – |")
+        parts.append("<small>Steuerschätzung ohne Gewähr, keine Steuerberatung. Einträge über Helfer im Bereich Einstellungen.</small>")
         return "\n".join(parts)
 
     @staticmethod
@@ -8636,12 +8708,12 @@ class StockMonitor(hass.Hass):
             if item is None:
                 item = self._build_on_demand_scanner_item(t)
             if item and item.get("is_etf"):
-                selected_chart_url = self.generate_stock_chart(t, item, self.get_selected_chart_period())
+                selected_chart_url = ""
                 selected_info_md = item.get("action_guide") or ""
                 item = None
             if item:
                 period_label = self.get_selected_chart_period()
-                selected_chart_url = self.generate_stock_chart(t, item, period_label)
+                selected_chart_url = ""
                 cfg = self.watchlist.get(t, {})
                 buy_in = float(cfg.get("buy_in", 0) or 0)
                 shares = float(cfg.get("shares", 0) or 0)
@@ -8738,6 +8810,11 @@ class StockMonitor(hass.Hass):
             "risk_ampel_md": self._bounded_ha_text(risk_ampel_md, 1500),
             "depot_pie_url": self.last_pie_url,
         })
+
+    def _prewarm_urgent_charts(self):
+        for ticker, item in list(self.last_evaluated_items.items()):
+            if item and item.get("is_actionable"):
+                self.generate_stock_chart(ticker, item, self.get_selected_chart_period())
 
     def _periodic_license_tick(self, kwargs):
         prev_pro = bool((self.last_license_status or {}).get("pro_active", (self.last_license_status or {}).get("valid")))
@@ -8885,273 +8962,279 @@ class StockMonitor(hass.Hass):
         evaluated_items = {}
         etf_flags_changed = False
         for ticker, cfg in sorted_items:
-            mdata = market_cache.get(ticker)
-            deep_fin = deep_cache.get(ticker, {})
-            buy_in = float(cfg.get("buy_in", 0) or 0)
-            shares = float(cfg.get("shares", 0) or 0)
+            try:
+                mdata = market_cache.get(ticker)
+                deep_fin = deep_cache.get(ticker, {})
+                buy_in = float(cfg.get("buy_in", 0) or 0)
+                shares = float(cfg.get("shares", 0) or 0)
 
-            if mdata is None:
+                if mdata is None:
+                    evaluated_items[ticker] = None
+                    continue
+
+                quote_type = str((mdata.get("fundamentals") or {}).get("quote_type") or "").upper()
+                if self._is_etf_ticker(ticker) or quote_type in ("ETF", "MUTUALFUND"):
+                    if str(cfg.get("asset_type") or "").lower() != "etf":
+                        with self._state_guard:
+                            if ticker in self.watchlist:
+                                self.watchlist[ticker]["asset_type"] = "etf"
+                                etf_flags_changed = True
+                    evaluated_items[ticker] = self._build_etf_item(ticker, cfg, mdata, total_depot_value)
+                    continue
+
+                price = mdata["price"]
+                rsi = mdata["rsi"]
+                prev_rsi = mdata["prev_rsi"]
+                sma50 = mdata["sma50"]
+                sma200 = mdata["sma200"]
+                sma200_slope = mdata["sma200_slope"]
+                sma200_slope_60 = mdata["sma200_slope_60d"]
+                lower_hl = mdata["lower_hl"]
+                high_20d = mdata["high_20d"]
+                macd_bullish = mdata["macd_bullish"]
+                perf_30d_pct = mdata["perf_30d_pct"]
+                perf_90d_pct = mdata["perf_90d_pct"]
+                perf_180d_pct = mdata["perf_180d_pct"]
+                atr = mdata["atr"]
+                support = mdata["support"]
+                rvol = mdata["rvol"]
+                days_to_earnings = mdata["days_to_earnings"]
+                fundamentals = mdata.get("fundamentals", {})
+
+                rel_strength_30d = (
+                    round(perf_30d_pct - self.last_sp500_30d_pct, 1)
+                    if (perf_30d_pct is not None and self.last_sp500_30d_pct is not None)
+                    else None
+                )
+
+                fair_value = self.calculate_fair_value_scenarios(price, mdata["fx"], fundamentals, deep_fin, ticker)
+
+                with self._state_guard:
+                    t_state = self.alert_state.setdefault(ticker, self._default_ticker_state())
+                    manual_fixed_role = t_state.get("fixed_role") if t_state.get("fixed_role") in ("Core", "Swing") else None
+
+                vol_prof = self.get_volatility_profile(
+                    ticker, price, atr, fundamentals, cfg, 60, manual_fixed_role,
+                    sma50=sma50, sma200=sma200, rel_strength_30d=rel_strength_30d, rvol=rvol, deep_fin=deep_fin
+                )
+
+                with self._state_guard:
+                    pnl_pct = round(((price - buy_in) / buy_in) * 100.0, 1) if buy_in > 0 else None
+                    pos_value = round(price * shares, 2) if (buy_in > 0 and shares > 0) else None
+                    pnl_eur = round((price - buy_in) * shares, 2) if (buy_in > 0 and shares > 0) else None
+                    weight_pct = round((pos_value / total_depot_value) * 100.0, 1) if (pos_value and total_depot_value > 0) else None
+
+                    zones, z_updated = self.get_or_update_anchored_zones(
+                        ticker, price, buy_in, sma50, sma200, sma200_slope, atr, support, vol_prof
+                    )
+                    if z_updated:
+                        state_changed = True
+
+                    trailing_stop_price = None
+                    trailing_triggered = False
+                    anchored_stop = None
+                    anchored_stop_triggered = False
+                    stop_reanchored = False
+                    position_age_days = 0
+                    if buy_in > 0 and shares > 0:
+                        if not t_state.get("position_started_at"):
+                            t_state["position_started_at"] = datetime.now().strftime("%Y-%m-%d")
+                            state_changed = True
+                        position_age_days = self._trading_days_since(t_state.get("position_started_at"))
+                        prev_anchored = self._finite_number(t_state.get("anchored_stop"))
+                        prev_anchor_meta = (
+                            t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
+                            t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
+                        )
+                        anchored_stop, anchored_stop_triggered, stop_reanchored = self._update_anchored_stop_state(
+                            t_state, price, buy_in, support, atr, vol_prof
+                        )
+                        cur_anchor_meta = (
+                            t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
+                            t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
+                        )
+                        if stop_reanchored or prev_anchored != anchored_stop or prev_anchor_meta != cur_anchor_meta:
+                            state_changed = True
+                        if stop_reanchored:
+                            self.log(
+                                f"Stopp für {ticker} einmalig vom aktuellen Kurs {price:.2f} € neu verankert: {anchored_stop:.2f} €"
+                            )
+                        peak = t_state.get("peak_price")
+                        if peak is None or price > float(peak):
+                            peak = round(price, 2)
+                            t_state["peak_price"] = peak
+                            state_changed = True
+
+                        peak_f = float(peak)
+                        gain_from_buy_pct = ((peak_f - buy_in) / buy_in) * 100.0 if buy_in > 0 else 0.0
+                        act_pct = float(vol_prof.get("tsl_activate_pct", 12.0))
+                        if gain_from_buy_pct >= act_pct:
+                            prev_floor = t_state.get("tsl_floor")
+                            new_floor = self.compute_atr_structure_tsl(
+                                price=price,
+                                current_peak=peak_f,
+                                prev_floor=float(prev_floor) if prev_floor is not None else None,
+                                atr=atr,
+                                support=support,
+                                role=vol_prof.get("role", "Core"),
+                            )
+                            if prev_floor is None or abs(new_floor - float(prev_floor)) >= 0.01:
+                                t_state["tsl_floor"] = new_floor
+                                state_changed = True
+                            trailing_stop_price = new_floor
+                    target_1_floor = buy_in if t_state.get("sell_1") else None
+                    active_stop_loss = max([x for x in (anchored_stop, trailing_stop_price, target_1_floor) if x is not None], default=None)
+                    valid_trailing_break = bool(trailing_stop_price is not None and price <= trailing_stop_price)
+                    valid_target_floor_break = bool(target_1_floor is not None and price <= target_1_floor)
+                    trailing_stop_price = active_stop_loss
+                    trailing_triggered = bool(anchored_stop_triggered or valid_trailing_break or valid_target_floor_break)
+
+                    entry_for_crv = zones["buy_1"] if buy_in <= 0 else price
+                    if vol_prof.get("role") == "Swing":
+                        sw_info = self.calculate_swing_stop_and_crv(
+                            price=price, zones=zones, support=support, atr=atr,
+                            sma50=sma50, high_20d=high_20d, low_10d=mdata.get("low_10d"),
+                            setup_type="pullback", vol_prof=vol_prof, entry_price=entry_for_crv,
+                        )
+                        smart_sl = sw_info["stop_loss"]
+                        rr_ratio = sw_info["eval_crv"]
+                    else:
+                        smart_sl = active_stop_loss or self.calculate_smart_sl(entry_for_crv, support if support is not None and support < entry_for_crv else None, atr, vol_prof)
+                        rr_ratio = self.calculate_core_crv(entry_for_crv, zones, smart_sl)
+
+                    pillars = self.calculate_four_pillars(
+                        price, rsi, sma50, sma200, zones["buy_1"], zones["sell_1"],
+                        macd_bullish, rel_strength_30d, fundamentals, deep_fin,
+                        fair_value, mdata["fx"], weight_pct, pnl_pct, vol_prof.get("role", "Core")
+                    )
+                    sig = self.evaluate_signal(
+                        ticker, price, buy_in, shares,
+                        float(t_state.get("initial_shares") or shares),
+                        pnl_pct, rsi, prev_rsi, sma50, sma200, sma200_slope, zones,
+                        weight_pct, trailing_stop_price, trailing_triggered,
+                        fundamentals, deep_fin, fair_value, pillars["total"], rel_strength_30d, rvol,
+                        high_20d, rr_ratio, mdata["day_chg_pct"], vol_prof, lower_hl, 0.0,
+                        support=support, atr=atr, low_10d=mdata.get("low_10d"),
+                        days_to_earnings=days_to_earnings, entry_price_for_crv=entry_for_crv, position_age_days=position_age_days
+                    )
+                    if sig.get("swing_eval"):
+                        rr_ratio = sig["swing_eval"]["eval_crv"]
+                    sig["active_stop_loss"] = active_stop_loss or smart_sl
+                    display_zones = self._buy_zones_above_stop(zones, sig["active_stop_loss"])
+                    if sig.get("is_buy") and not any(display_zones.get(k) is not None for k in ("buy_1", "buy_2", "buy_3")):
+                        sig["is_buy"] = False
+                        sig["tranche_mult"] = 0.0
+                        sig["buy_reason"] = None
+                        sig["text"] = "Keine Kaufstufe oberhalb des aktiven Stopps – nicht aufstocken."
+
+                    if sig.get("is_buy"):
+                        self.log_buy_signal_for_backtest(ticker, cfg.get("name", ticker), price, pillars["total"], vol_prof.get("role", "Core"))
+
+                    if buy_in > 0 and shares > 0:
+                        s_stage = int(sig.get("sell_stage") or 0)
+                        if s_stage == 1 and not t_state.get("sell_1"):
+                            t_state["sell_1"] = True
+                            t_state["anchored_stop"] = round(max(float(t_state.get("anchored_stop") or 0.01), buy_in), 2)
+                            sig["active_stop_loss"] = t_state["anchored_stop"]
+                            state_changed = True
+                            self.send_ha_push(f"Teilziel 1: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                        elif s_stage == 2 and not t_state.get("sell_2"):
+                            t_state["sell_2"] = True
+                            state_changed = True
+                            self.send_ha_push(f"Teilziel 2: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                        elif s_stage == 3 and not t_state.get("sell_3"):
+                            t_state["sell_3"] = True
+                            state_changed = True
+                            self.send_ha_push(f"Teilziel 3: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+                        elif s_stage == 4 and not t_state.get("trailing_stop"):
+                            t_state["trailing_stop"] = True
+                            state_changed = True
+                            self.send_ha_push(f"Stopp ausgelöst: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
+
+                    if sig.get("is_buy"):
+                        z_lvl = int(sig.get("zone_level") or 1)
+                        now_ts_b = time.time()
+                        last_b_ts = float(t_state.get("last_buy_push_ts") or 0.0)
+                        if (not t_state.get("buy") or int(t_state.get("buy_zone_level") or 0) != z_lvl) and (now_ts_b - last_b_ts) >= self.buy_cooldown_sec:
+                            t_state["buy"] = True
+                            t_state["buy_zone_level"] = z_lvl
+                            t_state["last_buy_push_ts"] = now_ts_b
+                            state_changed = True
+                            self.send_ha_push(f"Kauf-Setup: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="buy")
+                    else:
+                        if t_state.get("buy"):
+                            t_state["buy"] = False
+                            t_state["buy_zone_level"] = 0
+                            state_changed = True
+
+                    if sma50 is not None and sma200 is not None:
+                        prev_c = t_state.get("cross")
+                        if sma50 >= sma200 * (1 + self.cross_buffer) and prev_c != "golden":
+                            t_state["cross"] = "golden"
+                            state_changed = True
+                        elif sma50 < sma200 * (1 - self.cross_buffer) and prev_c != "death":
+                            t_state["cross"] = "death"
+                            state_changed = True
+
+                    # Ein nach Ziel 1 angehobener Stopp kann zusätzliche Kaufstufen
+                    # ungültig machen; deshalb unmittelbar vor allen Ausgaben erneut filtern.
+                    display_zones = self._buy_zones_above_stop(zones, sig.get("active_stop_loss"))
+                    action_guide = self.build_action_guide(
+                        cfg.get("name", ticker), ticker, price, mdata["day_chg_pct"], mdata["fx"],
+                        buy_in, shares, float(t_state.get("initial_shares") or shares), pnl_pct,
+                        rsi, sma50, sma200, sma200_slope, macd_bullish, perf_30d_pct, rel_strength_30d,
+                        atr, support, display_zones, weight_pct, total_depot_value, trailing_stop_price,
+                        trailing_triggered, rvol, days_to_earnings, fundamentals, deep_fin,
+                        fair_value, pillars, sig, rr_ratio, vol_prof, t_state.get("entry_thesis")
+                    )
+
+                    evaluated_items[ticker] = {
+                        "name": cfg.get("name", ticker),
+                        "price": price,
+                        "day_chg_pct": mdata["day_chg_pct"],
+                        "fx": mdata["fx"],
+                        "pnl_pct": pnl_pct,
+                        "pos_value": pos_value,
+                        "pnl_eur": pnl_eur,
+                        "weight_pct": weight_pct,
+                        "rsi": rsi,
+                        "sma50": sma50,
+                        "sma200": sma200,
+                        "sma200_slope": sma200_slope,
+                        "sma200_slope_60d": sma200_slope_60,
+                        "macd_bullish": macd_bullish,
+                        "perf_30d_pct": perf_30d_pct,
+                        "perf_90d_pct": perf_90d_pct,
+                        "perf_180d_pct": perf_180d_pct,
+                        "rel_strength_30d": rel_strength_30d,
+                        "atr": atr,
+                        "support": support,
+                        "rvol": rvol,
+                        "days_to_earnings": days_to_earnings,
+                        "fundamentals": fundamentals,
+                        "deep_fin": deep_fin,
+                        "fair_value": fair_value,
+                        "pillars": pillars,
+                        "total_score": pillars["total"],
+                        "zones": display_zones,
+                        "buy_zone": next((display_zones.get(k) for k in ("buy_1", "buy_2", "buy_3") if display_zones.get(k) is not None), None),
+                        "sell_zone": zones["sell_1"],
+                        "trailing_stop_price": trailing_stop_price,
+                        "active_stop_loss": active_stop_loss or smart_sl,
+                        "position_age_days": position_age_days,
+                        "trailing_triggered": trailing_triggered,
+                        "rr_ratio": rr_ratio,
+                        "vol_profile": vol_prof,
+                        "signal": sig,
+                        "is_actionable": bool(sig.get("is_actionable")),
+                        "recommendation": sig["text"],
+                        "action_guide": action_guide,
+                    }
+
+            except Exception as exc:
+                self.log(f"Marktcheck: {ticker} übersprungen: {exc}", level="WARNING")
                 evaluated_items[ticker] = None
                 continue
-
-            quote_type = str((mdata.get("fundamentals") or {}).get("quote_type") or "").upper()
-            if self._is_etf_ticker(ticker) or quote_type in ("ETF", "MUTUALFUND"):
-                if str(cfg.get("asset_type") or "").lower() != "etf":
-                    with self._state_guard:
-                        if ticker in self.watchlist:
-                            self.watchlist[ticker]["asset_type"] = "etf"
-                            etf_flags_changed = True
-                evaluated_items[ticker] = self._build_etf_item(ticker, cfg, mdata, total_depot_value)
-                continue
-
-            price = mdata["price"]
-            rsi = mdata["rsi"]
-            prev_rsi = mdata["prev_rsi"]
-            sma50 = mdata["sma50"]
-            sma200 = mdata["sma200"]
-            sma200_slope = mdata["sma200_slope"]
-            sma200_slope_60 = mdata["sma200_slope_60d"]
-            lower_hl = mdata["lower_hl"]
-            high_20d = mdata["high_20d"]
-            macd_bullish = mdata["macd_bullish"]
-            perf_30d_pct = mdata["perf_30d_pct"]
-            perf_90d_pct = mdata["perf_90d_pct"]
-            perf_180d_pct = mdata["perf_180d_pct"]
-            atr = mdata["atr"]
-            support = mdata["support"]
-            rvol = mdata["rvol"]
-            days_to_earnings = mdata["days_to_earnings"]
-            fundamentals = mdata.get("fundamentals", {})
-
-            rel_strength_30d = (
-                round(perf_30d_pct - self.last_sp500_30d_pct, 1)
-                if (perf_30d_pct is not None and self.last_sp500_30d_pct is not None)
-                else None
-            )
-
-            fair_value = self.calculate_fair_value_scenarios(price, mdata["fx"], fundamentals, deep_fin, ticker)
-
-            with self._state_guard:
-                t_state = self.alert_state.setdefault(ticker, self._default_ticker_state())
-                manual_fixed_role = t_state.get("fixed_role") if t_state.get("fixed_role") in ("Core", "Swing") else None
-
-            vol_prof = self.get_volatility_profile(
-                ticker, price, atr, fundamentals, cfg, 60, manual_fixed_role,
-                sma50=sma50, sma200=sma200, rel_strength_30d=rel_strength_30d, rvol=rvol, deep_fin=deep_fin
-            )
-
-            with self._state_guard:
-                pnl_pct = round(((price - buy_in) / buy_in) * 100.0, 1) if buy_in > 0 else None
-                pos_value = round(price * shares, 2) if (buy_in > 0 and shares > 0) else None
-                pnl_eur = round((price - buy_in) * shares, 2) if (buy_in > 0 and shares > 0) else None
-                weight_pct = round((pos_value / total_depot_value) * 100.0, 1) if (pos_value and total_depot_value > 0) else None
-
-                zones, z_updated = self.get_or_update_anchored_zones(
-                    ticker, price, buy_in, sma50, sma200, sma200_slope, atr, support, vol_prof
-                )
-                if z_updated:
-                    state_changed = True
-
-                trailing_stop_price = None
-                trailing_triggered = False
-                anchored_stop = None
-                anchored_stop_triggered = False
-                stop_reanchored = False
-                position_age_days = 0
-                if buy_in > 0 and shares > 0:
-                    if not t_state.get("position_started_at"):
-                        t_state["position_started_at"] = datetime.now().strftime("%Y-%m-%d")
-                        state_changed = True
-                    position_age_days = self._trading_days_since(t_state.get("position_started_at"))
-                    prev_anchored = self._finite_number(t_state.get("anchored_stop"))
-                    prev_anchor_meta = (
-                        t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
-                        t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
-                    )
-                    anchored_stop, anchored_stop_triggered, stop_reanchored = self._update_anchored_stop_state(
-                        t_state, price, buy_in, support, atr, vol_prof
-                    )
-                    cur_anchor_meta = (
-                        t_state.get("stop_valid"), t_state.get("stop_anchor_version"),
-                        t_state.get("stop_anchored_at"), t_state.get("stop_reanchored_from_legacy"),
-                    )
-                    if stop_reanchored or prev_anchored != anchored_stop or prev_anchor_meta != cur_anchor_meta:
-                        state_changed = True
-                    if stop_reanchored:
-                        self.log(
-                            f"Stopp für {ticker} einmalig vom aktuellen Kurs {price:.2f} € neu verankert: {anchored_stop:.2f} €"
-                        )
-                    peak = t_state.get("peak_price")
-                    if peak is None or price > float(peak):
-                        peak = round(price, 2)
-                        t_state["peak_price"] = peak
-                        state_changed = True
-
-                    peak_f = float(peak)
-                    gain_from_buy_pct = ((peak_f - buy_in) / buy_in) * 100.0 if buy_in > 0 else 0.0
-                    act_pct = float(vol_prof.get("tsl_activate_pct", 12.0))
-                    if gain_from_buy_pct >= act_pct:
-                        prev_floor = t_state.get("tsl_floor")
-                        new_floor = self.compute_atr_structure_tsl(
-                            price=price,
-                            current_peak=peak_f,
-                            prev_floor=float(prev_floor) if prev_floor is not None else None,
-                            atr=atr,
-                            support=support,
-                            role=vol_prof.get("role", "Core"),
-                        )
-                        if prev_floor is None or abs(new_floor - float(prev_floor)) >= 0.01:
-                            t_state["tsl_floor"] = new_floor
-                            state_changed = True
-                        trailing_stop_price = new_floor
-                target_1_floor = buy_in if t_state.get("sell_1") else None
-                active_stop_loss = max([x for x in (anchored_stop, trailing_stop_price, target_1_floor) if x is not None], default=None)
-                valid_trailing_break = bool(trailing_stop_price is not None and price <= trailing_stop_price)
-                valid_target_floor_break = bool(target_1_floor is not None and price <= target_1_floor)
-                trailing_stop_price = active_stop_loss
-                trailing_triggered = bool(anchored_stop_triggered or valid_trailing_break or valid_target_floor_break)
-
-                entry_for_crv = zones["buy_1"] if buy_in <= 0 else price
-                if vol_prof.get("role") == "Swing":
-                    sw_info = self.calculate_swing_stop_and_crv(
-                        price=price, zones=zones, support=support, atr=atr,
-                        sma50=sma50, high_20d=high_20d, low_10d=mdata.get("low_10d"),
-                        setup_type="pullback", vol_prof=vol_prof, entry_price=entry_for_crv,
-                    )
-                    smart_sl = sw_info["stop_loss"]
-                    rr_ratio = sw_info["eval_crv"]
-                else:
-                    smart_sl = active_stop_loss or self.calculate_smart_sl(entry_for_crv, support if support is not None and support < entry_for_crv else None, atr, vol_prof)
-                    rr_ratio = self.calculate_core_crv(entry_for_crv, zones, smart_sl)
-
-                pillars = self.calculate_four_pillars(
-                    price, rsi, sma50, sma200, zones["buy_1"], zones["sell_1"],
-                    macd_bullish, rel_strength_30d, fundamentals, deep_fin,
-                    fair_value, mdata["fx"], weight_pct, pnl_pct, vol_prof.get("role", "Core")
-                )
-                sig = self.evaluate_signal(
-                    ticker, price, buy_in, shares,
-                    float(t_state.get("initial_shares") or shares),
-                    pnl_pct, rsi, prev_rsi, sma50, sma200, sma200_slope, zones,
-                    weight_pct, trailing_stop_price, trailing_triggered,
-                    fundamentals, deep_fin, fair_value, pillars["total"], rel_strength_30d, rvol,
-                    high_20d, rr_ratio, mdata["day_chg_pct"], vol_prof, lower_hl, 0.0,
-                    support=support, atr=atr, low_10d=mdata.get("low_10d"),
-                    days_to_earnings=days_to_earnings, entry_price_for_crv=entry_for_crv, position_age_days=position_age_days
-                )
-                if sig.get("swing_eval"):
-                    rr_ratio = sig["swing_eval"]["eval_crv"]
-                sig["active_stop_loss"] = active_stop_loss or smart_sl
-                display_zones = self._buy_zones_above_stop(zones, sig["active_stop_loss"])
-                if sig.get("is_buy") and not any(display_zones.get(k) is not None for k in ("buy_1", "buy_2", "buy_3")):
-                    sig["is_buy"] = False
-                    sig["tranche_mult"] = 0.0
-                    sig["buy_reason"] = None
-                    sig["text"] = "Keine Kaufstufe oberhalb des aktiven Stopps – nicht aufstocken."
-
-                if sig.get("is_buy"):
-                    self.log_buy_signal_for_backtest(ticker, cfg.get("name", ticker), price, pillars["total"], vol_prof.get("role", "Core"))
-
-                if buy_in > 0 and shares > 0:
-                    s_stage = int(sig.get("sell_stage") or 0)
-                    if s_stage == 1 and not t_state.get("sell_1"):
-                        t_state["sell_1"] = True
-                        t_state["anchored_stop"] = round(max(float(t_state.get("anchored_stop") or 0.01), buy_in), 2)
-                        sig["active_stop_loss"] = t_state["anchored_stop"]
-                        state_changed = True
-                        self.send_ha_push(f"Teilziel 1: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
-                    elif s_stage == 2 and not t_state.get("sell_2"):
-                        t_state["sell_2"] = True
-                        state_changed = True
-                        self.send_ha_push(f"Teilziel 2: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
-                    elif s_stage == 3 and not t_state.get("sell_3"):
-                        t_state["sell_3"] = True
-                        state_changed = True
-                        self.send_ha_push(f"Teilziel 3: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
-                    elif s_stage == 4 and not t_state.get("trailing_stop"):
-                        t_state["trailing_stop"] = True
-                        state_changed = True
-                        self.send_ha_push(f"Stopp ausgelöst: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="sell")
-
-                if sig.get("is_buy"):
-                    z_lvl = int(sig.get("zone_level") or 1)
-                    now_ts_b = time.time()
-                    last_b_ts = float(t_state.get("last_buy_push_ts") or 0.0)
-                    if (not t_state.get("buy") or int(t_state.get("buy_zone_level") or 0) != z_lvl) and (now_ts_b - last_b_ts) >= self.buy_cooldown_sec:
-                        t_state["buy"] = True
-                        t_state["buy_zone_level"] = z_lvl
-                        t_state["last_buy_push_ts"] = now_ts_b
-                        state_changed = True
-                        self.send_ha_push(f"Kauf-Setup: {cfg.get('name', ticker)} ({ticker})", sig["text"], category="buy")
-                else:
-                    if t_state.get("buy"):
-                        t_state["buy"] = False
-                        t_state["buy_zone_level"] = 0
-                        state_changed = True
-
-                if sma50 is not None and sma200 is not None:
-                    prev_c = t_state.get("cross")
-                    if sma50 >= sma200 * (1 + self.cross_buffer) and prev_c != "golden":
-                        t_state["cross"] = "golden"
-                        state_changed = True
-                    elif sma50 < sma200 * (1 - self.cross_buffer) and prev_c != "death":
-                        t_state["cross"] = "death"
-                        state_changed = True
-
-                # Ein nach Ziel 1 angehobener Stopp kann zusätzliche Kaufstufen
-                # ungültig machen; deshalb unmittelbar vor allen Ausgaben erneut filtern.
-                display_zones = self._buy_zones_above_stop(zones, sig.get("active_stop_loss"))
-                action_guide = self.build_action_guide(
-                    cfg.get("name", ticker), ticker, price, mdata["day_chg_pct"], mdata["fx"],
-                    buy_in, shares, float(t_state.get("initial_shares") or shares), pnl_pct,
-                    rsi, sma50, sma200, sma200_slope, macd_bullish, perf_30d_pct, rel_strength_30d,
-                    atr, support, display_zones, weight_pct, total_depot_value, trailing_stop_price,
-                    trailing_triggered, rvol, days_to_earnings, fundamentals, deep_fin,
-                    fair_value, pillars, sig, rr_ratio, vol_prof, t_state.get("entry_thesis")
-                )
-
-                evaluated_items[ticker] = {
-                    "name": cfg.get("name", ticker),
-                    "price": price,
-                    "day_chg_pct": mdata["day_chg_pct"],
-                    "fx": mdata["fx"],
-                    "pnl_pct": pnl_pct,
-                    "pos_value": pos_value,
-                    "pnl_eur": pnl_eur,
-                    "weight_pct": weight_pct,
-                    "rsi": rsi,
-                    "sma50": sma50,
-                    "sma200": sma200,
-                    "sma200_slope": sma200_slope,
-                    "sma200_slope_60d": sma200_slope_60,
-                    "macd_bullish": macd_bullish,
-                    "perf_30d_pct": perf_30d_pct,
-                    "perf_90d_pct": perf_90d_pct,
-                    "perf_180d_pct": perf_180d_pct,
-                    "rel_strength_30d": rel_strength_30d,
-                    "atr": atr,
-                    "support": support,
-                    "rvol": rvol,
-                    "days_to_earnings": days_to_earnings,
-                    "fundamentals": fundamentals,
-                    "deep_fin": deep_fin,
-                    "fair_value": fair_value,
-                    "pillars": pillars,
-                    "total_score": pillars["total"],
-                    "zones": display_zones,
-                    "buy_zone": next((display_zones.get(k) for k in ("buy_1", "buy_2", "buy_3") if display_zones.get(k) is not None), None),
-                    "sell_zone": zones["sell_1"],
-                    "trailing_stop_price": trailing_stop_price,
-                    "active_stop_loss": active_stop_loss or smart_sl,
-                    "position_age_days": position_age_days,
-                    "trailing_triggered": trailing_triggered,
-                    "rr_ratio": rr_ratio,
-                    "vol_profile": vol_prof,
-                    "signal": sig,
-                    "is_actionable": bool(sig.get("is_actionable")),
-                    "recommendation": sig["text"],
-                    "action_guide": action_guide,
-                }
 
         for ticker, cfg in sorted_items:
             it_chk = evaluated_items.get(ticker)
@@ -9224,6 +9307,7 @@ class StockMonitor(hass.Hass):
 
         self.last_risk_summary_md = self.calculate_portfolio_stress_and_corr(evaluated_items, total_depot_value)
         self.last_evaluated_items = evaluated_items
+        threading.Thread(target=self._prewarm_urgent_charts, daemon=True).start()
         self.last_depot_header = depot_header
         self.last_depot_header_mobile = depot_header_mobile
         self.last_pie_url = self.generate_depot_pie_chart(evaluated_items)
@@ -9233,6 +9317,7 @@ class StockMonitor(hass.Hass):
             sel_item = evaluated_items.get(self.selected_info_ticker) or self.scanner_evaluated_items.get(self.selected_info_ticker)
             if sel_item:
                 self._request_gemini_async(self.selected_info_ticker, sel_item, force=False)
+
 
         if etf_flags_changed:
             self.save_watchlist()

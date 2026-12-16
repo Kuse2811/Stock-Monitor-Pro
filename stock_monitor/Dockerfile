@@ -6,6 +6,6 @@ RUN apk add --no-cache libstdc++ openblas freetype libpng libgfortran tzdata && 
 WORKDIR /app
 # Version wird von Home Assistant beim Build automatisch übergeben (--build-arg BUILD_VERSION=<version aus config.yaml>).
 ARG BUILD_VERSION
-COPY sm_paths.py ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py stock_monitor_click.js csv-upload-card.js stock_monitor_dashboard_modern.yaml run.sh /app/
-RUN echo "${BUILD_VERSION:-0.3.0}" > /app/BUILD_VERSION && chmod 0755 /app/run.sh
+COPY sm_paths.py sm_v040.py ha_runtime.py license_client.py ntfy_notifier.py broker_utils.py stock_monitor.py stock_monitor_click.js csv-upload-card.js stock_monitor_dashboard_modern.yaml run.sh /app/
+RUN echo "${BUILD_VERSION:-0.4.0}" > /app/BUILD_VERSION && chmod 0755 /app/run.sh
 CMD ["/app/run.sh"]
