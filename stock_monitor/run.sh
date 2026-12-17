@@ -55,6 +55,10 @@ MARKER = "/data/sm_helper_defaults_applied.json"
 HELPER_DEFAULTS = {
     "input_number.stock_position_risk_pct": "2.0",
     "input_select.stock_investment_style": "Ausgewogen",
+    "input_select.stock_tax_church": "Keine",
+    "input_number.stock_tax_allowance": "1000",
+    "input_number.stock_max_position_weight": "25",
+    "input_number.stock_sector_limit": "30",
     "input_select.stock_chart_period": "90 Tage",
     "input_boolean.stock_chart_show_sma": "true",
     "input_boolean.stock_chart_show_levels": "true",
@@ -154,20 +158,38 @@ input_number:
     max: 10000000
     step: 0.01
     mode: box
-  stock_tax_paid:
-    name: Bereits einbehaltene Steuer (€)
+  stock_tax_allowance:
+    name: Sparerpauschbetrag dieses Brokers (€)
     min: 0
     max: 1000000
+    step: 1
+    mode: box__INIT_ALLOWANCE__
+  stock_max_position_weight:
+    name: Max. Positionsgewicht (%)
+    min: 5
+    max: 100
+    step: 1
+    mode: box__INIT_MAX_WEIGHT__
+  stock_sector_limit:
+    name: Sektor-Limit (%)
+    min: 5
+    max: 100
+    step: 1
+    mode: box__INIT_SECTOR_LIMIT__
+  stock_order_fee_input:
+    name: Ordergebühr (€; 0 = CSV/Standard)
+    min: 0
+    max: 10000
     step: 0.01
     mode: box
   stock_tax_manual_pnl:
-    name: G&V korrigieren ohne CSV (€)
+    name: Korrektur G&V (€)
     min: -10000000
     max: 10000000
     step: 0.01
     mode: box
   stock_tax_manual_fees:
-    name: Gebühren korrigieren ohne CSV (€)
+    name: Korrektur Gebühren (€)
     min: 0
     max: 1000000
     step: 0.01
@@ -197,6 +219,12 @@ input_number:
     step: 0.01
     mode: box
 input_select:
+  stock_tax_church:
+    name: Kirchensteuer
+    options:
+      - Keine
+      - 8 %
+      - 9 %__INIT_CHURCH__
   stock_investment_style:
     name: Anlagestil
     # Nur sichtbare Stilnamen. Ältere Zustände mit Prozent-Suffix werden im
@@ -240,6 +268,9 @@ input_button:
   stock_refresh_license:
     name: Lizenzstatus neu prüfen
     icon: mdi:license
+  stock_clear_gemini_qa:
+    name: KI-Antwort ausblenden
+    icon: mdi:eye-off-outline
   stock_ask_gemini:
     name: Frage an Gemini absenden
     icon: mdi:send
@@ -387,6 +418,10 @@ script:
 for placeholder, ent_id in (
     ("__INIT_RISK__", "input_number.stock_position_risk_pct"),
     ("__INIT_STYLE__", "input_select.stock_investment_style"),
+    ("__INIT_CHURCH__", "input_select.stock_tax_church"),
+    ("__INIT_ALLOWANCE__", "input_number.stock_tax_allowance"),
+    ("__INIT_MAX_WEIGHT__", "input_number.stock_max_position_weight"),
+    ("__INIT_SECTOR_LIMIT__", "input_number.stock_sector_limit"),
     ("__INIT_PERIOD__", "input_select.stock_chart_period"),
     ("__INIT_SMA__", "input_boolean.stock_chart_show_sma"),
     ("__INIT_LEVELS__", "input_boolean.stock_chart_show_levels"),
