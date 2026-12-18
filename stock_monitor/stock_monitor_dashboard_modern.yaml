@@ -28,10 +28,14 @@ views:
         name: Frage (Depot & Watchlist)
       - entity: input_button.stock_ask_gemini
         name: Senden
-      - entity: input_button.stock_clear_gemini_qa
-        name: Antwort ausblenden
-    - type: markdown
-      content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set frage = state_attr('sensor.stock_monitor_gemini_qa','question') %}{% if antwort %}<details><summary><strong>Letzte KI-Frage: {{ frage or 'Antwort anzeigen' }}</strong></summary>\n\n{{ antwort }}\n\n</details>{% endif %}"
+    - type: conditional
+      conditions:
+      - condition: state
+        entity: sensor.stock_monitor_gemini_qa
+        state: 'on'
+      card:
+        type: markdown
+        content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set frage = state_attr('sensor.stock_monitor_gemini_qa','question') %}<details><summary><strong>Antwort auf: {{ frage or 'KI-Frage' }}</strong></summary>\n\n{{ antwort }}\n\n</details>"
     - type: conditional
       conditions:
       - condition: state
@@ -49,10 +53,6 @@ views:
         name: Verfügbares Budget
       - entity: input_number.stock_buy_tranche
         name: Maximale Kauftranche
-      - entity: input_number.stock_default_order_fee
-        name: Standard-Ordergebühr (€)
-      - entity: input_number.stock_max_order_fee_pct
-        name: Max. Gesamtgebühr für Kauf und Verkauf (%)
       - entity: input_number.stock_cash_reserve_pct
         name: Cash-Reserve
       - entity: input_select.stock_investment_style
@@ -520,7 +520,7 @@ views:
             - entity: input_number.stock_default_order_fee
               name: Standard-Ordergebühr (€)
             - entity: input_number.stock_max_order_fee_pct
-              name: Max. Gesamtgebühr für Kauf und Verkauf (%)
+              name: Max. Gebührenanteil (%)
             - entity: input_number.stock_cash_reserve_pct
               name: Cash-Reserve
             - entity: input_select.stock_investment_style
@@ -597,7 +597,7 @@ views:
             - entity: input_number.stock_default_order_fee
               name: Standard-Ordergebühr (€)
             - entity: input_number.stock_max_order_fee_pct
-              name: Max. Gesamtgebühr für Kauf und Verkauf (%)
+              name: Max. Gebührenanteil (%)
             - entity: input_number.stock_cash_reserve_pct
               name: Cash-Reserve
             - entity: input_select.stock_investment_style
@@ -682,19 +682,25 @@ views:
           begrenzt. Zusätzlich begrenzen verfügbare Mittel, Cash-Reserve und maximale Kauftranche den Kauf. Kaufstufen auf
           oder unter dem auf Cent gerundeten Stopp entfallen vollständig.</p></details>
 
-          <details><summary><strong>💶 Ordergebühr und Mindestorder</strong></summary><p>Ordergebühr (0 = auto): erst ein Betrag größer 0 im Aktienformular, sonst Gebühren der letzten drei CSV-Käufe/-Verkäufe dieses Titels, sonst die Standard-Ordergebühr aus Einstellungen (1,00 €). Keine Ableitung aus Orders anderer Aktien. Die Gebühr wird in CRV und Stückzahl eingerechnet, aber nicht als eigene Kaufplanzeile gezeigt. Standardmäßig dürfen Kauf- und Verkaufsgebühr zusammen maximal 1 % der Ordersumme ausmachen (bei 1 € je Order ca. 200 €). Kleine Orders werden nur erhöht, soweit Tranche, Risikobudget und Cash erlauben; andernfalls entsteht still kein Kaufsignal.</p></details>
+          <details><summary><strong>💶 Ordergebühr und Mindestorder</strong></summary><p>Ordergebühr (0 = auto): erst ein Betrag größer 0 im Aktienformular, sonst Gebühren der letzten drei CSV-Käufe/-Verkäufe dieses Titels, sonst die Standard-Ordergebühr aus Einstellungen (1,00 €). Keine Ableitung aus Orders anderer Aktien. Die Gebühr wird in CRV und Stückzahl eingerechnet, aber nicht als eigene Kaufplanzeile gezeigt. Max. Gebührenanteil (%): 1 % = Kauf- und Verkaufsgebühr dürfen zusammen höchstens 1 % der Ordersumme ausmachen, bei 1 € pro Order also mindestens ca. 200 € pro Kauf. Dieser Grenzwert wird in Einstellungen festgelegt. Kleine Orders werden nur erhöht, soweit Tranche, Risikobudget und Cash erlauben; andernfalls entsteht still kein Kaufsignal.</p></details>
 
           <details><summary><strong>📉 Gestufter Trailing-Stopp</strong></summary><p>Bei ausgelöstem Trailing-Stopp in Gewinnpositionen: Unter Klasse B oder gebrochene These 100 % verkaufen, Klasse B 50 %, Klasse A 25 % (Grenzen gemäß Anlagestil). Unter Mindestorderwert verbleibende Positionen vollständig verkaufen. Nach bestätigtem CSV-Teilverkauf beginnt ein neuer Trailing-Stopp ab dem Ausführungskurs. Normaler Stopp-Loss im Verlust löst weiterhin 100 % Verkauf aus. Stoppwerte steigen regulär nur; Update 0.5.1 prüft einmalig anhand eines eigenen Markers erkennbar zu enge Altstopps.</p></details>
 
           <details><summary><strong>📈 Indikatoren</strong></summary><p><strong>RSI 14T</strong> misst Überkauft/Überverkauft.
           <strong>SMA 50/200</strong> zeigen Trend und Golden/Death Cross. <strong>MACD</strong> misst Trenddynamik. <strong>RS</strong>
           vergleicht 30 Tage mit dem S&amp;P 500. <strong>ATR</strong> misst Schwankung, <strong>RVOL</strong> ungewöhnliches
-          Volumen.</p></details>
+          Volumen. <strong>Beta (Schwankung ggü. Markt)</strong> beschreibt, wie stark eine Aktie im Vergleich zum
+          Gesamtmarkt (z. B. S&amp;P 500) schwankt: Beta 1 = etwa wie der Markt; Beta 1,5 = bei 10 % Marktbewegung
+          typischerweise ca. 15 % Aktienbewegung. Unter 1 = tendenziell ruhiger, negatives Beta = gegenläufig.
+          Für die Einordnung im Dashboard gilt: &lt; 0 gegenläufig; 0 bis &lt; 0,8 ruhiger; 0,8–1,2 ähnlich;
+          &gt; 1,2 stärker als der Markt. Die Kennzahl beruht auf historischen Kursen und ist keine Prognose.</p></details>
 
           <details><summary><strong>💎 Fair Value &amp; Fundamentaldaten</strong></summary><p><strong>DCF</strong> schätzt
           den inneren Wert aus Cashflows, <strong>WACC</strong> sind Kapitalkosten, <strong>Konsens</strong> ist das durchschnittliche
           Analystenziel. Ab ±150 % Abweichung gilt DCF als nicht belastbar. KGV, Forward-KGV, PEG, KUV, Dividendenrendite,
-          Marktkapitalisierung, 52-Wochen-Abstände und Beta stammen – soweit verfügbar – von Yahoo Finance. Fehlende Werte
+          Marktkapitalisierung, 52-Wochen-Abstände und Beta stammen – soweit verfügbar – von Yahoo Finance. Beta und
+          die 52-Wochen-Abstände erscheinen in der Analyse unter Trend &amp; Momentum, die Marktkapitalisierung unter
+          Fundamentaldaten. Fehlende Werte
           erscheinen als „–“.</p></details>
 
           <details><summary><strong>🛡️ Risiko, Stopp &amp; Zonen</strong></summary><p>Der Stopp wird beim Kauf verankert und

@@ -46,8 +46,28 @@ def realized_tax_breakdown(history: dict, year: str) -> dict:
             if len(raw) >= 10 and raw[6:10].isdigit():
                 return raw[6:10]  # 16.12.2026
             return ""
-        records = [t for t in (ledger.get("trades") or []) if isinstance(t, dict)
+        records = [dict(t) for t in (ledger.get("trades") or []) if isinstance(t, dict)
                    and t.get("type") == "SELL" and sale_year(t) == year]
+        # Darstellungs-Backfill ist KEINE neue Transaktion. Nur als Ergänzung
+        # eines unvollständigen Verkaufs einsetzen; Transaktions-IDs schützen
+        # vor doppelter Zählung. Jahressummen bleiben die Referenz.
+        by_id = {t.get('tx_id'): t for t in records if t.get('tx_id')}
+        for extra in (ledger.get('display_sales_backfill') or []):
+            if not isinstance(extra, dict) or sale_year(extra) != year or extra.get('type') != 'SELL':
+                continue
+            key = extra.get('tx_id')
+            if not key:
+                continue
+            if key in by_id:
+                target = by_id[key]
+                if not isinstance(target.get('realized_pnl_eur'), (int,float)):
+                    target['realized_pnl_eur'] = extra.get('realized_pnl_eur')
+                if target.get('asset_type_at_sale') not in ('stock','etf','crypto'):
+                    target['asset_type_at_sale'] = extra.get('asset_type_at_sale')
+            else:
+                target = dict(extra)
+                records.append(target)
+                by_id[key] = target
         # Falls eine Buchung des Jahres noch keine eindeutige Kategorie hat,
         # werden keinerlei Gewinne oder Verluste hinzuerfunden.
         if any(t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
@@ -56,15 +76,19 @@ def realized_tax_breakdown(history: dict, year: str) -> dict:
         asset_type = {"Aktien": "stock", "ETFs": "etf", "Krypto": "crypto"}[label]
         own = [t for t in records if t.get("asset_type_at_sale") == asset_type]
         if not own:
-            # Ohne mindestens einen eindeutig zugeordneten Verkauf lässt sich
-            # auch bei Netto 0 eine Gewinn-/Verlustaufteilung nicht belegen.
+            # Ohne Krypto-Verkäufe und ohne Krypto-Jahresnetto ist 0,00 belegt.
+            # Bei Aktien/ETFs kann ein Netto 0 aus unbekannten Altverkäufen
+            # bestehen; deshalb dort keine Aufteilung erfinden.
+            if asset_type == 'crypto' and abs(net) < .005:
+                out[label]['gain'] = 0.0
+                out[label]['loss'] = 0.0
             continue
         if asset_type == "crypto":
-            if any(not isinstance(t.get("crypto_taxable_pnl_eur"), (int, float)) or
-                   not isinstance(t.get("crypto_taxfree_pnl_eur"), (int, float)) for t in own):
+            if any(not isinstance(t.get("realized_pnl_eur"), (int,float)) for t in own):
                 continue
-            # Tax maps are summed across short and long holding periods.
-            realized = [float(t["crypto_taxable_pnl_eur"]) + float(t["crypto_taxfree_pnl_eur"]) for t in own]
+            # Für Gewinne/Verluste zählt der gesamte realisierte Betrag.
+            # Die steuerliche Haltefrist bleibt ausschließlich im alten Ledger.
+            realized = [float(t['realized_pnl_eur']) for t in own]
         else:
             realized = [float(t["realized_pnl_eur"]) for t in own]
         if abs(sum(realized) - net) > max(.02, .011 * len(own)):

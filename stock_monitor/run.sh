@@ -185,7 +185,7 @@ input_number:
     step: 0.01
     mode: box__INIT_DEFAULT_FEE__
   stock_max_order_fee_pct:
-    name: Max. Gebühren für Kauf und Verkauf (% der Ordersumme)
+    name: Max. Gebührenanteil (%)
     min: 0.1
     max: 10
     step: 0.1

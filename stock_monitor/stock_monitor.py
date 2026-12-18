@@ -1,7 +1,8 @@
-# StockMonitor v0.5.1
+# StockMonitor v0.5.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
+from sm_tax_backfill import rebuild_display_sales
 from sm_v040 import STYLES, style_config, normalize_investment_style, eur_decimals, fmt_price, tranche_fraction, sell_one_fraction, normalize_symbol, plausible_quote, rotate_pool, top_base, estimate_tax_years, stock_market_closed, realized_tax_breakdown
 from datetime import datetime, time as dt_time, timedelta, timezone
 import hashlib
@@ -51,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.1"
+    BUILD_VERSION = "0.5.2"
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -486,6 +487,9 @@ class StockMonitor(hass.Hass):
             {"trades": [], "realized_pnl_eur": 0.0, "fees_eur": 0.0, "taxes_eur": 0.0, "realized_by_year": {}},
         )
         self._tax_ui_written = {}
+        # Rein darstellende, einmalige Ergänzung aus den archivierten CSV-Orders.
+        # Keine Transaktions-/Jahresbuchung und kein Eingriff in Steuer oder Töpfe.
+        self._backfill_tax_sales_once()
         self.max_position_weight = self._tax_helper('stock_max_position_weight',25.)
         self.warn_position_weight = max(0., self.max_position_weight-5.)
         self.sector_limit_pct = self._tax_helper('stock_sector_limit',30.)
@@ -2714,6 +2718,33 @@ class StockMonitor(hass.Hass):
         self.sector_limit_pct = self._tax_helper("stock_sector_limit", 30.0)
         self.on_budget_changed(entity, attribute, old, new, kwargs)
 
+    def _backfill_tax_sales_once(self):
+        """Einmalige, transaktionsneutrale Wiederherstellung für die Steuertabelle.
+
+        Ergebnisse sind getrennt gespeichert; keine SELL-Order wird importiert.
+        Nur eindeutige FIFO-Belege, deren Einzelwerte zu den bestehenden
+        Jahressummen passen, werden im Renderer als zusätzliche Belege genutzt.
+        """
+        th = self.trade_history
+        if th.get('display_sales_backfill_version') == '0.5.2-v1':
+            return
+        import_dir = sm_paths.normalize(str(self.import_dir or sm_paths.IMPORT_DIR))
+        from pathlib import Path
+        archived = list(Path(import_dir).glob('processed/*.csv')) + list(Path(import_dir).glob('*.csv'))
+        if not archived:
+            self.log('Steuer-CSV-Neuaufbau: keine archivierten CSV vorhanden; warte auf vorhandene Brokerbelege.', level='INFO')
+            return
+        try:
+            sales = rebuild_display_sales(th, import_dir)
+            # Falls Verkaufsdaten vorhanden sind, aber die Quellen nicht zum
+            # Jahres-Netto passen, zeigt realized_tax_breakdown weiterhin „–“.
+            th['display_sales_backfill'] = sales
+            th['display_sales_backfill_version'] = '0.5.2-v1'
+            self._atomic_write_json(self.trades_file, th)
+            self.log(f'Steuer-CSV-Neuaufbau abgeschlossen: {len(sales)} rein darstellende SELL-Ergänzungen; Steuer und Verlusttöpfe unverändert.', level='INFO')
+        except Exception as exc:
+            self.log(f'Steuer-CSV-Neuaufbau nicht abgeschlossen: {exc}', level='WARNING')
+
     def _recalculate_estimated_taxes(self):
         """Aktuelles Steuerjahr: CSV plus Korrektur, gemeinsamer Verlusttopf, Schätzung."""
         th = self.trade_history
@@ -4761,8 +4792,8 @@ class StockMonitor(hass.Hass):
             swing_full_lines.append(self._format_scanner_line(i, p, show_status_badge=True))
 
 
-        core_full_lines.append('\n[▲ Liste schließen](#scanner-CLOSE)')
-        swing_full_lines.append('\n[▲ Liste schließen](#scanner-CLOSE)')
+        core_full_lines.append('\n[▲ Liste schließen](#scanner-core-CLOSE)')
+        swing_full_lines.append('\n[▲ Liste schließen](#scanner-swing-CLOSE)')
         return "\n".join(header_lines), "\n".join(core_full_lines), "\n".join(swing_full_lines)
 
     # ==========================================
@@ -6855,6 +6886,49 @@ class StockMonitor(hass.Hass):
             "total": max(0, min(100, total)),
         }
 
+    @staticmethod
+    def _rulebook_reason(sig: dict) -> str:
+        """Wörtliche Begründung des echten Regelwerk-Signals statt Leerformel.
+
+        Halten-/Death-Cross-Signale liefern ihren Grund ausschließlich im
+        lesbaren `text`, nicht in `buy_reason` oder `veto_reason`.
+        """
+        source = str((sig or {}).get('text') or '').strip()
+        if 'Grund:' in source:
+            return source.split('Grund:', 1)[1].strip()
+        for key in ('buy_reason', 'veto_reason'):
+            reason = str((sig or {}).get(key) or '').strip()
+            if reason:
+                return reason
+        if source:
+            # Statuspräfix vom tatsächlichen, verbalen Signal trennen.
+            return source.split(' – ', 1)[-1].strip()
+        return 'Für dieses Signal ist noch keine Regelwerksbegründung vorhanden.'
+
+    @staticmethod
+    def _renumber_investment_sections(markdown: str) -> str:
+        """Nummeriert vorhandene Regelwerk-Kapitel ohne Lücken neu."""
+        import re as _re
+        index = iter(range(1, 100))
+        return _re.sub(r'^### \d+\. ', lambda match: f'### {next(index)}. ',
+                       markdown, flags=_re.M)
+
+    @classmethod
+    def _format_beta_with_context(cls, beta) -> str:
+        """Historisches Markt-Beta mit leicht verständlicher Einordnung."""
+        value = cls._finite_number(beta)
+        if value is None:
+            return '–'
+        if value < 0:
+            context = 'gegenläufig zum Markt'
+        elif value < 0.8:
+            context = 'ruhiger als der Markt'
+        elif value <= 1.2:
+            context = 'ähnlich wie der Markt'
+        else:
+            context = 'schwankt stärker als der Markt'
+        return f"{cls._fmt_de_number(value, decimals=2, trim=False)} · {context}"
+
     def build_action_guide(
         self, name: str, ticker: str, price: float, day_chg_pct: float | None, fx: float,
         buy_in: float, shares: float, initial_shares: float, pnl_pct: float | None,
@@ -6888,8 +6962,9 @@ class StockMonitor(hass.Hass):
                           f"(≈ {self._fmt_eur(sale * price, decimals=0)})")
         else:
             first_line = f"{signal} · Score {pillars['total']}/100"
-        reason = (f"Stopp {self._fmt_eur(stop)} unterschritten" if sig.get('sell_stage') == 4
-                  else sig.get('buy_reason') or sig.get('veto_reason') or 'Regelwerk-Signal')
+        # Auch bei Verkäufen nicht pauschal "Stopp unterschritten" schreiben:
+        # das Regelwerk unterscheidet Stoppbruch, Zielverkauf und Reduktion.
+        reason = self._rulebook_reason(sig)
         ai_brief = f" · 🤖 KI: {self._localize_ai_verdict(ai_verdict_raw)}" + (' ⚡' if self._ai_rule_conflict(ai_verdict_raw,sig) else '') if ai_verdict_raw else ''
         lines = [head, "### 1. Empfehlung", f"**{first_line}**", f"Grund: {reason}{ai_brief}",
                  "", "### 2. Auf einen Blick", "| Kennzahl | Wert |", "|---|---|",
@@ -6917,6 +6992,14 @@ class StockMonitor(hass.Hass):
         rsi_class = ('überverkauft' if rsi is not None and rsi < 30 else
                      'nahe überverkauft' if rsi is not None and 30 <= rsi <= 35 else
                      'überkauft' if rsi is not None and rsi > 70 else 'neutral')
+        high_52 = self._finite_number(fundamentals.get("fifty_two_week_high"))
+        low_52 = self._finite_number(fundamentals.get("fifty_two_week_low"))
+        if high_52 is not None:
+            high_52 *= float(fx or 1.0)
+        if low_52 is not None:
+            low_52 *= float(fx or 1.0)
+        dist_high = ((price / high_52) - 1.0) * 100.0 if high_52 and high_52 > 0 else None
+        dist_low = ((price / low_52) - 1.0) * 100.0 if low_52 and low_52 > 0 else None
         lines += ["", "### 3. Trend & Momentum", "| Kennzahl | Wert / Einordnung |", "|---|---|",
                   f"| Trend SMA50 / SMA200 | {self._fmt_eur(sma50)} / {self._fmt_eur(sma200)} · {trend} |",
                   f"| RSI | {self._fmt_de_number(rsi,decimals=1)} · {rsi_class} |",
@@ -6926,6 +7009,12 @@ class StockMonitor(hass.Hass):
                   f"| Relatives Volumen | {self._fmt_de_number(rvol,decimals=2)} |"]
         if self._is_crypto_symbol(ticker):
             lines.append(f"| 30-Tage-Performance | {self._fmt_pct(perf_30d_pct)} |")
+        else:
+            lines.extend([
+                f"| Abstand zum 52-Wochen-Hoch | {self._fmt_pct(dist_high)} |",
+                f"| Abstand zum 52-Wochen-Tief | {self._fmt_pct(dist_low)} |",
+                f"| Beta (Schwankung ggü. Markt) | {self._format_beta_with_context(fundamentals.get('beta'))} |",
+            ])
         lines += ["", "### 6. Pro / Contra"]
         pros, cons = [], []
         if fundamentals.get("revenue_growth") is not None and float(fundamentals["revenue_growth"]) >= .1: pros.append("✅ Umsatzwachstum")
@@ -6943,17 +7032,17 @@ class StockMonitor(hass.Hass):
         dividend_yield = self._finite_number(fundamentals.get("dividend_yield"))
         if dividend_yield is not None and abs(dividend_yield) <= 1.0:
             dividend_yield *= 100.0
-        high_52 = self._finite_number(fundamentals.get("fifty_two_week_high"))
-        low_52 = self._finite_number(fundamentals.get("fifty_two_week_low"))
-        if high_52 is not None:
-            high_52 *= float(fx or 1.0)
-        if low_52 is not None:
-            low_52 *= float(fx or 1.0)
-        dist_high = ((price / high_52) - 1.0) * 100.0 if high_52 and high_52 > 0 else None
-        dist_low = ((price / low_52) - 1.0) * 100.0 if low_52 and low_52 > 0 else None
         if self._is_crypto_symbol(ticker):
             lines += ["", "### 7. Termine & News"]
         else:
+            assumptions = (fair_value or {}).get('assumptions') or {}
+            dcf_value = (self._fmt_eur(fair_value.get('base')) if self._has_intrinsic_fair_value(fair_value)
+                         else 'nicht belastbar')
+            dcf_value += (f" (WACC {self._fmt_pct(assumptions.get('wacc_pct'), signed=False)}, "
+                          f"Wachstum {self._fmt_pct(assumptions.get('prognose_wachstum_jahr1_pct'), signed=False)})")
+            runway_label = ('nicht relevant (FCF positiv)' if self._finite_number(fcf) is not None and float(fcf) > 0
+                            else (f"{self._fmt_de_number(deep_fin.get('cash_runway_years'), decimals=1)} Jahre"
+                                  if self._finite_number(deep_fin.get('cash_runway_years')) is not None else '–'))
             lines += [
             "",
             "### 4. Fundamentaldaten", "| Kennzahl | Wert |", "|---|---:|",
@@ -6961,21 +7050,16 @@ class StockMonitor(hass.Hass):
             f"| Marge | {self._fmt_pct(operating_margin * 100.0 if operating_margin is not None else None)} |",
             f"| Free Cashflow | {self._fmt_market_cap(fcf, fundamentals.get('financial_currency')) if fcf is not None else '–'} |",
             f"| Verwässerung | {self._fmt_pct(dilution)} |",
-            f"| Cash-Runway | {self._fmt_de_number(deep_fin.get('cash_runway_years'), decimals=1)} Jahre |",
+            f"| Cash-Runway | {runway_label} |",
+            f"| Marktkapitalisierung | {self._fmt_market_cap(fundamentals.get('market_cap'), fundamentals.get('financial_currency'))} |",
             "", "### 5. Bewertung", "| Kennzahl | Wert |", "|---|---:|",
-            f"| DCF-Fair-Value | {self._fmt_eur(fair_value.get('base')) if self._has_intrinsic_fair_value(fair_value) else 'nicht belastbar'} |",
-            f"| DCF WACC | {self._fmt_pct((fair_value or {}).get('assumptions',{}).get('wacc_pct'),signed=False)} |",
-            f"| DCF Wachstum | {self._fmt_pct((fair_value or {}).get('assumptions',{}).get('prognose_wachstum_jahr1_pct'),signed=False)} |",
+            f"| DCF-Fair-Value | {dcf_value} |",
             f"| Analysten-Konsens | {self._fmt_eur((fair_value or {}).get('analyst_consensus_eur'))} |",
             f"| KGV (aktuell) | {self._fmt_de_number(fundamentals.get('trailing_pe'), decimals=2, trim=True)} |",
             f"| Forward-KGV | {self._fmt_de_number(fundamentals.get('forward_pe'), decimals=2, trim=True)} |",
             f"| PEG | {self._fmt_de_number(fundamentals.get('peg_ratio'), decimals=2, trim=True)} |",
             f"| KUV | {self._fmt_de_number(fundamentals.get('price_to_sales'), decimals=2, trim=True)} |",
             f"| Dividendenrendite | {self._fmt_pct(dividend_yield, signed=False)} |",
-            f"| Marktkapitalisierung | {self._fmt_market_cap(fundamentals.get('market_cap'), fundamentals.get('financial_currency'))} |",
-            f"| Abstand zum 52-Wochen-Hoch | {self._fmt_pct(dist_high)} |",
-            f"| Abstand zum 52-Wochen-Tief | {self._fmt_pct(dist_low)} |",
-            f"| Beta | {self._fmt_de_number(fundamentals.get('beta'), decimals=2, trim=True)} |",
             "",
             "### 7. Termine & News",
             ]
@@ -7005,7 +7089,10 @@ class StockMonitor(hass.Hass):
         if blocks:
             blocks.sort(key=lambda part: int(_re.match(r'### (\d+)',part).group(1)))
             lines = [prefix.rstrip(), *blocks]
-        lines += ["", "---", "### 🤖 KI-Investmentanalyse"]
+        # Falls Fundamentaldaten/Bewertung bei Krypto entfallen, aus den
+        # tatsächlich vorhandenen Kapiteln 1..N ohne Sprünge bilden.
+        lines = [self._renumber_investment_sections("\n".join(lines))]
+        lines += ["", "---", f"### 🤖 KI-Investmentanalyse · [🔄 Neu bewerten](#info-GEMINI_REFRESH_{ticker})"]
         if not self.license_client.has_active_subscription(): lines.append("🔒 *Abo-Feature.*")
         elif ai_text:
             stamp = datetime.fromtimestamp(ai_ts).strftime('%d.%m., %H:%M Uhr') if ai_ts else 'unbekannt'
@@ -9181,8 +9268,15 @@ class StockMonitor(hass.Hass):
             gain = self._fmt_eur(vals['gain']) if vals['gain'] is not None else '–'
             loss = self._fmt_signed_eur(vals['loss']) if vals['loss'] is not None else '–'
             parts.append(f"| {label} | {gain} | {loss} | {self._fmt_signed_eur(vals['net'])} |")
-        if any(row['gain'] is None for row in breakdown.values()):
-            parts.append("*–: Altbestand, manuelle Korrektur oder unvollständige Transaktionskategorie; Einzelgewinne und -verluste nicht belegbar. Netto aus den bestehenden Jahresaggregaten.*")
+        correction = self._tax_helper('stock_tax_manual_pnl', 0)
+        parts.append(f"| Korrektur G&V | {self._fmt_eur(max(0,correction))} | {self._fmt_signed_eur(min(0,correction))} | {self._fmt_signed_eur(correction)} |")
+        total_gain = sum(v['gain'] for v in breakdown.values() if v['gain'] is not None) + max(0.,correction)
+        total_loss = sum(v['loss'] for v in breakdown.values() if v['loss'] is not None) + min(0.,correction)
+        missing = any(row['gain'] is None for row in breakdown.values())
+        parts.append(f"| **Summe** | {self._fmt_eur(total_gain) if not missing else '–'} | {self._fmt_signed_eur(total_loss) if not missing else '–'} | **{self._fmt_signed_eur(pnl)}** |")
+        parts.append("")
+        if missing:
+            parts.append("<small>–: Einzelgewinne und -verluste mangels vollständiger, eindeutig zuordenbarer Verkaufsbelege nicht belegbar. Netto aus den bestehenden Jahresaggregaten; keine Schätzung einzelner Orders.</small>")
         parts += ["", "#### Jahresübersicht vergangener Jahre", "| Jahr | Aktien | ETF | Krypto ≤ 1 Jahr | Krypto > 1 Jahr | Steuer geschätzt |", "|---:|---:|---:|---:|---:|---:|"]
         years = sorted(({str(y) for m in (stock,etf,crypto,free,taxes) for y in m}) - {yr}, reverse=True)
         for year in years:
@@ -9318,7 +9412,8 @@ class StockMonitor(hass.Hass):
             "sensor.stock_monitor_gemini_qa": ("StockMonitor KI-Antwort", "markdown", self.last_gemini_qa_answer),
         }
         for sensor_id, (friendly_name, attr_name, content) in content_sensors.items():
-            self.set_state(sensor_id, state=updated_state, attributes={
+            self.set_state(sensor_id, state=('on' if self.last_gemini_qa_answer else 'off')
+                           if sensor_id == 'sensor.stock_monitor_gemini_qa' else updated_state, attributes={
                 "friendly_name": friendly_name,
                 attr_name: self._bounded_ha_text(content),
                 **({'question': self.last_gemini_qa_question} if sensor_id == 'sensor.stock_monitor_gemini_qa' else {}),

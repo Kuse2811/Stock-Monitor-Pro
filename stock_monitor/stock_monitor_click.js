@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.1";
+  const STOCK_MONITOR_UI_VERSION = "0.5.2";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -29,6 +29,8 @@
       key === "gemini-qa-CLOSE" ||
       key === "steuern" ||
       key === "risiko" ||
+      key === "scanner-core-CLOSE" ||
+      key === "scanner-swing-CLOSE" ||
       key === "scanner-CLOSE" ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
@@ -229,6 +231,38 @@
     });
   }
 
+  function closeScannerList(key, ev) {
+    // Markdown steckt in HA oft in mehreren Shadow-DOMs; der angeklickte
+    // Link enthält im composedPath sein eigenes <details>.
+    const path = typeof ev?.composedPath === 'function' ? ev.composedPath() : [];
+    let details = path.find(el => el && el.tagName === 'DETAILS');
+    if (!details && ev?.target?.closest) details = ev.target.closest('details');
+    const wanted = key === 'scanner-core-CLOSE' ? 'Core-Rangliste' :
+                   key === 'scanner-swing-CLOSE' ? 'Swing-Rangliste' : '';
+    if (!details) {
+      const roots = [document], seen = new Set();
+      while (roots.length && !details) {
+        const root = roots.shift();
+        if (!root || seen.has(root) || !root.querySelectorAll) continue;
+        seen.add(root);
+        for (const el of root.querySelectorAll('details')) {
+          const label = String(el.querySelector?.('summary')?.textContent || '');
+          if (label.includes(wanted || 'Rangliste')) { details = el; break; }
+        }
+        for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    if (details) {
+      details.open = false;
+      (details.querySelector?.('summary') || details).scrollIntoView?.({behavior:'smooth',block:'start'});
+      return true;
+    }
+    // Ohne Details-Knoten keine neue Navigation auslösen, die den
+    // Scanner-Scrollzustand verwirft.
+    window.scrollTo?.({top:0,behavior:'smooth'});
+    return false;
+  }
+
   function scrollToPortfolioTaxCard() {
     // Nicht versehentlich auf die Cockpit-Steuerkarte springen. Alle drei
     // responsiven Portfolio-Layouts liegen in verschachtelten Shadow-DOMs.
@@ -396,10 +430,9 @@
       schedulePortfolioTaxScroll();
       return true;
     }
-    if (key === "scanner-CLOSE") {
+    if (key === "scanner-CLOSE" || key === 'scanner-core-CLOSE' || key === 'scanner-swing-CLOSE') {
       clearHashIfMatches(key);
-      navigateToView('analyse');
-      window.scrollTo({top:0, behavior:'smooth'});
+      closeScannerList(key);
       return true;
     }
     if (key === "risiko") {
@@ -466,18 +499,12 @@
     const key = extractKeyFromPath(ev);
     if (!isSupportedKey(key)) return;
 
-    if (key === 'scanner-CLOSE') {
-      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
-      const details = path.find(el => el && el.tagName === 'DETAILS') ||
-        (ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('details') : null);
-      if (details) {
-        ev.preventDefault?.();
-        ev.stopPropagation?.();
-        details.open = false;
-        details.scrollIntoView?.({behavior:'smooth',block:'start'});
-        clearHashIfMatches(key);
-        return;
-      }
+    if (key === 'scanner-CLOSE' || key === 'scanner-core-CLOSE' || key === 'scanner-swing-CLOSE') {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      closeScannerList(key, ev);
+      clearHashIfMatches(key);
+      return;
     }
 
     if (typeof ev.preventDefault === "function") {
