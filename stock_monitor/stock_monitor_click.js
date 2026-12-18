@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.0";
+  const STOCK_MONITOR_UI_VERSION = "0.5.1";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -29,6 +29,7 @@
       key === "gemini-qa-CLOSE" ||
       key === "steuern" ||
       key === "risiko" ||
+      key === "scanner-CLOSE" ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
       key.startsWith("edit-") ||
@@ -140,19 +141,22 @@
     const image = overlay.querySelector("img");
     image.src = url;
     const parsed = new URL(url, window.location.href);
-    const parts = parsed.pathname.match(/stock_chart_([A-Za-z0-9_-]+)_[^/]+\.png$/);
+    const parts = parsed.pathname.match(/stock_chart_(.+?)_(?:1_Tag|30_Tage|90_Tage|6_Monate|1_Jahr|3_Jahre)\.png$/);
     if (parts) {
       const ticker = parts[1].replace(/_/g, ".");
       const hass = getHass();
       if (hass && typeof hass.callService === "function") {
         hass.callService("input_text", "set_value", {entity_id:"input_text.stock_ui_action",value:`chart-FULL_${ticker}|${Date.now()}`});
         const fullPath = parsed.pathname.replace(/\.png$/, "_full.png");
-        setTimeout(() => {
-          if (overlay.style.display === "none") return;
+        const pollFullChart = (attempt) => {
+          if (overlay.style.display === "none" || attempt > 10) return;
           const hd = new Image();
           hd.onload = () => { if (overlay.style.display !== "none") image.src = hd.src; };
+          hd.onerror = () => setTimeout(() => pollFullChart(attempt + 1), 1200);
           hd.src = `${fullPath}?v=${Date.now()}`;
-        }, 1500);
+        };
+        // Rendering von Yahoo/Matplotlib ist asynchron und kann mehrere Sekunden dauern.
+        setTimeout(() => pollFullChart(0), 1200);
       }
     }
     overlay.dataset.oldOverflow = document.documentElement.style.overflow || "";
@@ -265,6 +269,32 @@
     return false;
   }
 
+  function scrollToEditForm() {
+    if (!window.location.pathname.endsWith('/portfolio')) return false;
+    const roots = [document], seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      for (const el of root.querySelectorAll('h1,h2,h3,h4,ha-heading,[slot="heading"],ha-card')) {
+        const text = String(el.textContent || el.shadowRoot?.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text.includes('Aktie hinzufügen / Position pflegen')) continue;
+        const card = el.closest('ha-card') || el;
+        const bounds = card.getBoundingClientRect?.();
+        if (card.getClientRects?.().length && bounds && bounds.width > 0 && bounds.height > 0) {
+          card.scrollIntoView({behavior:'smooth',block:'start'});
+          return true;
+        }
+      }
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    return false;
+  }
+
+  function scheduleEditFormScroll() {
+    [150,400,800,1500,2600].forEach(delay => setTimeout(scrollToEditForm, delay));
+  }
+
   function schedulePortfolioTaxScroll() {
     [250, 600, 1100, 1900, 3000].forEach(ms => {
       setTimeout(() => scrollToPortfolioTaxCard(), ms);
@@ -366,6 +396,12 @@
       schedulePortfolioTaxScroll();
       return true;
     }
+    if (key === "scanner-CLOSE") {
+      clearHashIfMatches(key);
+      navigateToView('analyse');
+      window.scrollTo({top:0, behavior:'smooth'});
+      return true;
+    }
     if (key === "risiko") {
       clearHashIfMatches(key);
       navigateToView("portfolio");
@@ -400,6 +436,8 @@
         hass.callService("script", "stock_watchlist_edit", { ticker });
       }
       clearHashIfMatches(key);
+      navigateToView('portfolio');
+      scheduleEditFormScroll();
       return true;
     }
 
@@ -427,6 +465,20 @@
 
     const key = extractKeyFromPath(ev);
     if (!isSupportedKey(key)) return;
+
+    if (key === 'scanner-CLOSE') {
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+      const details = path.find(el => el && el.tagName === 'DETAILS') ||
+        (ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('details') : null);
+      if (details) {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        details.open = false;
+        details.scrollIntoView?.({behavior:'smooth',block:'start'});
+        clearHashIfMatches(key);
+        return;
+      }
+    }
 
     if (typeof ev.preventDefault === "function") {
       ev.preventDefault();

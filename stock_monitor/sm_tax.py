@@ -1,4 +1,4 @@
-"""Steuermodell 0.5.0 – vereinfachte, nachvollziehbare Simulation, keine Steuerberatung.
+"""Steuermodell 0.5.1 – vereinfachte, nachvollziehbare Schätzung, keine Steuerberatung.
 
 Broker-Verlusttöpfe sind Snapshot-Stände, keine historischen Startbeträge. Der
 Snapshot wird ausschließlich durch danach datierte Verkäufe fortgeschrieben.
@@ -6,7 +6,6 @@ Die Schätzung historischer Jahressteuern verwendet getrennte Jahresrechnungen.
 """
 from __future__ import annotations
 from datetime import datetime
-from collections import Counter
 
 
 def timestamp(value):
@@ -51,7 +50,7 @@ def annual_sales_tax(trades, stock_by_year, etf_by_year, crypto_by_year, *,
                      current_year, stock_pot, other_pot, snapshot_at,
                      allowance=1000., church_pct=0., exemption=.30,
                      correction=0., crypto_rate=.35, crypto_limit=1000.):
-    """Steuer je Jahr und automatischer hypothetischer Broker-Einbehalt.
+    """Steuerschätzung je Jahr mit getrenntem internem Rechenanteil.
 
     Für das laufende Jahr wird der Broker-Snapshot als Basis der Steuerschätzung
     verwendet; bei der Fortschreibung werden nur spätere Verkäufe einbezogen.
@@ -89,14 +88,17 @@ def annual_sales_tax(trades, stock_by_year, etf_by_year, crypto_by_year, *,
         if not rows or abs(sum_stock - float(stock_by_year.get(year, 0))) > .03 or abs(sum_etf - float(etf_by_year.get(year,0))) > .03:
             a, b, stock_taxable = loss_pots_after_sale(a,b,'stock',stock_by_year.get(year,0),exemption)
             a, b, etf_taxable = loss_pots_after_sale(a,b,'etf',etf_by_year.get(year,0),exemption)
-            taxable = max(0.,stock_taxable + etf_taxable + (correction if year == cur else 0.))
+            correction_taxable = 0.
+            if year == cur and correction:
+                a,b,correction_taxable = loss_pots_after_sale(a,b,'stock',correction,exemption)
+            taxable = max(0.,stock_taxable + etf_taxable + correction_taxable)
             withheld = max(0., taxable - exemption_left)*rate
             # Ohne echte Verkaufsdetails kann der tatsächliche Einbehalt nicht
             # belegt werden; die Bruttoschätzung bleibt trotzdem sichtbar.
             correction_due = 0.
             if year == cur and correction > 0:
                 # Korrektur ist kein Broker-Orderbeleg.
-                correction_due = min(withheld, max(0.,correction)*rate)
+                correction_due = min(withheld, correction_taxable*rate)
                 withheld = max(0.,withheld-correction_due)
         else:
             for t in rows:
@@ -111,8 +113,8 @@ def annual_sales_tax(trades, stock_by_year, etf_by_year, crypto_by_year, *,
                 taxable += extra
                 used = min(exemption_left,extra)
                 exemption_left -= used
-                # Korrekturen sind steuerpflichtig, aber nicht vom CSV-Broker
-                # belegbar einbehalten. Sie erhöhen nur die offene Steuer.
+                # Manuelle Korrektur ist kein aus CSV belegter Steuerabzug;
+                # sie geht allein in die unverbindliche Gesamtschätzung ein.
                 correction_due = (extra-used)*rate
         cp = float(crypto_by_year.get(year, 0) or 0)
         crypto_tax = max(0.,cp)*float(crypto_rate)*(1.+max(0.,float(church_pct))/100.) if cp > crypto_limit else 0.
@@ -122,17 +124,23 @@ def annual_sales_tax(trades, stock_by_year, etf_by_year, crypto_by_year, *,
     return by_year, paid_by_year, crypto_tax_by_year, round(running_a,2), round(running_b,2)
 
 
-def fee_for_ticker(ticker, watchlist, trades):
-    """Explizit > letzte drei CSV-Orders > globaler Modalwert > 1 EUR."""
+def fee_for_ticker(ticker, watchlist, trades, default_fee=1.0):
+    """Aktienformular (>0), letzte drei CSV-Gebühren dieser Aktie, HA-Standard.
+
+    Null im Formular bedeutet automatisch (nicht gebührenfrei); nur
+    importierte BUY/SELL-Orderdaten des betreffenden Tickers zählen.
+    """
     cfg = (watchlist or {}).get(ticker, {})
-    fixed = cfg.get('order_fee_eur')
-    if fixed is not None:
-        return max(0.,float(fixed))
-    valid = [t for t in trades if t.get('type') in ('BUY','SELL') and isinstance(t.get('fee'),(int,float))]
-    own = sorted((t for t in valid if t.get('ticker') == ticker),key=lambda t: timestamp(t.get('date')),reverse=True)[:3]
+    try:
+        fixed = float(cfg.get('order_fee_eur') or 0)
+    except (TypeError, ValueError):
+        fixed = 0.0
+    if fixed > 0:
+        return fixed
+    own = sorted((t for t in trades if t.get('ticker') == ticker and
+                  t.get('type') in ('BUY','SELL') and t.get('fee') is not None and
+                  isinstance(t.get('fee'), (int,float)) and float(t['fee']) >= 0),
+                 key=lambda t: timestamp(t.get('date')), reverse=True)[:3]
     if own:
         return round(sum(float(t['fee']) for t in own)/len(own),2)
-    if valid:
-        counts = Counter(round(float(t['fee']),2) for t in valid)
-        return sorted(counts,key=lambda x:(-counts[x],x))[0]
-    return 1.
+    return max(0.,float(default_fee))

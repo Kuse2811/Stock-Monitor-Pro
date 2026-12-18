@@ -84,14 +84,15 @@ def fmt_price(value: float) -> str:
     return f"{float(value):,.{eur_decimals(value)}f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
 
 def tranche_fraction(score: float, crv: float, rsi: float | None, cautious: bool, style: str) -> float:
-    """Kontinuierliche Bewertung; gerundet auf 5-Prozent-Punkte, 25–100 %."""
+    """Kontinuierliche Bewertung, 5%-Schritte und stilabhängige Grenzen."""
     r = 50 if rsi is None else max(0, min(100, float(rsi)))
     raw = .25 + .32 * max(0, min(1, (float(score) - 55) / 35)) + .23 * max(0, min(1, (float(crv) - 1) / 2.5))
     raw += .12 * (1 - abs(r - 45) / 55)
     raw += {"Defensiv": -.08, "Ausgewogen": 0, "Offensiv": .08}.get(style, 0)
     if cautious:
         raw -= .15
-    return max(.25, min(1., round(raw * 20) / 20))
+    low, high = {"Defensiv": (.25, .75), "Ausgewogen": (.25, 1.), "Offensiv": (.50, 1.)}.get(style, (.25, 1.))
+    return max(low, min(high, round(raw * 20) / 20))
 
 def quantity_for_fraction(max_qty: float, fraction: float, crypto: bool = False) -> float:
     val = max(0., float(max_qty) * max(0., min(1., fraction)))

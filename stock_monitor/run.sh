@@ -54,6 +54,8 @@ SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 MARKER = "/data/sm_helper_defaults_applied.json"
 HELPER_DEFAULTS = {
     "input_number.stock_position_risk_pct": "2.0",
+    "input_number.stock_default_order_fee": "1.0",
+    "input_number.stock_max_order_fee_pct": "1.0",
     "input_select.stock_investment_style": "Ausgewogen",
     "input_select.stock_tax_church": "Keine",
     "input_number.stock_tax_allowance": "1000",
@@ -159,7 +161,7 @@ input_number:
     step: 0.01
     mode: box
   stock_tax_allowance:
-    name: Sparerpauschbetrag dieses Brokers (€)
+    name: Sparerpauschbetrag (€)
     min: 0
     max: 1000000
     step: 1
@@ -176,8 +178,20 @@ input_number:
     max: 100
     step: 1
     mode: box__INIT_SECTOR_LIMIT__
+  stock_default_order_fee:
+    name: Standard-Ordergebühr (€)
+    min: 0
+    max: 1000
+    step: 0.01
+    mode: box__INIT_DEFAULT_FEE__
+  stock_max_order_fee_pct:
+    name: Max. Gebühren für Kauf und Verkauf (% der Ordersumme)
+    min: 0.1
+    max: 10
+    step: 0.1
+    mode: box__INIT_FEE_PCT__
   stock_order_fee_input:
-    name: Ordergebühr (€; 0 = CSV/Standard)
+    name: Ordergebühr (0 = auto)
     min: 0
     max: 10000
     step: 0.01
@@ -417,6 +431,8 @@ script:
 """
 for placeholder, ent_id in (
     ("__INIT_RISK__", "input_number.stock_position_risk_pct"),
+    ("__INIT_DEFAULT_FEE__", "input_number.stock_default_order_fee"),
+    ("__INIT_FEE_PCT__", "input_number.stock_max_order_fee_pct"),
     ("__INIT_STYLE__", "input_select.stock_investment_style"),
     ("__INIT_CHURCH__", "input_select.stock_tax_church"),
     ("__INIT_ALLOWANCE__", "input_number.stock_tax_allowance"),
