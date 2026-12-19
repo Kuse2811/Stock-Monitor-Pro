@@ -281,14 +281,17 @@
              (card.getBoundingClientRect().width === 0 || card.getBoundingClientRect().height === 0))) continue;
         const text = String(card.textContent || "").replace(/\s+/g, " ");
         const content = card.shadowRoot?.textContent || "";
-        if ((text + content).includes("Aktuelles Jahr") && (text + content).includes("Steuern")) {
+        const all = text + content;
+        // Seit 0.5.3 kein „Aktuelles Jahr“ mehr; die Portfolio-Steuerkarte
+        // erkennt man an der Tabelle je Anlageklasse.
+        if (all.includes("Steuern") && (all.includes("je Anlageklasse") || all.includes("Aktuelles Jahr"))) {
           card.scrollIntoView({behavior: "smooth", block: "start", inline: "nearest"});
           return true;
         }
       }
       for (const heading of root.querySelectorAll("h1,h2,h3,h4,ha-heading")) {
         const label = String(heading.textContent || "").trim();
-        if (label === "Steuern" || label === "🧾 Steuern") {
+        if (/^(🧾\s*)?Steuern(\s+\d{4})?$/.test(label)) {
           const card = heading.closest("ha-card") || heading;
           if (card.getClientRects().length) {
             card.scrollIntoView({behavior: "smooth", block: "start", inline: "nearest"});

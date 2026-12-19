@@ -1508,7 +1508,12 @@ class StockMonitor(hass.Hass):
         for phrase, sym in alias_map.items():
             if phrase in q_upper:
                 candidate_syms.add(sym)
-        for tok in re.findall(r"\b[A-Z]{2,5}(?:-[A-Z]{2,4}|\.[A-Z]{1,3})?\b", q_upper):
+        # Ticker nur aus Wörtern übernehmen, die in der Frage bereits groß
+        # geschrieben sind (z. B. „PLTR“, „NEL.OL“). Normale Wörter wie „ist“
+        # oder Abkürzungen wie „KI“ lösen so keine Kursabfrage mehr aus.
+        stop_words |= {"KI", "AI", "DAX", "MDAX", "TECDAX", "USA", "US", "EU", "CEO", "CFO", "EPS", "KGV", "KUV",
+                       "ATH", "GUV", "FAQ", "PDF", "CSV", "NEWS", "FED", "EZB", "ECB", "BIP", "GDP", "CPI", "OK"}
+        for tok in re.findall(r"\b[A-Z]{2,5}(?:-[A-Z]{2,4}|\.[A-Z]{1,3})?\b", question):
             if tok not in stop_words:
                 candidate_syms.add(tok)
 
@@ -2090,6 +2095,9 @@ class StockMonitor(hass.Hass):
                 "guv_eur": pnl_eur_val,
                 "guv_pct": item.get("pnl_pct"),
                 "depot_anteil_pct": item.get("weight_pct"),
+                "ordergebuehr_eur": round(float(self._fee_for_ticker(ticker) or 0.0), 2),
+                "mindestbetrag_je_order_eur": round(float(self.minimum_order_amount(ticker) or 0.0), 2),
+                "teilverkauf_moeglich": bool(pos_val_eur >= 2.0 * float(self.minimum_order_amount(ticker) or 0.0)) if pos_val_eur > 0 else None,
                 "sektor_anteil_im_depot_pct": depot_ctx["sektor_anteil_im_depot_pct"],
                 "korrelation_zum_restdepot": depot_ctx["korrelation_zum_restdepot"],
                 "strategie_rolle": vol_prof.get("role"),
@@ -2200,7 +2208,15 @@ class StockMonitor(hass.Hass):
             "in 'whats_new', 'why_relevant', 'opportunity', 'main_risk', 'counter_argument' und 'thesis_status' einfließen. "
             "Die unter 'bereits_angezeigte_termine' gelisteten Termine stehen schon im Dashboard: wiederhole sie in 'whats_new' und "
             "'why_relevant' NICHT (keine Datumsliste), sondern beschreibe nur neue Meldungen und deren Wirkung. "
-            "Beachte: RSI < 30 ist niedrig (überverkauft), RSI > 70 ist hoch (überkauft).\n\n"
+            "Beachte: RSI < 30 ist niedrig (überverkauft), RSI > 70 ist hoch (überkauft).\n"
+            "7. Positionsgröße, Gebühr & Mindestbetrag: Berücksichtige 'positionswert_eur', 'depot_anteil_pct', 'ordergebuehr_eur' "
+            "und 'mindestbetrag_je_order_eur'. Empfiehl keine Käufe, Teilverkäufe oder Verkäufe, deren Ordersumme unter dem Mindestbetrag liegt. "
+            "Ist 'teilverkauf_moeglich' false, gibt es nur Halten oder Komplettverkauf – niemals einen Teilverkauf. "
+            "Regel des StockMonitor: Fiele eine Restposition unter den Mindestbetrag, wird die Position komplett verkauft. "
+            "Das ist eine bewusste Regel und KEIN Fehler des Regelwerks – werte sie im 'rulebook_audit' nicht als isolierten Totalverkauf. "
+            "Bei Positionen unter 2 % Depotanteil sprich nicht von Klumpenrisiko.\n"
+            "8. 'missing_data' nur für tatsächlich fehlende oder veraltete Datenfelder (z. B. Cashflow-Details, DCF, Earnings-Termin). "
+            "Aussagen über Nachrichtenlage (z. B. 'keine Ad-hoc-Meldungen') gehören NICHT dorthin; fehlt nichts, schreibe exakt 'keine'.\n\n"
             "Antworte ausschließlich als valides JSON-Objekt mit exakt diesen Schlüsseln (auf Deutsch, ohne Platzhaltertexte zu kopieren):\n"
             "{\n"
             '  "verdict": "BUY | ADD | HOLD | WATCH | REDUCE | SELL",\n'
@@ -2212,7 +2228,7 @@ class StockMonitor(hass.Hass):
             '  "main_risk": "Risiko: größtes Risiko in 1 Satz",\n'
             '  "counter_argument": "Gegenargument: stärkstes Argument gegen die eigene Einschätzung in 1 Satz",\n'
             '  "opportunity_cost": "Kapitalallokation / Opportunitätskosten im Vergleich zu stärkeren Alternativen",\n'
-            '  "missing_data": "Welche Daten fehlen oder wirken veraltet/verzerrt",\n'
+            '  "missing_data": "Nur tatsächlich fehlende/veraltete Datenfelder, sonst exakt keine",\n'
             '  "whats_new": "Konkrete aktuelle Meldungen, Zahlen oder Entwicklungen zu dieser Aktie",\n'
             '  "why_relevant": "Auswirkung auf These, Bewertung, Marge, Risiko oder anstehenden Katalysator",\n'
             '  "final_action": "1 Satz: konkrete Handlung für diese Position inkl. Stückzahl/Kursmarke, kein automatischer Blindverkauf",\n'
@@ -2250,7 +2266,7 @@ class StockMonitor(hass.Hass):
         if is_fallback:
             footer = f"<small>🔄 *Fallback auf **{used_model}** (ohne Web-Suche) um {ts_str} Uhr (Hauptmodell `{self.gemini_model}` überlastet/HTTP 429)*</small>"
         else:
-            footer = f"<small>✨ *Generiert von **{used_model}** · Web-/News-Check angefordert · {ts_str} Uhr*</small>"
+            footer = f"<small>✨ {used_model} · {ts_str} Uhr</small>"
 
         required = ("verdict", "summary", "final_action", "final_execution", "final_reevaluation", "opportunity", "main_risk", "counter_argument", "rulebook_audit", "thesis_status", "opportunity_cost", "missing_data", "whats_new", "why_relevant")
         def _complete_ai(raw):
@@ -2325,7 +2341,7 @@ class StockMonitor(hass.Hass):
                 '### 1. Empfehlung',
                 f"**{v_badge} · Confidence: {confidence}**{confidence_note}",
                 f"**Kurz gesagt:** {summary}",
-                f"**Handlung:** {self._first_sentences(str(parsed.get('final_action') or '').strip() + ' ' + str(parsed.get('final_execution') or '').strip(), 2)}",
+                f"**Handlung:** {self._guard_small_position_action(ticker, verdict, pos_val_eur, self._first_sentences(str(parsed.get('final_action') or '').strip() + ' ' + str(parsed.get('final_execution') or '').strip(), 2))}",
                 f"**Neubewertung:** {parsed.get('final_reevaluation','-')}",
                 '', '### 2. Fundamentaldaten & These',
                 f"**These:** {parsed.get('thesis_status','-')}",
@@ -2339,7 +2355,7 @@ class StockMonitor(hass.Hass):
                 '', '### 5. Opportunitätskosten',
                 str(parsed.get('opportunity_cost') or '-'),
             ]
-            missing = str(parsed.get('missing_data') or '').strip()
+            missing = self._clean_missing_data(parsed.get('missing_data'))
             if missing and missing.lower() not in ('keine', 'keine fehlenden daten', 'nichts', '-', '–') and not missing.lower().startswith(('keine fehl', 'nichts fehlt', 'vollständig', 'keine datenlück')):
                 md_lines.extend(['', '### 6. Daten-Check', missing])
             md_lines.append(footer.replace('&#32;',' '))
@@ -2350,6 +2366,31 @@ class StockMonitor(hass.Hass):
                 f"⚠️ **KI-Antwort unvollständig** – Pflichtfelder fehlen trotz eines Neuversuchs.\n\n{footer}",
                 "",
             )
+
+    @staticmethod
+    def _clean_missing_data(raw) -> str:
+        """Daten-Check: nur echte Datenlücken, keine Aussagen zur Nachrichtenlage."""
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        news_pat = re.compile(r"ad[- ]?hoc|meldung|news|nachricht|schlagzeil|tagesaktuell|pressemitteil", re.I)
+        sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", text) if x.strip()]
+        kept = [x for x in sentences if not news_pat.search(x)]
+        return " ".join(kept).strip()
+
+    def _guard_small_position_action(self, ticker: str, verdict: str, pos_val_eur: float, action: str) -> str:
+        """Keine Teilverkäufe empfehlen, wenn die Position dafür zu klein ist."""
+        try:
+            min_amt = float(self.minimum_order_amount(ticker) or 0.0)
+        except Exception:
+            min_amt = 0.0
+        if pos_val_eur <= 0 or min_amt <= 0 or pos_val_eur >= 2.0 * min_amt:
+            return action
+        partial = re.search(r"teilverkauf|teilweise|reduzier|\b\d+(?:,\d+)?\s*(?:von|der)\s*\d+(?:,\d+)?\s*(?:stück|stk)", action, re.I)
+        if str(verdict).upper() == "REDUCE" or partial:
+            return (f"Kein Teilverkauf: Die Position ist nur {self._fmt_eur(pos_val_eur)} wert, der Mindestbetrag je Order liegt bei "
+                    f"{self._fmt_eur(min_amt)}. Entweder halten oder bei Verkaufssignal komplett verkaufen.")
+        return action
 
     @staticmethod
     def _first_sentences(text, limit: int) -> str:
@@ -6733,6 +6774,7 @@ class StockMonitor(hass.Hass):
             df = yf.Ticker(ticker).history(period=yf_period, interval=interval, prepost=(period_label == "1 Tag"))
             if df.empty or "Close" not in df.columns:
                 return ""
+            df_full = df
             close_all = df["Close"].dropna() * fx
             sma50_all = close_all.rolling(50).mean()
             sma200_all = close_all.rolling(200).mean()
@@ -6771,7 +6813,9 @@ class StockMonitor(hass.Hass):
                 idx = 1
                 if show_vol:
                     av = axes[idx]; idx += 1; av.set_facecolor("#111827")
-                    vols = (df.loc[closes.index, "Volume"] if "Volume" in df.columns else pd.Series(0, index=closes.index))
+                    # Kurse sind um Leerzeilen bereinigt (z. B. Feiertage an der Osloer Börse);
+                    # Volumen daher per reindex an genau diese Tage anlegen statt .loc.
+                    vols = (df_full["Volume"].reindex(closes.index).fillna(0) if "Volume" in df_full.columns else pd.Series(0, index=closes.index))
                     av.bar(closes.index, vols.values, color="#64748b", width=1.0); av.set_ylabel("Volumen", color="#9ca3af", fontsize=8); av.tick_params(colors="#9ca3af", labelsize=7); av.grid(True, color="#374151", ls=":", lw=.4)
                 if show_rsi:
                     ar = axes[idx]; ar.set_facecolor("#111827")
@@ -8969,7 +9013,13 @@ class StockMonitor(hass.Hass):
     @staticmethod
     def _normalize_ai_display_text(text: str) -> str:
         """Bereinigt auch bereits gespeicherte 0.2.6-KI-Texte für die Anzeige."""
-        value = str(text or "").replace("&#32;", " ").replace("&#x20;", " ")
+        value = str(text or "")
+        for ent in ("&amp;#32;", "&amp;#x20;", "&#32;", "&#x20;"):
+            value = value.replace(ent, " ")
+        # Alte Fußzeilen (bis 0.5.3) auf das schlanke Format umstellen.
+        value = re.sub(r"<small>✨ \*Generiert von \*\*(.+?)\*\* · (?:Web-/News-Check angefordert · )?(\d{1,2}:\d{2}) Uhr\*</small>",
+                       r"<small>✨ \1 · \2 Uhr</small>", value)
+        value = value.replace(" · Web-/News-Check angefordert", "")
         # Markdown-Tabellen in der HA-Markdown-Karte (besonders mit <details>)
         # wurden gelegentlich als zusammengezogene Spaltenköpfe ausgegeben.
         # Bereits gespeicherte Analysen ohne zusätzlichen KI-Aufruf reparieren.
@@ -10120,7 +10170,7 @@ class StockMonitor(hass.Hass):
                     if sig.get('is_buy'):
                         viable = self.calculate_position_plan(
                             [zones.get('buy_1'), zones.get('buy_2'), zones.get('buy_3')],
-                            active_stop_loss or float(zones.get('smart_sl') or smart_sl_eval),
+                            active_stop_loss or float(zones.get('smart_sl') or smart_sl or 0.0),
                             sig.get('tranche_mult') or 1.0, total_depot_value,
                             self._is_crypto_symbol(ticker), ticker)
                         if not viable.get('stages'):

@@ -35,7 +35,7 @@ views:
         state: 'on'
       card:
         type: markdown
-        content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set zeit = state_attr('sensor.stock_monitor_gemini_qa','answered_at') %}<details open><summary style=\"list-style:none;cursor:pointer\"><strong>▼ Antwort{{ ' · ' ~ zeit ~ ' Uhr' if zeit else '' }}</strong></summary>\n\n{{ antwort }}\n\n</details>"
+        content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set zeit = state_attr('sensor.stock_monitor_gemini_qa','answered_at') %}<details open><summary style=\"list-style:none;cursor:pointer\"><strong>Antwort{{ ' · ' ~ zeit ~ ' Uhr' if zeit else '' }}</strong></summary>\n\n{{ antwort }}\n\n</details>"
     - type: conditional
       conditions:
       - condition: state
@@ -736,7 +736,7 @@ views:
 
           <details><summary><strong>🤖 KI-Frage</strong></summary><p>Die Frage wird zusammen mit einem kompakten Auszug aus Depot,
           Watchlist und Scanner über den Lizenzserver an Gemini gesendet; dabei wird eine Websuche angefordert. „Heute“ und
-          „gestern“ werden als echtes Datum übergeben. Die Antwort lässt sich über „▼ Antwort“ auf- und zuklappen. Wird eine
+          „gestern“ werden als echtes Datum übergeben. Die Antwort lässt sich über die Überschrift „Antwort“ auf- und zuklappen. Wird eine
           Antwort abgeschnitten, versucht das Add-on es einmal mit kürzerer Vorgabe und markiert sie sonst als abgeschnitten.
           Jede Frage verbraucht eine KI-Einheit.</p></details>
 
