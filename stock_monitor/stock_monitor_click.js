@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.3";
+  const STOCK_MONITOR_UI_VERSION = "0.5.4";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -119,13 +119,15 @@
         alignItems: "center",
         justifyContent: "center",
         padding: "18px",
+        // Platz oben für den Schließen-Button (Handy: Statusleiste/Notch).
+        paddingTop: "calc(env(safe-area-inset-top, 0px) + 84px)",
         background: "rgba(3, 7, 18, 0.94)",
         boxSizing: "border-box",
         cursor: "zoom-out",
       });
       overlay.innerHTML = `
         <button type="button" aria-label="Chart-Vollbild schließen"
-          style="position:absolute;top:14px;right:14px;z-index:2;border:0;border-radius:999px;padding:10px 14px;background:#fff;color:#111827;font-size:18px;cursor:pointer">✕</button>
+          style="position:absolute;top:calc(env(safe-area-inset-top, 0px) + 22px);right:calc(env(safe-area-inset-right, 0px) + 16px);z-index:2;width:48px;height:48px;display:flex;align-items:center;justify-content:center;border:0;border-radius:999px;padding:0;background:#fff;color:#111827;font-size:24px;line-height:1;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.5);touch-action:manipulation">✕</button>
         <img alt="Kurschart in Großansicht"
           style="display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:default;box-shadow:0 12px 48px rgba(0,0,0,.45);border-radius:10px" />`;
       const close = () => {
@@ -133,7 +135,7 @@
         document.documentElement.style.overflow = overlay.dataset.oldOverflow || "";
       };
       overlay.addEventListener("click", (event) => {
-        if (event.target === overlay || event.target.tagName === "BUTTON") close();
+        if (event.target === overlay || event.target.closest?.("button")) close();
       });
       window.addEventListener("keydown", (event) => {
         if (event.key === "Escape" && overlay.style.display !== "none") close();

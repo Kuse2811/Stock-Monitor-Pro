@@ -49,11 +49,11 @@ views:
       show_header_toggle: false
       entities:
       - entity: input_number.stock_available_budget
-        name: Verfügbares Budget
+        name: Verfügbares Budget (€)
       - entity: input_number.stock_buy_tranche
-        name: Maximale Kauftranche
+        name: Maximale Kauftranche (€)
       - entity: input_number.stock_cash_reserve_pct
-        name: Cash-Reserve
+        name: Cash-Reserve (%)
       - entity: input_select.stock_investment_style
         name: Anlagestil
       - entity: input_button.stock_opportunity_scan
@@ -185,12 +185,15 @@ views:
                 name: Preisalarm Obergrenze
               - entity: input_number.stock_order_fee_input
                 name: Ordergebühr (0 = auto)
+              - type: attribute
+                entity: sensor.stock_monitor_form_status
+                attribute: message
+                name: Hinweis
+                icon: mdi:information-outline
               - entity: input_button.stock_watchlist_add
                 name: Position speichern
             - type: custom:csv-upload-card
               title: Broker-CSV importieren
-            - type: markdown
-              content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
     - type: conditional
       conditions:
       - condition: screen
@@ -286,12 +289,15 @@ views:
               name: Preisalarm Obergrenze
             - entity: input_number.stock_order_fee_input
               name: Ordergebühr (0 = auto)
+            - type: attribute
+              entity: sensor.stock_monitor_form_status
+              attribute: message
+              name: Hinweis
+              icon: mdi:information-outline
             - entity: input_button.stock_watchlist_add
               name: Position speichern
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
-          - type: markdown
-            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
     - type: conditional
       conditions:
       - condition: screen
@@ -388,12 +394,15 @@ views:
               name: Preisalarm Obergrenze
             - entity: input_number.stock_order_fee_input
               name: Ordergebühr (0 = auto)
+            - type: attribute
+              entity: sensor.stock_monitor_form_status
+              attribute: message
+              name: Hinweis
+              icon: mdi:information-outline
             - entity: input_button.stock_watchlist_add
               name: Position speichern
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
-          - type: markdown
-            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
 - title: Analyse
   path: analyse
   icon: mdi:chart-box-outline
@@ -498,15 +507,15 @@ views:
             - entity: input_datetime.stock_briefing_time
               name: Briefing-Uhrzeit
             - entity: input_number.stock_available_budget
-              name: Verfügbares Budget
+              name: Verfügbares Budget (€)
             - entity: input_number.stock_buy_tranche
-              name: Maximale Kauftranche
+              name: Maximale Kauftranche (€)
             - entity: input_number.stock_default_order_fee
               name: Standard-Ordergebühr (€)
             - entity: input_number.stock_max_order_fee_pct
               name: Max. Gebührenanteil (%)
             - entity: input_number.stock_cash_reserve_pct
-              name: Cash-Reserve
+              name: Cash-Reserve (%)
             - entity: input_select.stock_investment_style
               name: Anlagestil
             - entity: input_number.stock_max_position_weight
@@ -545,7 +554,7 @@ views:
             heading: Systemstatus
             icon: mdi:shield-check-outline
           - type: markdown
-            content: "{% set s = 'sensor.stock_watchlist_summary' %}\n**Lizenz:** {{ state_attr(s, 'license_message') or 'wird\
+            content: "{% set s = 'sensor.stock_watchlist_summary' %}\n**Version:** {{ state_attr(s, 'addon_version') or '–' }}  \n**Kurse:** Stand {{ state_attr(s, 'quotes_updated') or '–' }}{{ ' ⚠️ veraltet' if state_attr(s, 'quotes_stale') else '' }}  \n**Lizenz:** {{ state_attr(s, 'license_message') or 'wird\
               \ geprüft' }}  \n**ntfy konfiguriert:** {{ 'Ja' if state_attr(s, 'ntfy_configured') else 'Nein' }}  \n**Erkannte\
               \ Push-Geräte:** {{ state_attr(s, 'available_push_devices') or 'keine' }}  \n{% set run_time = state_attr(s,\
               \ 'daily_ai_run_time') %}{% if run_time %}**Letzter KI-Analyselauf:** {{ run_time }} · {{ state_attr(s, 'daily_ai_run_count')\
@@ -575,15 +584,15 @@ views:
             - entity: input_datetime.stock_briefing_time
               name: Briefing-Uhrzeit
             - entity: input_number.stock_available_budget
-              name: Verfügbares Budget
+              name: Verfügbares Budget (€)
             - entity: input_number.stock_buy_tranche
-              name: Maximale Kauftranche
+              name: Maximale Kauftranche (€)
             - entity: input_number.stock_default_order_fee
               name: Standard-Ordergebühr (€)
             - entity: input_number.stock_max_order_fee_pct
               name: Max. Gebührenanteil (%)
             - entity: input_number.stock_cash_reserve_pct
-              name: Cash-Reserve
+              name: Cash-Reserve (%)
             - entity: input_select.stock_investment_style
               name: Anlagestil
             - entity: input_number.stock_max_position_weight
@@ -622,7 +631,7 @@ views:
             heading: Systemstatus
             icon: mdi:shield-check-outline
           - type: markdown
-            content: "{% set s = 'sensor.stock_watchlist_summary' %}\n**Lizenz:** {{ state_attr(s, 'license_message') or 'wird\
+            content: "{% set s = 'sensor.stock_watchlist_summary' %}\n**Version:** {{ state_attr(s, 'addon_version') or '–' }}  \n**Kurse:** Stand {{ state_attr(s, 'quotes_updated') or '–' }}{{ ' ⚠️ veraltet' if state_attr(s, 'quotes_stale') else '' }}  \n**Lizenz:** {{ state_attr(s, 'license_message') or 'wird\
               \ geprüft' }}  \n**ntfy konfiguriert:** {{ 'Ja' if state_attr(s, 'ntfy_configured') else 'Nein' }}  \n**Erkannte\
               \ Push-Geräte:** {{ state_attr(s, 'available_push_devices') or 'keine' }}  \n{% set run_time = state_attr(s,\
               \ 'daily_ai_run_time') %}{% if run_time %}**Letzter KI-Analyselauf:** {{ run_time }} · {{ state_attr(s, 'daily_ai_run_count')\
@@ -640,121 +649,61 @@ views:
         heading: FAQ & Begriffe
         icon: mdi:help-circle-outline
       - type: markdown
-        content: '<details><summary><strong>📊 Score &amp; 4 Säulen</strong></summary><p><strong>Gesamtbewertung 0–100:</strong>
-          🟢 ab 70 stark · 🟡 45–69 neutral · 🔴 unter 45 schwach. <strong>Q</strong> Qualität, <strong>B</strong> Bewertung,
-          <strong>M</strong> Momentum und <strong>R</strong> Risiko. Core gewichtet Qualität/Bewertung stärker, Swing Momentum/Risiko.
-          Die Bewertungssäule ist gedeckelt; nicht belastbare DCF-Werte werden nicht als volles Signal verwendet.</p></details>
+        content: |
+          <details><summary><strong>📊 Score &amp; 4 Säulen</strong></summary><p><strong>Gesamtbewertung 0–100:</strong> 🟢 ab 70 stark · 🟡 45–69 neutral · 🔴 unter 45 schwach. <strong>Q</strong> Qualität, <strong>B</strong> Bewertung, <strong>M</strong> Momentum und <strong>R</strong> Risiko. Core gewichtet Qualität/Bewertung stärker, Swing Momentum/Risiko. Die Bewertungssäule ist gedeckelt; nicht belastbare DCF-Werte werden nicht als volles Signal verwendet.</p></details>
 
-          <details><summary><strong>🧭 Core, Swing &amp; CRV</strong></summary><p><strong>Core</strong> steht für langfristige
-          Qualitätswerte; das CRV nutzt den Mittelwert aus Ziel 1 und Ziel 2. <strong>Swing</strong> ist trend- und momentumorientiert;
-          Swing-CRV gewichtet Ziel 1 mit 20 % und Ziel 2 mit 80 %. Bei Watchlist-Titeln startet das CRV an Kauf 1. Kauf- und
-          Verkaufsgebühr fließen ein.</p></details>
+          <details><summary><strong>🧭 Core, Swing &amp; CRV</strong></summary><p><strong>Core</strong> steht für langfristige Qualitätswerte; das CRV nutzt den Mittelwert aus Ziel 1 und Ziel 2. <strong>Swing</strong> ist trend- und momentumorientiert; das Swing-CRV gewichtet Ziel 1 mit 20 % und Ziel 2 mit 80 %. Bei Watchlist-Titeln startet das CRV an Kauf 1. Kauf- und Verkaufsgebühr fließen ein.</p></details>
 
-          <details><summary><strong>🚦 Signale, Marktampel &amp; Sperren</strong></summary><p>Depot: 🟢 Kaufen/Nachkaufen ·
-          ✅ Halten · 🔍 Prüfen · 🟠 Teilverkauf · 🔴 Verkaufen. Watchlist: 🟢 Kaufen · 🎯 Kaufbereit · 👀 Beobachten · ⛔ Gesperrt.
-          <strong>Marktampel Vorsicht</strong> bedeutet: S&amp;P 500 unter SMA200; neue Tranchen werden reduziert. Kurz vor
-          Earnings gilt eine Kaufsperre. Swing-Positionen ohne ausreichenden Fortschritt werden nach 30 Handelstagen als Zeitstopp
-          zur Prüfung markiert.</p></details>
+          <details><summary><strong>🚦 Signale, Marktampel &amp; Sperren</strong></summary><p>Depot: 🟢 Nachkaufen · ✅ Halten · 🔍 Prüfen · 🟠 Teilverkauf · 🔴 Verkaufen · 🧹 Kleinstposition. Watchlist: 🟢 Kaufen · 🎯 Kaufbereit · 👀 Beobachten · ⛔ Gesperrt. <strong>Marktampel Vorsicht</strong> bedeutet: S&amp;P 500 unter SMA200; neue Tranchen werden reduziert. Weniger als 5 Tage vor Quartalszahlen gibt es für neue Titel keinen Kauf. Swing-Positionen ohne ausreichenden Fortschritt werden nach 30 Handelstagen als Zeitstopp zur Prüfung markiert.</p></details>
 
-          <details><summary><strong>🔔 Preisalarme</strong></summary><p>Min.- und Max.-Preisalarm sind persönliche Kursgrenzen
-          je Titel und unabhängig vom Regelwerk. Beim erstmaligen Unter- beziehungsweise Überschreiten wird eine Meldung ausgelöst;
-          nach Rückkehr über/unter die Grenze wird der Alarm für ein späteres erneutes Kreuzen wieder scharf. Ein Preisalarm
-          ist keine automatische Order.</p></details>
+          <details><summary><strong>🧹 Kleinstposition</strong></summary><p>Liegt der Wert einer Position unter dem <strong>Mindestbetrag je Order</strong>, wird aus einem Verkaufs- oder Teilverkaufssignal der ruhige Hinweis „Kleinstposition – halten oder bei Gelegenheit verkaufen“. Grund: Die Ordergebühr frisst einen Großteil des Erlöses. Es gibt dafür keine Push-Nachricht und keinen Eintrag unter Handlungsbedarf. Teilverkäufe werden bei solchen Positionen nie vorgeschlagen.</p></details>
 
-          <details><summary><strong>🛒 Kaufplan</strong></summary><p>Der Kaufplan berechnet <strong>Stückzahl, Limit und Betrag</strong>
-          aus Kaufstufen und aktivem Stopp. Das geplante Gesamtrisiko bis zum Stopp wird durch das stilabhängige <strong>1,5/2/2,5-%-Positionsrisiko</strong>
-          begrenzt. Zusätzlich begrenzen verfügbare Mittel, Cash-Reserve und maximale Kauftranche den Kauf. Kaufstufen auf
-          oder unter dem auf Cent gerundeten Stopp entfallen vollständig.</p></details>
+          <details><summary><strong>🔔 Preisalarme</strong></summary><p>Min.- und Max.-Preisalarm sind persönliche Kursgrenzen je Titel und unabhängig vom Regelwerk. Beim erstmaligen Unter- beziehungsweise Überschreiten wird eine Meldung ausgelöst; nach Rückkehr über/unter die Grenze wird der Alarm für ein späteres erneutes Kreuzen wieder scharf. Ein Preisalarm ist keine automatische Order.</p></details>
 
-          <details><summary><strong>💶 Ordergebühr und Mindestorder</strong></summary><p>Ordergebühr (0 = auto): erst ein Betrag größer 0 im Aktienformular, sonst Gebühren der letzten drei CSV-Käufe/-Verkäufe dieses Titels, sonst die Standard-Ordergebühr aus Einstellungen (1,00 €). Keine Ableitung aus Orders anderer Aktien. Die Gebühr wird in CRV und Stückzahl eingerechnet, aber nicht als eigene Kaufplanzeile gezeigt. Max. Gebührenanteil (%): 1 % = Kauf- und Verkaufsgebühr dürfen zusammen höchstens 1 % der Ordersumme ausmachen, bei 1 € pro Order also mindestens ca. 200 € pro Kauf. Dieser Grenzwert wird in Einstellungen festgelegt. Kleine Orders werden nur erhöht, soweit Tranche, Risikobudget und Cash erlauben; andernfalls entsteht still kein Kaufsignal.</p></details>
+          <details><summary><strong>🛒 Kaufplan</strong></summary><p>Der Kaufplan berechnet <strong>Stückzahl, Limit und Betrag</strong> aus Kaufstufen und aktivem Stopp. Das geplante Gesamtrisiko bis zum Stopp wird durch das stilabhängige <strong>1,5/2/2,5-%-Positionsrisiko</strong> begrenzt. Zusätzlich begrenzen verfügbare Mittel, Cash-Reserve und maximale Kauftranche den Kauf. Kaufstufen auf oder unter dem auf Cent gerundeten Stopp entfallen vollständig.</p></details>
 
-          <details><summary><strong>📉 Gestufter Trailing-Stopp</strong></summary><p>Bei ausgelöstem Trailing-Stopp in Gewinnpositionen: Unter Klasse B oder gebrochene These 100 % verkaufen, Klasse B 50 %, Klasse A 25 % (Grenzen gemäß Anlagestil). Unter Mindestorderwert verbleibende Positionen vollständig verkaufen. Nach bestätigtem CSV-Teilverkauf beginnt ein neuer Trailing-Stopp ab dem Ausführungskurs. Normaler Stopp-Loss im Verlust löst weiterhin 100 % Verkauf aus. Stoppwerte steigen regulär nur; Update 0.5.1 prüft einmalig anhand eines eigenen Markers erkennbar zu enge Altstopps.</p></details>
+          <details><summary><strong>💶 Ordergebühr &amp; Mindestbetrag je Order</strong></summary><p><strong>Ordergebühr (0 = auto):</strong> zuerst ein Betrag größer 0 im Aktienformular, sonst der Durchschnitt der letzten drei CSV-Käufe/-Verkäufe dieses Titels, sonst die Standard-Ordergebühr aus den Einstellungen. Die Gebühr fließt in CRV und Stückzahl ein. <strong>Mindestbetrag je Order</strong> = (Kaufgebühr + Verkaufsgebühr) ÷ „Max. Gebührenanteil (%)“. Beispiel: 1 € je Order und 1 % ergeben mindestens 200 € je Order. Liegt ein Kauf darunter und lassen Tranche, Risikobudget oder Cash keine Erhöhung zu, entsteht kein Kaufsignal. Fiele nach einem Teilverkauf der Rest unter den Mindestbetrag, wird komplett verkauft. Positionen, die insgesamt darunter liegen, gelten als Kleinstposition.</p></details>
 
-          <details><summary><strong>📈 Indikatoren</strong></summary><p><strong>RSI 14T</strong> misst Überkauft/Überverkauft.
-          <strong>SMA 50/200</strong> zeigen Trend und Golden/Death Cross. <strong>MACD</strong> misst Trenddynamik. <strong>RS</strong>
-          vergleicht 30 Tage mit dem S&amp;P 500. <strong>ATR</strong> misst Schwankung, <strong>RVOL</strong> ungewöhnliches
-          Volumen. <strong>Beta (Schwankung ggü. Markt)</strong> beschreibt, wie stark eine Aktie im Vergleich zum
-          Gesamtmarkt (z. B. S&amp;P 500) schwankt: Beta 1 = etwa wie der Markt; Beta 1,5 = bei 10 % Marktbewegung
-          typischerweise ca. 15 % Aktienbewegung. Unter 1 = tendenziell ruhiger, negatives Beta = gegenläufig.
-          Für die Einordnung im Dashboard gilt: &lt; 0 gegenläufig; 0 bis &lt; 0,8 ruhiger; 0,8–1,2 ähnlich;
-          &gt; 1,2 stärker als der Markt. Die Kennzahl beruht auf historischen Kursen und ist keine Prognose.</p></details>
+          <details><summary><strong>📉 Gestufter Trailing-Stopp</strong></summary><p>Bei ausgelöstem Trailing-Stopp in Gewinnpositionen: unter Klasse B oder bei gebrochener These 100 % verkaufen, Klasse B 50 %, Klasse A 25 % (Grenzen gemäß Anlagestil). Bliebe danach weniger als der Mindestbetrag übrig, wird komplett verkauft. Nach bestätigtem CSV-Teilverkauf beginnt ein neuer Trailing-Stopp ab dem Ausführungskurs. Ein normaler Stopp im Verlust löst weiterhin 100 % Verkauf aus. Stopps steigen regulär nur.</p></details>
 
-          <details><summary><strong>💎 Fair Value &amp; Fundamentaldaten</strong></summary><p><strong>DCF</strong> schätzt
-          den inneren Wert aus Cashflows, <strong>WACC</strong> sind Kapitalkosten, <strong>Konsens</strong> ist das durchschnittliche
-          Analystenziel. Ab ±150 % Abweichung gilt DCF als nicht belastbar. KGV, Forward-KGV, PEG, KUV, Dividendenrendite,
-          Marktkapitalisierung, 52-Wochen-Abstände und Beta stammen – soweit verfügbar – von Yahoo Finance. Beta und
-          die 52-Wochen-Abstände erscheinen in der Analyse unter Trend &amp; Momentum, die Marktkapitalisierung unter
-          Fundamentaldaten. Fehlende Werte
-          erscheinen als „–“.</p></details>
+          <details><summary><strong>📈 Indikatoren</strong></summary><p><strong>RSI 14T</strong> misst Überkauft/Überverkauft. <strong>SMA 50/200</strong> zeigen Trend und Golden/Death Cross. <strong>MACD</strong> misst Trenddynamik. <strong>RS</strong> vergleicht 30 Tage mit dem S&amp;P 500. <strong>ATR</strong> misst Schwankung, <strong>RVOL</strong> ungewöhnliches Volumen. <strong>Beta</strong> beschreibt, wie stark eine Aktie im Vergleich zum Gesamtmarkt schwankt: Beta 1 = etwa wie der Markt; Beta 1,5 = bei 10 % Marktbewegung typischerweise ca. 15 % Aktienbewegung. Einordnung: &lt; 0 gegenläufig; 0 bis &lt; 0,8 ruhiger; 0,8–1,2 ähnlich; &gt; 1,2 stärker als der Markt. Beruht auf historischen Kursen, keine Prognose.</p></details>
 
-          <details><summary><strong>🛡️ Risiko, Stopp &amp; Zonen</strong></summary><p>Der Stopp wird beim Kauf verankert und
-          darf nur steigen. Nach Ziel 1 liegt er mindestens am Einstand. Cash-Reserve, Sektorlimit, Marktampel, VaR und Klumpenrisiko
-          begrenzen zusätzliche Käufe. Die maximale Kauftranche bleibt immer Obergrenze.</p></details>
+          <details><summary><strong>💎 Fair Value &amp; Fundamentaldaten</strong></summary><p><strong>DCF</strong> schätzt den inneren Wert aus Cashflows, <strong>WACC</strong> sind Kapitalkosten, <strong>Konsens</strong> ist das durchschnittliche Analystenziel. Ab ±150 % Abweichung gilt der DCF als nicht belastbar. Im Scanner steht z. B. „Kurs 48 % unter DCF“ (günstig) oder „Kurs 107 % über DCF“ (teuer). KGV, Forward-KGV, PEG, KUV, Dividendenrendite, Marktkapitalisierung, 52-Wochen-Abstände und Beta stammen – soweit verfügbar – von Yahoo Finance. Fehlende Werte erscheinen als „–“.</p></details>
 
-          <details><summary><strong>📦 ETFs</strong></summary><p>ETFs zählen zu Depotwert, Gewichtung, G&amp;V und FIFO-Steuerberechnung.
-          Sie erhalten bewusst <strong>keinen Einzeltitel-Score und keine Kauf-/Verkaufssignale</strong>, weil Bilanzkennzahlen,
-          Einzelunternehmens-Katalysatoren und Stopplogik dafür nicht vergleichbar sind. Breite ETFs werden außerdem nicht
-          als Einzeltitel- oder Sektorklumpen gewertet.</p></details>
+          <details><summary><strong>🛡️ Risiko, Stopp &amp; Zonen</strong></summary><p>Der Stopp wird beim Kauf verankert und darf nur steigen. Nach Ziel 1 liegt er mindestens am Einstand. Cash-Reserve, Max. Positionsgewicht, Sektor-Limit und Marktampel begrenzen zusätzliche Käufe. Die maximale Kauftranche bleibt immer Obergrenze.</p></details>
 
-          <details><summary><strong>📥 CSV-Import</strong></summary><p>Der Import verarbeitet unterstützte Brokerdateien chronologisch
-          und lokal. Bereits importierte Transaktionen werden über stabile IDs beziehungsweise Datei-/Transaktionsmerkmale
-          gegen <strong>Duplikate</strong> geschützt. <strong>Depotüberträge</strong> ohne Kaufpreis erhalten ersatzweise
-          den historischen Schlusskurs am Übertragstag; diesen Ersatz-Einstand bitte anschließend prüfen und bei Bedarf über
-          ✏️ korrigieren. Übermengen-Verkäufe werden nicht blind verbucht.</p></details>
+          <details><summary><strong>🚦 Risikoampel im Cockpit</strong></summary><p>Zeigt je Zeile eine Auffälligkeit: 🛑 Einzeltitel über „Max. Positionsgewicht (%)“ oder Sektor über „Sektor-Limit (%)“, ⚠️ Einzeltitel bis 5 Prozentpunkte unter dem Positionslimit. ETFs zählen nicht als Klumpen. Mehr als drei Hinweise werden gekürzt; alle stehen in der Risikokarte im Portfolio. ✅ bedeutet: alle Limits eingehalten.</p></details>
 
-          <details><summary><strong>🧾 Steuern</strong></summary><p>Verkäufe werden nach FIFO den ältesten Lots zugeordnet.
-          Angezeigt werden nur realisierte G&amp;V, Gebühren, geschätzte Steuer und die beiden brokerübergreifenden Verlusttöpfe; Krypto-Steuer nur bei anfallendem Betrag. Korrektur G&amp;V erscheint in der Tabelle nur als Netto-Betrag und beeinflusst auch die Verlusttöpfe. Ein erneuter CSV-Import ergänzt Gewinne und Verluste je Anlageklasse ohne Doppelbuchung. Es handelt sich um eine unverbindliche Steuerschätzung, getrennt nach Aktien, ETFs
-          und Krypto. ETF-Teilfreistellung und Krypto-Haltefrist werden berücksichtigt. Keine Steuerberatung. Die Karte kann
-          über „Steuern anzeigen“ ausgeblendet werden.</p></details>
+          <details><summary><strong>📐 Risikokarte im Portfolio</strong></summary><p><strong>Schlechter Monat:</strong> Verlust, der in 20 Handelstagen statistisch nur in 1 von 20 Fällen überschritten wird (aus Kursschwankungen und Zusammenhängen der Titel berechnet). Fehlt für einen Titel die Kurshistorie, steht dabei, für wie viel Prozent des Depots gerechnet wurde. <strong>Depotschwankung:</strong> typische Schwankung des Depots pro Jahr; unter 15 % niedrig, 15–30 % mittel, über 30 % hoch. <strong>Streuung:</strong> zeigt, ob die Titel gemeinsam steigen und fallen (Korrelation 0 = unabhängig, 1 = völlig gleichlaufend); unter 0,30 gut, 0,30–0,55 mittel, darüber schwach. <strong>Wenn alle Stopps auslösen:</strong> Summe der Verluste bis zu den aktiven Stopps.</p></details>
 
-          <details><summary><strong>⚖️ Anlagestil</strong></summary><p>Defensiv: 1,5 % Risiko, Mindest-Score A/B 75/65, CRV
-          Core/Swing 2,2/1,6, Ziel-1-Verkauf 30 %. Ausgewogen: 2 %, 70/60, 2,0/1,4, 25 %. Offensiv: 2,5 %, 65/55, 1,8/1,2,
-          20 %. Stufenloser Tranchen-Anteil: Defensiv 25–75 %, Ausgewogen 25–100 %, Offensiv 50–100 %. Der Stil steuert die Regeln und die KI.</p></details>
+          <details><summary><strong>🥧 Sektor-Diagramm</strong></summary><p>Zeigt die Depotanteile je Sektor auf Basis der aktuellen Positionswerte. Gleichartige Sektoren werden zusammengefasst (z. B. „Biotech“ und „Biotech &amp; Pharma“). Sektoren unter 0,5 % erscheinen gemeinsam als „Sonstige“, sodass die Summe immer 100 % ergibt. Jede Farbe kommt nur einmal vor.</p></details>
 
-          <details><summary><strong>🤖 KI-Lauf vor dem Briefing</strong></summary><p>Zehn Minuten vor dem Briefing startet
-          – bei aktivem KI-Zugang – ein priorisierter Lauf für <strong>höchstens 20 Titel</strong>: zuerst konkreter Handlungsbedarf,
-          dann übrige Depotwerte, danach kaufende oder kaufbereite Watchlist-Titel; ETFs werden ausgelassen. Bereits aktuelle
-          Ergebnisse werden wiederverwendet. In Tabellen und Analyse zeigt die Altersangabe, wie alt das gespeicherte Urteil
-          ist. Das Regelwerk bleibt führend; ⚡ markiert einen Richtungswiderspruch.</p></details>
+          <details><summary><strong>📦 ETFs</strong></summary><p>ETFs zählen zu Depotwert, Gewichtung, G&amp;V und FIFO-Steuerberechnung. Sie erhalten bewusst <strong>keinen Einzeltitel-Score und keine Kauf-/Verkaufssignale</strong>, weil Bilanzkennzahlen, Einzelunternehmens-Katalysatoren und Stopplogik dafür nicht vergleichbar sind. Breite ETFs werden nicht als Einzeltitel- oder Sektorklumpen gewertet.</p></details>
 
-          <details><summary><strong>⚠️ Datenquellen</strong></summary><p>Kurse, Fundamentaldaten, Termine und Standard-News
-          kommen überwiegend von <strong>Yahoo Finance</strong>. Bei einem Yahoo-Ausfall bleiben die letzten Werte sichtbar
-          und werden als veraltet markiert. Besonders bei europäischen Titeln fehlen teilweise Fundamentaldaten; dann laufen
-          Kurse und Signale weiter, die betroffenen Kennzahlen erscheinen als „–“. KI-Termine ergänzen nur das 30-Tage-Fenster
-          und können unvollständig sein.</p></details>
+          <details><summary><strong>📥 CSV-Import</strong></summary><p>Der Import verarbeitet unterstützte Brokerdateien chronologisch und lokal im Add-on. Jede Transaktion erhält eine stabile ID, die den <strong>Broker</strong> enthält (aus einer Broker-/Bank-/Depot-Spalte oder dem Exportformat). Gleiche Orders bei zwei Brokern werden daher getrennt gebucht, ein erneuter Import derselben Daten bucht nichts doppelt. <strong>Depotüberträge</strong> ohne Kaufpreis erhalten ersatzweise den historischen Schlusskurs am Übertragstag; diesen Ersatz-Einstand bitte prüfen und bei Bedarf über ✏️ korrigieren. Verkäufe ohne passenden Bestand werden nicht blind verbucht.</p></details>
 
-          <details><summary><strong>🔭 Scanner-Pool</strong></summary><p>Je Strategie (Core und Swing) besteht der Pool aus
-          bis zu 40 Titeln: die <strong>20 punktbesten Stammtitel</strong> sowie je 10 <strong>dynamische</strong> (⚡) und
-          10 <strong>KI-Titel</strong> (✨). Stammtitel werden nicht extra markiert; ist ein neuer Titel besser, verdrängt er
-          den schwächsten. Bei dynamischen und KI-Titeln werden pro Tag höchstens 5 der schwächsten ersetzt, Neuzugänge bleiben
-          mindestens 2 Tage im Pool.</p></details>
+          <details><summary><strong>🧾 Steuern</strong></summary><p>Verkäufe werden nach FIFO den ältesten Kaufpositionen zugeordnet. Angezeigt werden realisierte G&amp;V, Gebühren, geschätzte Steuer und die beiden Verlusttöpfe (Aktien und Sonstige); Krypto-Steuer nur bei anfallendem Betrag. Gewinne und Verluste je Anlageklasse werden aus den gespeicherten CSV-Dateien belegt; fehlen Belege, steht „–“. „Korrektur G&amp;V“ erscheint nur als Netto-Betrag. Berücksichtigt werden Sparerpauschbetrag, Kirchensteuer, ETF-Teilfreistellung (30 %) und die einjährige Krypto-Haltefrist. Unverbindliche Schätzung, keine Steuerberatung. Die Karte lässt sich über „Steuern anzeigen“ ausblenden.</p></details>
 
-          <details><summary><strong>⏱️ Aktualisierung</strong></summary><p>Kurse werden alle <strong>2 Minuten</strong> gebündelt
-          abgefragt (Stand im Cockpit). Die vollständige Bewertung mit Score, Zonen und Signalen läuft im Marktfenster alle
-          <strong>5 Minuten</strong>, außerhalb seltener; bei Krypto-Titeln auch am Wochenende. Viele Yahoo-Kurse sind leicht
-          verzögert. Die Filter „Nur … mit Signal“ schalten sofort um, ohne Neuberechnung.</p></details>
+          <details><summary><strong>⚖️ Anlagestil</strong></summary><p>Defensiv: 1,5 % Risiko, Mindest-Score A/B 75/65, CRV Core/Swing 2,2/1,6, Ziel-1-Verkauf 30 %. Ausgewogen: 2 %, 70/60, 2,0/1,4, 25 %. Offensiv: 2,5 %, 65/55, 1,8/1,2, 20 %. Stufenloser Tranchen-Anteil: Defensiv 25–75 %, Ausgewogen 25–100 %, Offensiv 50–100 %. Der Stil steuert die Regeln und die KI.</p></details>
 
-          <details><summary><strong>🤖 KI-Frage</strong></summary><p>Die Frage wird zusammen mit einem kompakten Auszug aus Depot,
-          Watchlist und Scanner über den Lizenzserver an Gemini gesendet; dabei wird eine Websuche angefordert. „Heute“ und
-          „gestern“ werden als echtes Datum übergeben. Die Antwort lässt sich über die Überschrift „Antwort“ auf- und zuklappen. Wird eine
-          Antwort abgeschnitten, versucht das Add-on es einmal mit kürzerer Vorgabe und markiert sie sonst als abgeschnitten.
-          Jede Frage verbraucht eine KI-Einheit.</p></details>
+          <details><summary><strong>🔢 KI-Kontingent</strong></summary><p>Das Cockpit zeigt, wie viele KI-Einheiten heute verbraucht sind. Das Kontingent gilt pro Tag und beginnt um Mitternacht neu. Verbrauch: KI-Investmentanalyse je Titel 1 Einheit, KI-Frage 1, KI-Zweitmeinung im Briefing 1, KI-Suche im Scanner 1–2 je Lauf und Strategie, Katalysatoren-Lauf 1 je 5 Titel. Ist das Kontingent aufgebraucht, laufen Kurse, Regelwerk und Signale normal weiter.</p></details>
 
-          <details><summary><strong>💶 Mindestbetrag je Order</strong></summary><p>Der Mindestbetrag ergibt sich aus Ordergebühr
-          und „Max. Gebührenanteil (%)“: (Kaufgebühr + Verkaufsgebühr) ÷ Gebührenanteil. Beispiel: 1 € je Order und 1 % ergeben
-          mindestens 200 € je Kauf. Liegt ein Kauf darunter und lassen Tranche, Risikobudget oder Cash keine Erhöhung zu,
-          entsteht kein Kaufsignal. Restpositionen unter dem Mindestbetrag werden beim Teilverkauf vollständig verkauft.</p></details>
+          <details><summary><strong>🤖 KI-Spalte &amp; KI-Lauf vor dem Briefing</strong></summary><p>Die KI-Spalte zeigt das zuletzt gespeicherte KI-Urteil mit Alter („vor 1 Tag“). Bei Titeln ohne Bestand heißt es „Kaufen“ statt „Aufstocken“. ↔️ markiert einen Richtungswiderspruch zwischen KI und Regelwerk; das Regelwerk bleibt führend. Zehn Minuten vor dem Briefing startet ein priorisierter Lauf für <strong>höchstens 20 Titel</strong>: zuerst konkreter Handlungsbedarf, dann übrige Depotwerte, danach kaufende oder kaufbereite Watchlist-Titel; ETFs werden ausgelassen, aktuelle Ergebnisse wiederverwendet.</p></details>
 
-          <details><summary><strong>🧪 Backtest</strong></summary><p>Jedes Kaufsignal wird gespeichert und nach 30 Handelstagen
-          ausgewertet: Trefferquote (Anteil mit positiver Rendite) und Durchschnittsrendite, getrennt nach Core und Swing sowie
-          für Signale, die die KI bestätigt hat. Bis genügend Signale 30 Handelstage alt sind, erscheint nur die Anzahl
-          erfasster Signale. Vergangene Ergebnisse sind keine Prognose.</p></details>
+          <details><summary><strong>🔍 Filter „Nur … mit Signal“</strong></summary><p>Depot: Titel mit Signal des Regelwerks (Nachkaufen, Prüfen, Teilverkauf, Verkaufen) oder einem KI-Urteil Reduzieren, Verkaufen oder Aufstocken. Watchlist: Titel mit Kaufen oder Kaufbereit oder einem KI-Urteil Kaufen bzw. Aufstocken. KI-Urteile zählen nur, wenn sie höchstens 3 Tage alt sind. Der Schalter wirkt sofort, ohne Neuberechnung.</p></details>
 
-          <details><summary><strong>🚦 Risikozeile im Cockpit</strong></summary><p>Zeigt je Zeile eine Auffälligkeit:
-          🛑 Einzeltitel über „Max. Positionsgewicht (%)“ oder Sektor über „Sektor-Limit (%)“, ⚠️ Einzeltitel bis 5 Prozentpunkte
-          unter dem Positionslimit. ETFs zählen nicht als Klumpen. Mehr als drei Hinweise werden gekürzt; alle stehen in der
-          Risikokarte im Portfolio. ✅ bedeutet: alle Limits eingehalten.</p></details>
+          <details><summary><strong>🌅 Tagesbriefing</strong></summary><p>Erscheint täglich zur eingestellten Briefing-Uhrzeit (und auf Knopfdruck). Aufbau: 1. Depot-Aktionen, 2. Watchlist-Aktionen, 3. Depot, Kapital &amp; Markt, 4. Risiken, 5. Scanner-Fokus, 6. KI-Zweitmeinung, 7. Termine. Am Wochenende und an Börsenfeiertagen steht bei Aktien und ETFs „zum nächsten Handelstag“; Krypto handelt durchgehend. Die KI-Zweitmeinung nutzt die Limits aus den Einstellungen.</p></details>
 
-          <details><summary><strong>🧩 Eigenes Dashboard anpassen</strong></summary><p>Das Dashboard <strong>StockMonitor</strong>
-          wird vom Add-on bei jedem Update automatisch aus <code>stock_monitor_dashboard_modern.yaml</code> aktualisiert und
-          überschrieben. Eigene Karten oder Layoutänderungen deshalb in einem separaten Dashboard anlegen.</p></details>'
+          <details><summary><strong>⚠️ Datenquellen</strong></summary><p>Kurse, Fundamentaldaten, Termine und Standard-News kommen überwiegend von <strong>Yahoo Finance</strong>. Bei einem Yahoo-Ausfall bleiben die letzten Werte sichtbar und werden als veraltet markiert. Besonders bei europäischen Titeln fehlen teilweise Fundamentaldaten; die betroffenen Kennzahlen erscheinen dann als „–“. News werden nur aus den letzten 7 Tagen gezeigt. KI-Termine ergänzen das 30-Tage-Fenster und können unvollständig sein; ungefähre Termine stehen als „ca. Mitte Jan. 2027“.</p></details>
+
+          <details><summary><strong>🔭 Scanner-Pool</strong></summary><p>Der Scanner läuft täglich um 02:30 Uhr und auf Knopfdruck. Je Strategie (Core und Swing) umfasst der Pool bis zu <strong>40 Titel</strong>: die <strong>20 punktbesten</strong> Titel als Stamm, bis zu <strong>10 dynamische</strong> Titel aus dem Screener (⚡) und bis zu <strong>10 KI-Titel</strong> (✨). Bei jedem Lauf werden für dynamische und KI-Titel neue Kandidaten gesucht; schneidet ein Kandidat besser ab, steigt er in den Stamm auf. Pro Lauf werden höchstens 5 der schwächsten dynamischen bzw. KI-Titel ersetzt, Neuzugänge bleiben mindestens 2 Tage im Pool. Titel aus Depot und Watchlist werden nicht neu gesucht, aber im Scanner gekennzeichnet; sehr große Standardwerte erscheinen nur unter Core.</p></details>
+
+          <details><summary><strong>⏱️ Aktualisierung</strong></summary><p>Kurse werden alle <strong>2 Minuten</strong> gebündelt abgefragt (Stand im Cockpit und im Systemstatus). Die vollständige Bewertung mit Score, Zonen und Signalen läuft im Marktfenster werktags 07:30–23:00 Uhr alle <strong>5 Minuten</strong>, außerhalb seltener; Krypto-Titel auch am Wochenende. Viele Yahoo-Kurse sind leicht verzögert.</p></details>
+
+          <details><summary><strong>💬 KI-Frage</strong></summary><p>Die Frage wird mit einem kompakten Auszug aus Depot, Watchlist und Scanner über den Lizenzserver an Gemini gesendet; die Websuche wird angefordert. „Heute“ und „gestern“ werden als echtes Datum übergeben. Ticker werden erkannt, wenn sie in der Frage groß geschrieben sind (z. B. PLTR) oder als Firmenname vorkommen. Die Antwort lässt sich über die Überschrift auf- und zuklappen. Wird eine Antwort abgeschnitten, versucht das Add-on es einmal mit kürzerer Vorgabe. Jede Frage verbraucht eine KI-Einheit.</p></details>
+
+          <details><summary><strong>📲 Push &amp; ntfy</strong></summary><p>Push-Nachrichten gehen an die unter „Push-Geräte“ eingetragenen Geräte der Home-Assistant-App (Namen mit Komma trennen, „alle“ = alle erkannten Geräte) und – falls ein ntfy-Topic gesetzt ist – zusätzlich an ntfy. Je Kategorie (Tagesbriefing, Kaufzonen &amp; RSI, Verkaufszonen &amp; Stop-Loss, System &amp; CSV-Import) lassen sich Push und E-Mail getrennt schalten. „ntfy-Test senden“ prüft die Verbindung. Kleinstpositionen lösen keine Push-Nachricht aus.</p></details>
+
+          <details><summary><strong>🧪 Backtest</strong></summary><p>Jedes Kaufsignal wird gespeichert und nach 30 Handelstagen ausgewertet: Trefferquote (Anteil mit positiver Rendite) und Durchschnittsrendite, getrennt nach Core und Swing sowie für Signale, die die KI bestätigt hat. Bis genügend Signale 30 Handelstage alt sind, erscheint nur die Anzahl erfasster Signale. Vergangene Ergebnisse sind keine Prognose.</p></details>
+
+          <details><summary><strong>🧩 Eigenes Dashboard anpassen</strong></summary><p>Das Dashboard <strong>StockMonitor</strong> wird vom Add-on bei jedem Start automatisch aus der mitgelieferten Vorlage aktualisiert und überschrieben. Eigene Karten oder Layoutänderungen deshalb in einem separaten Dashboard anlegen.</p></details>

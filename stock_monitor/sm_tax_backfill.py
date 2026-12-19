@@ -46,11 +46,12 @@ def _csv_candidates(import_dir, isin_cache=None):
                 resolved = isin_cache.get(raw_symbol)
                 ticker = str(resolved.get('ticker') if isinstance(resolved, dict) else (resolved or raw_symbol)).upper()
                 date = r.get('date') or r.get('datum') or r.get('datetime') or r.get('open date') or ''
-                qty = parse_broker_float(r.get('shares') or r.get('stück') or r.get('stueck') or r.get('units') or r.get('anzahl') or r.get('quantity'), ',' if delim == ';' else '.')
-                price = parse_broker_float(r.get('price') or r.get('kurs') or r.get('open rate') or r.get('rate') or r.get('execution price'), ',' if delim == ';' else '.')
-                fee = parse_broker_float(r.get('fee') or r.get('gebühr') or r.get('gebuehr') or r.get('commission') or r.get('spread'), ',' if delim == ';' else '.')
+                qty = abs(parse_broker_float(r.get('shares') or r.get('stück') or r.get('stueck') or r.get('units') or r.get('anzahl') or r.get('quantity'), ',' if delim == ';' else '.'))
+                price = abs(parse_broker_float(r.get('price') or r.get('kurs') or r.get('open rate') or r.get('rate') or r.get('execution price'), ',' if delim == ';' else '.'))
+                fee = abs(parse_broker_float(r.get('fee') or r.get('gebühr') or r.get('gebuehr') or r.get('commission') or r.get('spread'), ',' if delim == ';' else '.'))
                 if not side or not ticker or not date or qty <= 0 or price <= 0:
                     continue
+                # Brokerexporte führen Verkaufsmengen und Gebühren teils negativ (z. B. -113 / -1,00).
                 # Kein historischer FX-Kurs aus dem aktuellen Tageskurs erfinden.
                 if (r.get('currency') or r.get('währung') or 'EUR').upper() != 'EUR':
                     continue

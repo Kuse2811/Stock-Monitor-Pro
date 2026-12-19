@@ -22,7 +22,7 @@ def normalize_investment_style(value: str) -> str:
             return name
     return "Ausgewogen"
 
-def realized_tax_breakdown(history: dict, year: str) -> dict:
+def realized_tax_breakdown(history: dict, year: str, reasons: dict | None = None) -> dict:
     """Brutto-Gewinn/Verlust nur aus eindeutig kategorisierten FIFO-Verkäufen.
 
     Alte Transaktionen oder nur vorhandene Jahressummen erlauben keine
@@ -70,8 +70,12 @@ def realized_tax_breakdown(history: dict, year: str) -> dict:
                 by_id[key] = target
         # Falls eine Buchung des Jahres noch keine eindeutige Kategorie hat,
         # werden keinerlei Gewinne oder Verluste hinzuerfunden.
-        if any(t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
-               not isinstance(t.get("realized_pnl_eur"), (int, float)) for t in records):
+        open_rows = [t for t in records if t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
+                     not isinstance(t.get("realized_pnl_eur"), (int, float))]
+        if open_rows:
+            if reasons is not None:
+                reasons[label] = (f"{len(open_rows)} Verkauf/Verkäufe {year} ohne Anlageklasse oder G&V, z. B. "
+                                  + ", ".join(sorted({str(t.get('ticker') or '?') for t in open_rows})[:5]))
             continue
         asset_type = {"Aktien": "stock", "ETFs": "etf", "Krypto": "crypto"}[label]
         own = [t for t in records if t.get("asset_type_at_sale") == asset_type]
@@ -92,6 +96,9 @@ def realized_tax_breakdown(history: dict, year: str) -> dict:
         else:
             realized = [float(t["realized_pnl_eur"]) for t in own]
         if abs(sum(realized) - net) > max(.02, .011 * len(own)):
+            if reasons is not None:
+                reasons[label] = (f"Summe der Einzelverkäufe {sum(realized):.2f} € weicht vom Jahresnetto "
+                                  f"{net:.2f} € ab").replace(".", ",")
             continue
         out[label]["gain"] = round(sum(max(0., x) for x in realized), 2)
         out[label]["loss"] = round(sum(min(0., x) for x in realized), 2)
