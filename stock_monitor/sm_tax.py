@@ -128,7 +128,9 @@ def fee_for_ticker(ticker, watchlist, trades, default_fee=1.0):
     """Aktienformular (>0), letzte drei CSV-Gebühren dieser Aktie, HA-Standard.
 
     Null im Formular bedeutet automatisch (nicht gebührenfrei); nur
-    importierte BUY/SELL-Orderdaten des betreffenden Tickers zählen.
+    importierte BUY/SELL-Orderdaten des betreffenden Tickers mit Gebühr > 0
+    zählen. Depotüberträge (Gebühr 0) würden sonst den Mindestbetrag auf 0
+    setzen und Kleinstpositionen unerkannt lassen.
     """
     cfg = (watchlist or {}).get(ticker, {})
     try:
@@ -139,7 +141,7 @@ def fee_for_ticker(ticker, watchlist, trades, default_fee=1.0):
         return fixed
     own = sorted((t for t in trades if t.get('ticker') == ticker and
                   t.get('type') in ('BUY','SELL') and t.get('fee') is not None and
-                  isinstance(t.get('fee'), (int,float)) and float(t['fee']) >= 0),
+                  isinstance(t.get('fee'), (int,float)) and float(t['fee']) > 0),
                  key=lambda t: timestamp(t.get('date')), reverse=True)[:3]
     if own:
         return round(sum(float(t['fee']) for t in own)/len(own),2)

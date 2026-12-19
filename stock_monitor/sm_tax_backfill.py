@@ -19,6 +19,8 @@ def _kind(raw):
 
 
 def _csv_candidates(import_dir, isin_cache=None):
+    # isin_cache: Zuordnung ISIN -> Ticker (feste Liste + Import-Cache), damit
+    # die CSV-Zeilen dieselben Ticker tragen wie die gespeicherten Buchungen.
     """Historische Exporte lesen, die der normale Import bereits archiviert hat."""
     seen_files, unique_rows = set(), {}
     isin_cache = isin_cache or {}
@@ -74,7 +76,31 @@ def _csv_candidates(import_dir, isin_cache=None):
     return list(unique_rows.values())
 
 
-def rebuild_display_sales(history, import_dir):
+def _day(value):
+    ts = timestamp(value)
+    return ts.date() if ts.year > 1 else str(value or '')[:10]
+
+
+def _pnl_of(t):
+    for key in ('realized_pnl_eur', 'realized_pnl', 'pnl_eur'):
+        if isinstance(t.get(key), (int, float)):
+            return float(t[key])
+    return None
+
+
+def _same_order(candidate, row, with_ticker=True):
+    try:
+        return (str(candidate.get('type') or '').upper() == row['type'] and
+                (not with_ticker or str(candidate.get('ticker') or '').upper() == row['ticker']) and
+                _day(candidate.get('date')) == _day(row['date']) and
+                abs(float(candidate.get('shares') or 0) - row['shares']) < 1e-5 and
+                abs(float(candidate.get('price') or 0) - row['price']) < 1e-3 and
+                abs(float(candidate.get('fee') or 0) - row['fee']) < .006)
+    except (TypeError, ValueError):
+        return False
+
+
+def rebuild_display_sales(history, import_dir, isin_map=None):
     """Gibt rekonstruierte Verkaufswerte für die Anzeige zurück, ohne Historie anzufassen.
 
     Ausschließlich vorhandene SELL-Buchungen dürfen ergänzt werden. Fehlende
@@ -82,15 +108,22 @@ def rebuild_display_sales(history, import_dir):
     zu keiner Schätzung. Bestehende detaillierte SELL-Werte haben Vorrang.
     """
     recorded = [dict(t) for t in (history.get('trades') or []) if isinstance(t, dict)]
+    # Welche Verkäufe waren bereits vollständig (Anlageklasse + G&V)?
+    complete = {id(t) for t in recorded if t.get('type') == 'SELL'
+                and _kind(t.get('asset_type_at_sale')) and _pnl_of(t) is not None}
     saved_by_id = {}
     for t in recorded:
         for key in ('tx_id', 'tx_id_v2'):
             if t.get(key):
                 saved_by_id.setdefault(t[key], t)
+    resolve = dict(history.get('isin_ticker_cache') or {})
+    resolve.update(isin_map or {})
     claimed = set()
     extras = []
-    for row in _csv_candidates(import_dir, history.get('isin_ticker_cache')):
+    for row in _csv_candidates(import_dir, resolve):
         existing = saved_by_id.get(row['tx_id'])
+        if existing is not None and id(existing) in claimed:
+            existing = None
         if not existing:
             # Altbuchung (vor 0.5.3, ohne Broker) – nur zulässig, wenn sie keinem
             # anderen Broker zugeordnet ist und noch nicht verbraucht wurde.
@@ -98,21 +131,18 @@ def rebuild_display_sales(history, import_dir):
             if cand is not None and id(cand) not in claimed and cand.get('broker') in (None, '', row.get('broker')):
                 existing = cand
         if not existing:
-            # Altimport kann abweichende IDs besitzen; identische Orderdaten
-            # dürfen auch dann nicht als zweiter Verkauf gezählt werden –
-            # jede Buchung wird aber nur einmal und nur brokergleich zugeordnet.
-            for candidate in recorded:
-                if id(candidate) in claimed:
-                    continue
-                if candidate.get('broker') not in (None, '', row.get('broker')):
-                    continue
-                if (candidate.get('type') == row['type'] and
-                    str(candidate.get('ticker') or '').upper() == row['ticker'] and
-                    str(candidate.get('date') or '') == row['date'] and
-                    all(abs(float(candidate.get(k) or 0) - row[k]) < 1e-5
-                        for k in ('shares','price','fee'))):
-                    existing = candidate
-                    break
+            # Gleiche Orderdaten (Datum, Typ, Stück, Kurs, Gebühr) – jede Buchung
+            # nur einmal und nur brokergleich zuordnen.
+            free = [c for c in recorded if id(c) not in claimed
+                    and c.get('broker') in (None, '', row.get('broker'))]
+            same = [c for c in free if _same_order(c, row)]
+            if not same:
+                # Ticker kann abweichen (ISIN in der CSV, Ticker in der Historie):
+                # nur bei genau einem eindeutigen Treffer zuordnen.
+                same = [c for c in free if _same_order(c, row, with_ticker=False)]
+                if len(same) != 1:
+                    same = []
+            existing = same[0] if same else None
         if existing:
             claimed.add(id(existing))
             if not _kind(existing.get('asset_type_at_sale')) and _kind(row.get('asset_type_at_sale')):
@@ -142,8 +172,7 @@ def rebuild_display_sales(history, import_dir):
             continue
         if typ != 'SELL':
             continue
-        # Buchung bereits vollständig vorhanden: FIFO zu Zuordnungszwecken
-        # dennoch mitlaufen lassen, aber vorhandene Werte nicht überschreiben.
+        # FIFO auch für vollständige Buchungen mitlaufen lassen (Zuordnung).
         left, cost = qty, 0.0
         while left > 1e-6 and lots[ticker]:
             lot = lots[ticker][0]
@@ -153,7 +182,7 @@ def rebuild_display_sales(history, import_dir):
             left -= take
             if lot[0] <= 1e-6:
                 lots[ticker].popleft()
-        if isinstance(t.get('realized_pnl_eur'), (int,float)) and _kind(t.get('asset_type_at_sale')):
+        if id(t) in complete:
             continue
         sale_id = t.get('tx_id') or stable_transaction_id('', str(t.get('date')), ticker, 'SELL', qty, price, fee)
         if not sale_id or sale_id in used:
@@ -162,14 +191,17 @@ def rebuild_display_sales(history, import_dir):
         kind = _kind(t.get('asset_type_at_sale'))
         if not kind:
             continue
-        # Preis und Gebühren sind im gespeicherten Buchungssatz in EUR.
-        stored_cost = t.get('fifo_cost_eur')
-        if isinstance(stored_cost, (int,float)) and float(stored_cost) >= 0:
-            cost = float(stored_cost)
-        elif left > 1e-6:
-            continue
-        pnl = round(price * qty - fee - cost, 2)
-        # Krypto benötigt separate Haltefristen; Gesamt-PnL genügt nur für Anzeige.
-        out.append({'tx_id':sale_id, 'date':t.get('date'), 'ticker':ticker,
-                    'type':'SELL', 'asset_type_at_sale':kind, 'realized_pnl_eur':pnl})
+        known_pnl = _pnl_of(t)
+        if known_pnl is not None:
+            # G&V war schon gespeichert, nur die Anlageklasse fehlte.
+            pnl = round(known_pnl, 2)
+        else:
+            stored_cost = t.get('fifo_cost_eur')
+            if isinstance(stored_cost, (int, float)) and float(stored_cost) >= 0:
+                cost = float(stored_cost)
+            elif left > 1e-6:
+                continue
+            pnl = round(price * qty - fee - cost, 2)
+        out.append({'tx_id': sale_id, 'date': t.get('date'), 'ticker': ticker, 'shares': qty, 'price': price,
+                    'type': 'SELL', 'asset_type_at_sale': kind, 'realized_pnl_eur': pnl})
     return out

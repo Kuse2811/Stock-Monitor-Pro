@@ -1,4 +1,4 @@
-# StockMonitor v0.5.4
+# StockMonitor v0.5.5
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,35 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.4"
+    BUILD_VERSION = "0.5.5"
+    # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
+    KNOWN_ISIN_MAP = {
+        "US69608A1088": "PLTR",
+        "US50077B2079": "KTOS",
+        "US75644T1007": "RCAT",
+        "AU0000185993": "IREN",
+        "US92686J1060": "VKTX",
+        "US67066G1040": "NVDA",
+        "US0080731088": "AVAV",
+        "US03831W1080": "APP",
+        "US5738741041": "MRVL",
+        "US7731211089": "RKLB",
+        "US22788C1053": "CRWD",
+        "US19247G1076": "COHR",
+        "US83406F1021": "SOFI",
+        "US70450Y1038": "PYPL",
+        "US8740541094": "TTWO",
+        "US2910111044": "EMR",
+        "US30303M1027": "META",
+        "DE0007030009": "RHM.DE",
+        "DE000A2YN900": "TMV.DE",
+        "DE000BASF111": "BAS.DE",
+        "GB00BH4HKS39": "VOD.L",
+        "ETH": "ETH-EUR",
+        "BTC": "BTC-EUR",
+        "XRP": "XRP-EUR",
+        "SOL": "SOL-EUR",
+    }
     DASHBOARD_URL_PATH = "stock-monitor"
     DASHBOARD_COCKPIT_PATH = "/stock-monitor/cockpit"
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
@@ -2110,6 +2138,7 @@ class StockMonitor(hass.Hass):
             },
             "technik_und_scores": {
                 "scores": pillars,
+                "score_gesamt_0_100": (pillars or {}).get("total") if isinstance(pillars, dict) else None,
                 "rsi_14": item.get("rsi"),
                 "sma_50": item.get("sma50"),
                 "sma_200": item.get("sma200"),
@@ -2220,6 +2249,10 @@ class StockMonitor(hass.Hass):
             "Regel des StockMonitor: Fiele eine Restposition unter den Mindestbetrag, wird die Position komplett verkauft. "
             "Das ist eine bewusste Regel und KEIN Fehler des Regelwerks – werte sie im 'rulebook_audit' nicht als isolierten Totalverkauf. "
             "Bei Positionen unter 2 % Depotanteil sprich nicht von Klumpenrisiko.\n"
+            "10. Score: Nenne als Gesamt-Score ausschließlich 'score_gesamt_0_100' (z. B. 53/100); keine anderen oder geschätzten Score-Werte. "
+            "11. 'whats_new' und 'why_relevant' (Katalysatoren) beschreiben nur Ereignisse und Nachrichten (Studiendaten, Zulassungen, Aufträge, "
+            "Konferenzen, Zahlen, Analysten-Updates) – keine Kennzahlen wie RSI, Performance oder Score. Gibt es keine, schreibe 'Keine konkreten Katalysatoren bekannt.'. "
+            "12. 'counter_argument' muss ein anderes Thema behandeln als 'main_risk' (kein zweites Mal Cash-Verbrauch o. Ä.).\n"
             "9. Bei HOLD/WATCH ist die Handlung höchstens ein kurzer Satz (z. B. 'Position halten, Stopp bei 109,19 € beachten.'); "
             "Stückzahl und Kurs nicht wiederholen. Schreibe 'Stopp' statt 'Stop-Loss'.\n"
             "8. 'missing_data' nur für tatsächlich fehlende oder veraltete Datenfelder (z. B. Cashflow-Details, DCF, Earnings-Termin). "
@@ -2348,7 +2381,7 @@ class StockMonitor(hass.Hass):
                 '### 1. Empfehlung',
                 f"**{v_badge} · Confidence: {confidence}**{confidence_note}",
                 f"**Kurz gesagt:** {summary}",
-                f"**Handlung:** {self._guard_small_position_action(ticker, verdict, pos_val_eur, self._first_sentences(str(parsed.get('final_action') or '').strip() + ' ' + str(parsed.get('final_execution') or '').strip(), 2))}",
+                f"**Handlung:** {self._guard_small_position_action(ticker, verdict, pos_val_eur, self._first_sentences(str(parsed.get('final_action') or '').strip() + ('' if verdict in ('HOLD', 'WATCH') else ' ' + str(parsed.get('final_execution') or '').strip()), 1 if verdict in ('HOLD', 'WATCH') else 2))}",
                 f"**Neubewertung:** {parsed.get('final_reevaluation','-')}",
                 '', '### 2. Fundamentaldaten & These',
                 f"**These:** {parsed.get('thesis_status','-')}",
@@ -2429,14 +2462,16 @@ class StockMonitor(hass.Hass):
                 return []
             sentences = re.split(r"(?<=[.!?])\s+", txt)
             keep = [x for x in sentences if not any(k and k in x for k in keys)]
-            return keep
+            # Katalysatoren sind Ereignisse/Nachrichten, keine Kennzahlen.
+            metrics = re.compile(r"(?i)\bRSI\b|\bSMA\b|\bMACD\b|\bScore\b|Performance|Kursdynamik|Momentum|überkauft|überverkauft|Trendlinie")
+            return [x for x in keep if not metrics.search(x)]
         sent = clean(parsed.get("whats_new")) + clean(parsed.get("why_relevant"))
         seen, out = set(), []
         for x in sent:
             k = x.lower()
             if k not in seen:
                 seen.add(k); out.append(x)
-        return " ".join(out) if out else "Keine zusätzlichen Meldungen über die unten gelisteten Termine hinaus."
+        return " ".join(out) if out else "Keine konkreten Katalysatoren bekannt."
 
     @staticmethod
     def _fmt_event_date(raw) -> str:
@@ -2957,7 +2992,7 @@ class StockMonitor(hass.Hass):
         Jahressummen passen, werden im Renderer als zusätzliche Belege genutzt.
         """
         th = self.trade_history
-        if not force and th.get('display_sales_backfill_version') == '0.5.4-v1':
+        if not force and th.get('display_sales_backfill_version') == '0.5.5-v1':
             return
         import_dir = sm_paths.normalize(str(self.import_dir or sm_paths.IMPORT_DIR))
         from pathlib import Path
@@ -2967,11 +3002,11 @@ class StockMonitor(hass.Hass):
             return
         try:
             previous = {str(x.get('tx_id')) for x in (th.get('display_sales_backfill') or []) if isinstance(x, dict)}
-            sales = rebuild_display_sales(th, import_dir)
+            sales = rebuild_display_sales(th, import_dir, self.KNOWN_ISIN_MAP)
             # Ergebnis ERSETZT die bisherige Ergänzung (kein Anhängen) und ist
             # über tx_id gegen gespeicherte Verkäufe abgeglichen: keine Doppelbuchung.
             th['display_sales_backfill'] = sales
-            th['display_sales_backfill_version'] = '0.5.4-v1'
+            th['display_sales_backfill_version'] = '0.5.5-v1'
             self._atomic_write_json(self.trades_file, th)
             yr = str(datetime.now().year)
             per_kind = {'stock': 0, 'etf': 0, 'crypto': 0}
@@ -3100,33 +3135,7 @@ class StockMonitor(hass.Hass):
         if not sym:
             return ""
 
-        known_isin_map = {
-            "US69608A1088": "PLTR",
-            "US50077B2079": "KTOS",
-            "US75644T1007": "RCAT",
-            "AU0000185993": "IREN",
-            "US92686J1060": "VKTX",
-            "US67066G1040": "NVDA",
-            "US0080731088": "AVAV",
-            "US03831W1080": "APP",
-            "US5738741041": "MRVL",
-            "US7731211089": "RKLB",
-            "US22788C1053": "CRWD",
-            "US19247G1076": "COHR",
-            "US83406F1021": "SOFI",
-            "US70450Y1038": "PYPL",
-            "US8740541094": "TTWO",
-            "US2910111044": "EMR",
-            "US30303M1027": "META",
-            "DE0007030009": "RHM.DE",
-            "DE000A2YN900": "TMV.DE",
-            "DE000BASF111": "BAS.DE",
-            "GB00BH4HKS39": "VOD.L",
-            "ETH": "ETH-EUR",
-            "BTC": "BTC-EUR",
-            "XRP": "XRP-EUR",
-            "SOL": "SOL-EUR",
-        }
+        known_isin_map = self.KNOWN_ISIN_MAP
         if sym in known_isin_map:
             return known_isin_map[sym]
 
@@ -5727,7 +5736,7 @@ class StockMonitor(hass.Hass):
             "2. Übersehenes Risiko: Welches Risiko (z. B. Klumpen-/Sektor-Korrelation, Makro-/Zinsrisiko, Verwässerungs- oder Bilanzrisiko) erkennt das Regelwerk noch nicht ausreichend?\n"
             "3. Unterschätzte Chance: Welche Aktie aus Depot/Watchlist ist fundamental oder strategisch interessant, aber warum ist es aktuell noch kein Kauf (konkreter fehlender Trigger wie CRV, Kaufzone oder Stabilisierung)?\n"
             "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
-            f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
+            f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen und sprich nur dann von Klumpenrisiko, wenn eine Position oder ein Sektor das Limit überschreitet. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
             "6. Pflicht-Live-News-Check vor Kauf-/Aktionspunkten: Nutze die Google-Suche aktiv, um für alle Kandidaten mit Regelwerk-Kaufsignal (z. B. Watchlist-Setups wie DIS) sowie für kritische Depotpositionen selbst nach aktuellen Nachrichten, Quartalszahlen, Guidance, Analysten-Updates oder Risiken der letzten Tage zu suchen. Bestätige einen Kauf-Aktionspunkt nur, wenn auch die aktuelle Nachrichtenlage das Setup stützt – und benenne relevante News-Fakten oder Gegenwind direkt im Aktionspunkt.\n"
             "7. Wiederhole Übersehenes Risiko und Unterschätzte Chance nur bei neuen Erkenntnissen. Format pro Punkt: fette Titelzeile, eine Textzeile, danach → Handlung. Keine künstlichen 'Unverändert seit'-Datumsangaben. "
             "Die Handlung muss konkret sein (was, wie viel, bei welchem Kurs oder welcher Bedingung); allgemeine Formeln wie 'Kursmarken und Risiko prüfen' sind verboten. "
@@ -5800,6 +5809,23 @@ class StockMonitor(hass.Hass):
             first_chance = first_seen('chance', data.get('underestimated_chance'))
             self._atomic_write_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'),stable)
             risk_line = _fmt_single(data.get("overlooked_risk"), "Kein zusätzliches Risiko außerhalb des Regelwerks.", "risk") + first_risk
+            # „Klumpenrisiko“ nur, wenn ein Limit aus den Einstellungen wirklich überschritten ist.
+            if re.search(r"(?i)klumpen", risk_line) and not over_notes:
+                max_w_g = float(getattr(self, "max_position_weight", 25.0) or 25.0)
+                sec_lim_g = float(getattr(self, "sector_limit_pct", 30.0) or 30.0)
+                depot_items = [(tk, ev) for tk, ev in evaluated_items.items() if ev and tk in depot_tickers and not ev.get("is_etf")]
+                sec_vals = {}
+                tot_v = float(total_depot_value or 0) or sum(float(ev.get("pos_value") or 0) for _, ev in depot_items)
+                for tk, ev in depot_items:
+                    sec_vals[self.get_sector(tk)] = sec_vals.get(self.get_sector(tk), 0.0) + float(ev.get("pos_value") or 0)
+                sector_over = any(tot_v > 0 and v / tot_v * 100.0 > sec_lim_g for v in sec_vals.values())
+                if not sector_over:
+                    top = max(depot_items, key=lambda x: float(x[1].get("weight_pct") or 0), default=None)
+                    top_txt = (f" Größte Position: {top[1].get('name', top[0])} mit {self._fmt_pct(float(top[1].get('weight_pct') or 0), signed=False)}."
+                               if top else "")
+                    risk_line = (f"**Positionsgewichte im Rahmen**  \nKeine Position über {self._fmt_pct(max_w_g, decimals=0, signed=False)} "
+                                 f"und kein Sektor über {self._fmt_pct(sec_lim_g, decimals=0, signed=False)} des Depots.{top_txt}  \n"
+                                 f"→ **Handlung:** Keine Maßnahme nötig; erst bei Überschreiten der Limits keine Nachkäufe mehr.")
             chance_line = _fmt_single(data.get("underestimated_chance"), "Aktuell keine zusätzliche Chance außerhalb des Regelwerks.", "chance") + first_chance
             disagree_line = _fmt_single(data.get("disagreement"), "Keine wesentliche Abweichung zur aktuellen StockMonitor-Einstufung.")
 
@@ -5819,37 +5845,90 @@ class StockMonitor(hass.Hass):
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
             return "\n\n".join([
-                f"##### ⚠️ Übersehenes Risiko\n{risk_line}",
-                f"##### 💡 Unterschätzte Chance\n{chance_line}",
+                self._labelled_review_block("⚠️ Übersehenes Risiko", risk_line),
+                self._labelled_review_block("💡 Unterschätzte Chance", chance_line),
             ])
         except Exception as e:
             self.log(f"Gemini Portfolio Review Fehler: {e}", level="WARNING")
             return "*KI-Zweitmeinung aktuell nicht verfügbar (API-Fehler).*"
 
+    @staticmethod
+    def _labelled_review_block(label: str, body: str) -> str:
+        """„**⚠️ Übersehenes Risiko:** Titel“ in einer Zeile – keine kleine H5-Überschrift."""
+        text = str(body or "").strip()
+        m = re.match(r"^\*\*(.+?)\*\*\s*(?:  \n|\n)?", text)
+        if m:
+            return f"**{label}: {m.group(1)}**  \n" + text[m.end():].lstrip()
+        return f"**{label}:** {text}"
+
     def _briefing_ai_disagreements(self, evaluated_items):
-        """Alle gespeicherten Urteile prüfen, ohne KI-Texte erneut zu generieren."""
+        """KI und Regelwerk vergleichen, ohne KI-Texte erneut zu generieren.
+
+        ↔️ Widerspruch: entgegengesetzte Richtung (Kauf gegen Verkauf).
+        ≠ Andere Einschätzung: KI zurückhaltender oder vorsichtiger
+        (z. B. Kaufen gegen Beobachten, Halten gegen Reduzieren) – nur mit
+        KI-Urteilen, die höchstens 3 Tage alt sind.
+        """
         disk = self._load_gemini_disk_cache() if self.license_client.has_active_subscription() else {}
-        rows=[]
-        for t,it in evaluated_items.items():
-            if not it or t not in self.watchlist:
+        hard, soft = [], []
+        for t, it in evaluated_items.items():
+            if not it or t not in self.watchlist or it.get("is_etf"):
                 continue
-            verdict, _, _ = self._ai_cache_values(t,disk)
-            sig = it.get('signal') or {}
-            if verdict and self._ai_rule_conflict(verdict,sig):
-                raw_v = str(verdict or "").strip().upper()
-                stop_v = it.get("active_stop_loss") or sig.get("active_stop_loss")
+            verdict, _, ts = self._ai_cache_values(t, disk)
+            if not verdict:
+                continue
+            sig = it.get("signal") or {}
+            if sig.get("micro_position"):
+                continue
+            raw_v = str(verdict).strip().upper()
+            holding = float((self.watchlist.get(t) or {}).get("buy_in", 0) or 0) > 0
+            stop_v = it.get("active_stop_loss") or sig.get("active_stop_loss")
+            stop_txt = f" {self._fmt_eur(stop_v)}" if stop_v else ""
+            name = f"**{it.get('name', t)} ({t})**"
+            rule_lbl = self._compact_signal_label(it, holding)
+            ki_lbl = self._localize_ai_verdict("BUY" if (raw_v == "ADD" and not holding) else raw_v)
+            head = f"{name}  \nRegelwerk {rule_lbl} · KI {ki_lbl}{self._ai_age_suffix(t, disk)}  \n"
+            if self._ai_rule_conflict(verdict, sig):
                 if sig.get("is_buy") and raw_v in ("SELL", "REDUCE"):
-                    # Regelwerk will kaufen, KI rät ab: Kauf aussetzen, bis geklärt.
                     action = ("Kauf vorerst aussetzen und die KI-Begründung in der Investmentanalyse prüfen"
-                              + (f"; bei Kauf nur mit Stopp {self._fmt_eur(stop_v)}." if stop_v else "."))
+                              + (f"; bei Kauf nur mit Stopp{stop_txt}." if stop_v else "."))
                 else:
-                    # Regelwerk will (teil)verkaufen, KI sieht Kauf: Regelwerk hat Vorrang.
-                    action = ("Verkaufssignal des Regelwerks umsetzen"
-                              + (f" bzw. Stopp {self._fmt_eur(stop_v)} halten" if stop_v else "")
+                    action = ("Verkaufssignal des Regelwerks umsetzen" + (f" bzw. Stopp{stop_txt} halten" if stop_v else "")
                               + "; keine Nachkäufe allein auf Basis der KI-Einschätzung.")
-                rows.append(f"**{it.get('name',t)} ({t})**  \n"
-                            f"KI {self._localize_ai_verdict(verdict)} · Regelwerk: {sig.get('text','-')}  \n"
-                            f"→ **Handlung:** {action}")
+                hard += [head + f"→ **Handlung:** {action}", ""]
+                continue
+            if not ts or (time.time() - float(ts)) > 3 * 86400:
+                continue
+            rule_buy = bool(sig.get("is_buy"))
+            rule_sell = int(sig.get("sell_stage") or 0) > 0 or sig.get("sell_category") in ("strategic", "reduce")
+            rule_review = sig.get("sell_category") == "review"
+            ki_buy, ki_sell = raw_v in ("BUY", "ADD"), raw_v in ("SELL", "REDUCE")
+            ki_neutral = not ki_buy and not ki_sell
+            action = ""
+            if rule_buy and ki_neutral:
+                _, tranche = self.get_budget_and_tranche()
+                half = f" (ca. {self._fmt_eur(tranche / 2.0, decimals=0)})" if tranche and tranche > 0 else ""
+                action = (f"KI zurückhaltender: Kauf höchstens mit halber Tranche{half}"
+                          + (f", Stopp{stop_txt} sofort setzen." if stop_v else "."))
+            elif rule_review and ki_sell:
+                action = (f"KI vorsichtiger: Prüffall entscheiden – Teilverkauf erwägen"
+                          + (f", spätestens bei Stopp{stop_txt} reduzieren." if stop_v else "."))
+            elif not rule_buy and not rule_sell and not rule_review and ki_sell and holding:
+                action = (f"KI vorsichtiger: keine Nachkäufe"
+                          + (f", Stopp{stop_txt} eng beobachten" if stop_v else "") + " und KI-Begründung prüfen.")
+            elif rule_sell and ki_neutral:
+                action = "KI weniger streng: Regelwerk hat Vorrang – Verkauf laut Signal; KI-Einwand in der Analyse prüfen."
+            elif not rule_buy and not rule_sell and ki_buy and (not holding or not rule_review):
+                zone = self._display_buy_zone(it)
+                action = ("KI optimistischer: kein Kauf ohne Regelwerk-Signal"
+                          + (f"; Kauf 1 bei {self._fmt_eur(zone)} abwarten." if zone else "; Kaufzone abwarten."))
+            if action:
+                soft += [head + f"→ **Handlung:** {action}", ""]
+        rows = []
+        if hard:
+            rows += ["**↔️ Widerspruch**", ""] + hard
+        if soft:
+            rows += ["**≠ Andere Einschätzung**", ""] + soft
         return rows
 
     def _market_indices_briefing(self):
@@ -5964,7 +6043,7 @@ class StockMonitor(hass.Hass):
         depot_t=[t for t,_,_ in holdings];watch_t=[t for t,_ in watch]
         review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100)
         disagreements=self._briefing_ai_disagreements(evaluated_items)
-        ai=['#### 6. KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
+        ai=['#### 6. KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen von KI und Regelwerk**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
         events=[]
         for t,it in [(t,it) for t,it,_ in holdings]+watch:
             for c in self._get_active_catalysts_for_ticker(t,it.get('days_to_earnings')):
@@ -6100,6 +6179,57 @@ class StockMonitor(hass.Hass):
                 fresh.append(it)
         return fresh
 
+    def _fetch_rss_news_7d(self, sym: str, cutoff_ts: float) -> list[dict]:
+        """Ersatz-News-Quellen ohne Schlüssel: Yahoo-Finance-RSS, danach Google-News-RSS."""
+        name = str((self.watchlist.get(sym) or {}).get("name") or "").strip()
+        sources = [
+            ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s="
+             + urllib.parse.quote(sym) + "&region=US&lang=en-US"),
+        ]
+        query = (f'"{name}" ' if name else "") + sym.split(".")[0] + " when:7d"
+        sources.append(("", "https://news.google.com/rss/search?q=" + urllib.parse.quote(query) + "&hl=de&gl=DE&ceid=DE:de"))
+        last_err = None
+        for default_source, url in sources:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (StockMonitor)"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    items = self._parse_rss_news(resp.read(), cutoff_ts, default_source)
+                if items:
+                    return items
+            except Exception as err:
+                last_err = err
+        if last_err is not None:
+            raise last_err
+        return []
+
+    @staticmethod
+    def _parse_rss_news(raw: bytes, cutoff_ts: float, default_source: str = "") -> list[dict]:
+        import xml.etree.ElementTree as ET
+        from email.utils import parsedate_to_datetime
+        root = ET.fromstring(raw)
+        out, seen = [], set()
+        for item in root.iter("item"):
+            title = (item.findtext("title") or "").strip()
+            src = (item.findtext("source") or default_source or "").strip()
+            if src and title.endswith(" - " + src):
+                title = title[: -len(" - " + src)].strip()
+            if not title or title.lower() in seen:
+                continue
+            try:
+                ts = parsedate_to_datetime(item.findtext("pubDate") or "").timestamp()
+            except Exception:
+                continue
+            if ts < cutoff_ts:
+                continue
+            seen.add(title.lower())
+            link = (item.findtext("link") or "").strip()
+            out.append({"date": datetime.fromtimestamp(ts).strftime("%d.%m.%Y"), "headline": title,
+                        "source": src, "url": link if link.startswith(("http://", "https://")) else "", "_ts": ts})
+        out.sort(key=lambda x: -x["_ts"])
+        for x in out:
+            x.pop("_ts", None)
+        return out[:3]
+
     def _get_feed_news_7d_locked(self, ticker: str) -> list[dict]:
         """Holt wichtige Nachrichten der letzten 7 Tage mit Erfolgs- und Fehler-Cache."""
         sym = str(ticker or "").strip().upper()
@@ -6117,7 +6247,7 @@ class StockMonitor(hass.Hass):
             cache_data = {}
 
         cached_entry = cache_data.get(sym)
-        if isinstance(cached_entry, dict) and cached_entry.get("date") == today_str:
+        if isinstance(cached_entry, dict) and cached_entry.get("date") == today_str and cached_entry.get("v") == 2:
             items = cached_entry.get("items")
             return items if isinstance(items, list) else []
 
@@ -6188,7 +6318,31 @@ class StockMonitor(hass.Hass):
                 })
                 if len(news_items) >= 3:
                     break
+            if not news_items:
+                # Yahoo liefert über yfinance teils nur ältere oder gar keine
+                # Meldungen – dann den RSS-Feed als zweite Quelle nutzen.
+                try:
+                    news_items = self._fetch_rss_news_7d(sym, cutoff_ts)
+                except Exception as rss_err:
+                    self.log(f"Feed-News RSS für {sym} nicht verfügbar: {rss_err}", level="DEBUG")
         except Exception as e:
+            rss_items = []
+            try:
+                rss_items = self._fetch_rss_news_7d(sym, cutoff_ts)
+            except Exception:
+                rss_items = []
+            if rss_items:
+                cache_data[sym] = {"date": today_str, "items": rss_items, "v": 2}
+                try:
+                    self._atomic_write_json(cache_path, cache_data)
+                except Exception:
+                    pass
+                self.log(f"Feed-News (7T) für {sym}: yfinance-Fehler ({e}), RSS-Ersatz genutzt.", level="DEBUG")
+                return rss_items
+            warn_key = f"news_warn_{today_str}"
+            if not getattr(self, "_news_warned", {}).get(warn_key):
+                self._news_warned = {warn_key: True}
+                self.log(f"Feed-News: Abruf bei Yahoo fehlgeschlagen ({sym}: {str(e)[:160]}) – News werden später erneut versucht.", level="WARNING")
             prior_entry = cached_entry if isinstance(cached_entry, dict) else {}
             stale_items = (
                 prior_entry.get("items")
@@ -6225,6 +6379,7 @@ class StockMonitor(hass.Hass):
         cache_data[sym] = {
             "date": today_str,
             "items": news_items,
+            "v": 2,
         }
         self._atomic_write_json(cache_path, cache_data)
         return news_items

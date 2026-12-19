@@ -58,6 +58,20 @@ def realized_tax_breakdown(history: dict, year: str, reasons: dict | None = None
             key = extra.get('tx_id')
             if not key:
                 continue
+            if key not in by_id:
+                # Ältere Buchungen ohne Transaktions-ID über die Orderdaten finden.
+                for cand in records:
+                    if cand.get('tx_id') or cand.get('_matched'):
+                        continue
+                    try:
+                        if (str(cand.get('date') or '')[:10] == str(extra.get('date') or '')[:10]
+                                and str(cand.get('ticker') or '').upper() == str(extra.get('ticker') or '').upper()
+                                and abs(float(cand.get('shares') or 0) - float(extra.get('shares') or -1)) < 1e-5):
+                            cand['_matched'] = True
+                            by_id[key] = cand
+                            break
+                    except (TypeError, ValueError):
+                        continue
             if key in by_id:
                 target = by_id[key]
                 if not isinstance(target.get('realized_pnl_eur'), (int,float)):
@@ -70,14 +84,22 @@ def realized_tax_breakdown(history: dict, year: str, reasons: dict | None = None
                 by_id[key] = target
         # Falls eine Buchung des Jahres noch keine eindeutige Kategorie hat,
         # werden keinerlei Gewinne oder Verluste hinzuerfunden.
-        open_rows = [t for t in records if t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
-                     not isinstance(t.get("realized_pnl_eur"), (int, float))]
+        asset_type = {"Aktien": "stock", "ETFs": "etf", "Krypto": "crypto"}[label]
+        def _blocks(t):
+            # Ein offener Verkauf blockiert nur seine eigene Anlageklasse.
+            kind = t.get("asset_type_at_sale")
+            if kind not in ("stock", "etf", "crypto"):
+                tk = str(t.get("ticker") or "").upper()
+                is_crypto = tk.endswith(("-EUR", "-USD"))
+                return (asset_type == "crypto") if is_crypto else (asset_type in ("stock", "etf"))
+            return kind == asset_type
+        open_rows = [t for t in records if (t.get("asset_type_at_sale") not in ("stock", "etf", "crypto") or
+                     not isinstance(t.get("realized_pnl_eur"), (int, float))) and _blocks(t)]
         if open_rows:
             if reasons is not None:
                 reasons[label] = (f"{len(open_rows)} Verkauf/Verkäufe {year} ohne Anlageklasse oder G&V, z. B. "
                                   + ", ".join(sorted({str(t.get('ticker') or '?') for t in open_rows})[:5]))
             continue
-        asset_type = {"Aktien": "stock", "ETFs": "etf", "Krypto": "crypto"}[label]
         own = [t for t in records if t.get("asset_type_at_sale") == asset_type]
         if not own:
             # Ohne Krypto-Verkäufe und ohne Krypto-Jahresnetto ist 0,00 belegt.
