@@ -4104,23 +4104,31 @@ class StockMonitor(hass.Hass):
             return ""
 
         m = self.compute_covariance_portfolio_metrics(evaluated_items, total_depot_value)
+        n = self._fmt_de_number
         parts = []
         if m.get("var_20d_eur") is not None and m.get("ann_vol_pct") is not None:
-            cov_note = f" · {m['var_coverage_pct']:.0f}% Abdeckung" if (m.get("var_coverage_pct") or 100) < 99 else ""
+            cov_note = (f" (berechnet für {n(m['var_coverage_pct'], decimals=0)} % des Depots)"
+                        if (m.get("var_coverage_pct") or 100) < 99 else "")
             parts.append(
-                f"🛡️ **Kovarianz-Risiko (95% VaR / 20T):** **-{m['var_20d_eur']:,.0f} €** (Depot-Vola: {m['ann_vol_pct']:.1f}% p.a.{cov_note})".replace(",", ".")
+                f"🛡️ **Möglicher Verlust in 20 Handelstagen:** bis −{self._fmt_eur(m['var_20d_eur'], decimals=0)} "
+                f"(in 95 % der Fälle nicht überschritten){cov_note}"
             )
+            parts.append(f"📈 **Schwankung des Depots:** {n(m['ann_vol_pct'], decimals=1)} % pro Jahr")
         elif m.get("var_coverage_pct") is not None and m["var_coverage_pct"] < 50:
-            parts.append(f"🛡️ **Kovarianz-VaR:** *eingeschränkt ({m['var_coverage_pct']:.0f}% Historie-Abdeckung)*")
+            parts.append(
+                f"🛡️ **Möglicher Verlust in 20 Handelstagen:** *nur eingeschränkt berechenbar "
+                f"(Kurshistorie für {n(m['var_coverage_pct'], decimals=0)} % des Depots)*")
         if m.get("corr_90d") is not None:
-            c30_s = f"30T: {m['corr_30d']:.2f} / " if m.get("corr_30d") is not None else ""
-            c_lbl = "⚠️ Hoch" if m["corr_90d"] >= 0.55 else ("Moderat" if m["corr_90d"] >= 0.30 else "✅ Gestreut")
-            parts.append(f"**Korrelation:** {c30_s}90T: {m['corr_90d']:.2f} ({c_lbl})")
+            c_lbl = "⚠️ hoch – Titel bewegen sich stark gemeinsam" if m["corr_90d"] >= 0.55 else (
+                "mittel" if m["corr_90d"] >= 0.30 else "✅ gering – gut gestreut")
+            c30 = (f"30 Tage {n(m['corr_30d'], decimals=2)} · " if m.get("corr_30d") is not None else "")
+            parts.append(f"🔗 **Gleichlauf der Titel (Korrelation):** {c30}90 Tage {n(m['corr_90d'], decimals=2)} ({c_lbl})")
         if m.get("total_stop_risk_eur"):
             parts.append(
-                f"**Max. Stopp-Risiko (alle Stopps):** **-{m['total_stop_risk_eur']:,.0f} €** ({m['total_stop_risk_pct']:.1f}% Depot)".replace(",", ".")
+                f"🛑 **Verlust, wenn alle Stopps auslösen:** −{self._fmt_eur(m['total_stop_risk_eur'], decimals=0)} "
+                f"({n(m['total_stop_risk_pct'], decimals=1)} % des Depots)"
             )
-        return f"<small>{' &nbsp;|&nbsp; '.join(parts)}</small>" if parts else ""
+        return "<small>" + "  \n".join(parts) + "</small>" if parts else ""
 
     # ==========================================
     # EVOLUTIONÄRER CHANCEN-SCANNER (CORE 20+10+10 / SWING 20+10+10)
@@ -5705,9 +5713,20 @@ class StockMonitor(hass.Hass):
             verdict, _, _ = self._ai_cache_values(t,disk)
             sig = it.get('signal') or {}
             if verdict and self._ai_rule_conflict(verdict,sig):
+                raw_v = str(verdict or "").strip().upper()
+                stop_v = it.get("active_stop_loss") or sig.get("active_stop_loss")
+                if sig.get("is_buy") and raw_v in ("SELL", "REDUCE"):
+                    # Regelwerk will kaufen, KI rät ab: Kauf aussetzen, bis geklärt.
+                    action = ("Kauf vorerst aussetzen und die KI-Begründung in der Investmentanalyse prüfen"
+                              + (f"; bei Kauf nur mit Stopp {self._fmt_eur(stop_v)}." if stop_v else "."))
+                else:
+                    # Regelwerk will (teil)verkaufen, KI sieht Kauf: Regelwerk hat Vorrang.
+                    action = ("Verkaufssignal des Regelwerks umsetzen"
+                              + (f" bzw. Stopp {self._fmt_eur(stop_v)} halten" if stop_v else "")
+                              + "; keine Nachkäufe allein auf Basis der KI-Einschätzung.")
                 rows.append(f"**{it.get('name',t)} ({t})**  \n"
                             f"KI {self._localize_ai_verdict(verdict)} · Regelwerk: {sig.get('text','-')}  \n"
-                            "→ Handlung: Kursmarken und Risiko prüfen.")
+                            f"→ **Handlung:** {action}")
         return rows
 
     def _market_indices_briefing(self):
@@ -5747,7 +5766,7 @@ class StockMonitor(hass.Hass):
             return self.calculate_position_plan([zones.get('buy_1'),zones.get('buy_2'),zones.get('buy_3')], stop, mult, depot_val, self._is_crypto_symbol(t),t)
         for t,it,sh in holdings:
             sig=it.get('signal') or {}; stop=float(it.get('active_stop_loss') or sig.get('active_stop_loss') or 0)
-            name=f"**{it.get('name',t)} (`{t}`)**"; qty=self._fmt_de_number(sh,decimals=4,trim=True)
+            name=f"**{it.get('name',t)} ({t})**"; qty=self._fmt_de_number(sh,decimals=4,trim=True)
             if sig.get('sell_stage')==4:
                 d_actions.append(f"- {'🟠' if sig.get('rem_qty') else '🔴'} {name}: Stopp ausgelöst, **{self._fmt_de_number(sig.get('reduce_qty') or sh,decimals=4,trim=True)} Stück verkaufen/Order prüfen** · Stopp {self._fmt_eur(stop)}.{conflict(t,it)}")
             elif sig.get('sell_category') in ('strategic','reduce'):
@@ -5763,7 +5782,7 @@ class StockMonitor(hass.Hass):
             if sig.get('sell_category')=='review':risks.append(f"- ⚠️ {name}: {sig.get('veto_reason') or 'Investmentthese prüfen'}")
         for t,it in watch:
             sig=it.get('signal') or {}; stop=float(it.get('active_stop_loss') or sig.get('active_stop_loss') or 0)
-            name=f"**{it.get('name',t)} (`{t}`)**"
+            name=f"**{it.get('name',t)} ({t})**"
             if sig.get('is_buy') or sig.get('watch_status')=='ready':
                 plan=buy_plan(t,it,stop,sig.get('tranche_mult') or .5)
                 if plan['stages']:
@@ -5788,7 +5807,7 @@ class StockMonitor(hass.Hass):
         scanner=['#### 5. Scanner-Fokus']
         for o in (scanner_opps or [])[:3]:
             t=o.get('ticker'); link=f" [➕](#add-{t})" if t not in self.watchlist else ''
-            scanner.append(f"- **{o.get('name',t)} (`{t}`)** · Score {o.get('score','–')} · CRV {self._fmt_de_number(o.get('rr_ratio'),decimals=1)}:1{link}")
+            scanner.append(f"- **{o.get('name',t)} ({t})** · Score {o.get('score','–')} · CRV {self._fmt_de_number(o.get('rr_ratio'),decimals=1)}:1{link}")
         if len(scanner)==1:scanner.append('- Keine Scanner-Kandidaten.')
         depot_t=[t for t,_,_ in holdings];watch_t=[t for t,_ in watch]
         review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100)
@@ -8840,17 +8859,17 @@ class StockMonitor(hass.Hass):
         ]
         parts = []
         if self.last_sp500_30d_pct is not None:
-            parts.append(f"**Benchmark S&P 500 (30T):** {self.last_sp500_30d_pct:+.1f} %")
+            parts.append(f"**S&P 500 (30 Tage):** {self._fmt_pct(self.last_sp500_30d_pct)}")
 
         if valid_30d:
             avg_group_30d = sum(x[2] for x in valid_30d) / len(valid_30d)
             outperformers = [x for x in valid_30d if x[3] is not None and x[3] > 0]
             top_item = max(valid_30d, key=lambda x: x[2])
-            parts.append(f"**Ø 30T-Momentum:** {avg_group_30d:+.1f} % ({len(outperformers)}/{len(valid_30d)} schlagen S&P 500)")
-            rs_top = f" ({top_item[3]:+.1f} % RS)" if top_item[3] is not None else ""
-            parts.append(f"**Stärkster Titel (30T):** {top_item[1]} `{top_item[2]:+.1f} %`{rs_top}")
+            parts.append(f"**Ø Entwicklung 30 Tage:** {self._fmt_pct(avg_group_30d)} ({len(outperformers)} von {len(valid_30d)} besser als S&P 500)")
+            rs_top = f" ({self._fmt_pct(top_item[3])} vs. S&P 500)" if top_item[3] is not None else ""
+            parts.append(f"**Stärkster Titel (30 Tage):** {top_item[1]} {self._fmt_pct(top_item[2])}{rs_top}")
 
-        res = "\n\n<small>📊 " + " &nbsp;|&nbsp; ".join(parts) + "</small>" if parts else ""
+        res = "\n\n<small>📊 " + "  \n".join(parts) + "</small>" if parts else ""
         if include_stress and self.last_risk_summary_md:
             res += f"\n\n{self.last_risk_summary_md}"
         return res
