@@ -1,4 +1,4 @@
-# StockMonitor v0.5.5
+# StockMonitor v0.5.6
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.5"
+    BUILD_VERSION = "0.5.6"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -863,6 +863,30 @@ class StockMonitor(hass.Hass):
     def get_investment_style(self) -> str:
         name = str(self.get_state("input_select.stock_investment_style") or "Ausgewogen")
         return normalize_investment_style(name)
+
+    def _style_ai_instruction(self) -> str:
+        """Anlagestil als verbindliche Vorgabe für alle KI-Urteile."""
+        style = self.get_investment_style()
+        cfg = style_config(style)
+        rules = str(cfg.get("ai_rules") or "").strip()
+        return (f"Anlagestil: {style}. {cfg.get('prompt', '')}"
+                + (f" Verbindliche Stil-Regeln für das Urteil: {rules}" if rules else ""))
+
+    def _ai_alternatives_context(self, exclude: str = "", limit: int = 3) -> list[str]:
+        """Konkrete Alternativen mit Kaufsignal/kaufbereit aus Watchlist und Depot."""
+        rows = []
+        for t, it in (getattr(self, "last_evaluated_items", {}) or {}).items():
+            if not it or t == exclude or it.get("is_etf") or self._is_etf_ticker(t):
+                continue
+            sig = it.get("signal") or {}
+            if not (sig.get("is_buy") or sig.get("watch_status") == "ready"):
+                continue
+            score = self._finite_number((it.get("pillars") or {}).get("total"), 0.0) if isinstance(it.get("pillars"), dict) else 0.0
+            crv = self._finite_number(it.get("rr_ratio"), 0.0)
+            label = "Kaufsignal" if sig.get("is_buy") else "kaufbereit"
+            rows.append((-score, f"{it.get('name', t)} ({t}): Score {score:.0f}/100, CRV {self._fmt_de_number(crv, decimals=1)}:1, {label}"))
+        rows.sort()
+        return [r for _, r in rows[:max(0, int(limit))]]
 
     def get_position_risk_pct(self) -> float:
         """Maximales geplantes Risiko bis zum Stopp; Standard 2 % des investierten Depots."""
@@ -2131,6 +2155,7 @@ class StockMonitor(hass.Hass):
                 "ordergebuehr_eur": round(float(self._fee_for_ticker(ticker) or 0.0), 2),
                 "mindestbetrag_je_order_eur": round(float(self.minimum_order_amount(ticker) or 0.0), 2),
                 "teilverkauf_moeglich": bool(pos_val_eur >= 2.0 * float(self.minimum_order_amount(ticker) or 0.0)) if pos_val_eur > 0 else None,
+                "kleinstposition": bool(0 < pos_val_eur < float(self.minimum_order_amount(ticker) or 0.0)),
                 "sektor_anteil_im_depot_pct": depot_ctx["sektor_anteil_im_depot_pct"],
                 "korrelation_zum_restdepot": depot_ctx["korrelation_zum_restdepot"],
                 "strategie_rolle": vol_prof.get("role"),
@@ -2204,6 +2229,7 @@ class StockMonitor(hass.Hass):
                 "crv": item.get("rr_ratio"),
             },
             "stockmonitor_regelwerk_empfehlung": item.get("recommendation"),
+            "alternativen_im_monitor": self._ai_alternatives_context(exclude=ticker),
             "bereits_angezeigte_termine": [
                 f"{c.get('date') or ''}: {c.get('title') or ''}".strip(': ')
                 for c in (self._get_active_catalysts_for_ticker(ticker, item.get("days_to_earnings")) or [])[:6]
@@ -2219,7 +2245,8 @@ class StockMonitor(hass.Hass):
             "Deute Kennzahlen statt sie bloß zu wiederholen. Baue die Antwort um fünf nummerierte Pflichtkapitel: "
             "Empfehlung, Fundamentaldaten & These, Pro & Contra, Katalysatoren, "
             "Opportunitätskosten, Daten-Check nur bei tatsächlich fehlenden Angaben. Keine Szenarien oder eigenen Depot-Bezug-Blöcke. "
-            "Confidence nur Hoch/Mittel/Niedrig mit genau EINEM kurzen Begründungssatz, Kurz gesagt maximal zwei Sätze, "
+            "Confidence nur Hoch/Mittel/Niedrig mit genau EINEM kurzen Begründungssatz, Kurz gesagt genau EIN Satz, "
+            "der weder die Confidence-Begründung noch die Handlung wiederholt, "
             "Handlung (final_action + final_execution zusammen) maximal zwei Sätze. "
             "Zahlen und Geldbeträge deutsch formatieren. Analysten-Änderungen kritisch erklären.\n"
             "1. Keine automatische Vollverkaufsentscheidung aufgrund einzelner Kennzahlen: Ein Score unter 50, ein Death Cross, "
@@ -2253,6 +2280,15 @@ class StockMonitor(hass.Hass):
             "11. 'whats_new' und 'why_relevant' (Katalysatoren) beschreiben nur Ereignisse und Nachrichten (Studiendaten, Zulassungen, Aufträge, "
             "Konferenzen, Zahlen, Analysten-Updates) – keine Kennzahlen wie RSI, Performance oder Score. Gibt es keine, schreibe 'Keine konkreten Katalysatoren bekannt.'. "
             "12. 'counter_argument' muss ein anderes Thema behandeln als 'main_risk' (kein zweites Mal Cash-Verbrauch o. Ä.).\n"
+            "13. Branchengerechte Kennzahlen: Cash-Runway nur erwähnen, wenn der Free Cashflow negativ ist; bei profitablen Unternehmen "
+            "stattdessen Marge, Free Cashflow, Auftragslage oder Bewertung heranziehen.\n"
+            "14. 'opportunity_cost': vergleiche konkret mit den Titeln aus 'alternativen_im_monitor' (Name, Score, CRV). Ist die Liste leer, "
+            "schreibe, dass im StockMonitor aktuell keine stärkere Alternative mit Kaufsignal vorliegt. Keine allgemeinen Sektorvergleiche.\n"
+            "15. 'why_relevant' nennt konkrete Ereignisse (Auftrag, Zahlen, Haushaltsbeschluss mit Zeitpunkt), keine allgemeinen Branchentrends.\n"
+            "16. Zahlen (Prozent, Kurse, Stückzahlen, Kursziele) nur nennen, wenn sie in den JSON-Daten stehen oder per Google-Suche belegt sind; nichts schätzen.\n"
+            "17. Ist 'kleinstposition' true, lautet die Handlung ausdrücklich: komplett verkaufen, halten oder auf mindestens "
+            "'mindestbetrag_je_order_eur' aufstocken – nie ein Teilverkauf.\n"
+            "18. 'final_reevaluation' nennt einen ANDEREN Auslöser als den Stopp aus der Handlung (z. B. Quartalszahlen, Guidance, Bruch der These, Erreichen der Kaufzone).\n"
             "9. Bei HOLD/WATCH ist die Handlung höchstens ein kurzer Satz (z. B. 'Position halten, Stopp bei 109,19 € beachten.'); "
             "Stückzahl und Kurs nicht wiederholen. Schreibe 'Stopp' statt 'Stop-Loss'.\n"
             "8. 'missing_data' nur für tatsächlich fehlende oder veraltete Datenfelder (z. B. Cashflow-Details, DCF, Earnings-Termin). "
@@ -2261,7 +2297,7 @@ class StockMonitor(hass.Hass):
             "{\n"
             '  "verdict": "BUY | ADD | HOLD | WATCH | REDUCE | SELL",\n'
             '  "headline_action": "Kurzer Titel zur Entscheidung",\n'
-            '  "summary": "Kurz gesagt in genau 2 kurzen Sätzen",\n'
+            '  "summary": "Kurz gesagt in genau 1 Satz",\n'
             '  "rulebook_audit": "Beginne mit Bestätigt, Teilweise bestätigt oder Widerspricht, gefolgt von 1 Satz Begründung",\n'
             '  "thesis_status": "Beginne mit Intakt, Gefährdet oder Beschädigt (nur auf Fundamentaldaten/Bilanz bezogen, nicht auf den Aktienkurs!), gefolgt von 1 Satz Begründung",\n'
             '  "opportunity": "Chance: größte Chance in 1 Satz",\n'
@@ -2273,11 +2309,11 @@ class StockMonitor(hass.Hass):
             '  "why_relevant": "Auswirkung auf These, Bewertung, Marge, Risiko oder anstehenden Katalysator",\n'
             '  "final_action": "1 Satz: konkrete Handlung für diese Position inkl. Stückzahl/Kursmarke, kein automatischer Blindverkauf",\n'
             '  "final_execution": "Höchstens 1 Satz zur Umsetzung (sofort oder gestaffelt)",\n'
-            '  "final_reevaluation": "Bedingungen für eine Neubewertung (wann wäre das Urteil wieder hinfällig?)",\n'
+            '  "final_reevaluation": "1 Satz: anderer Auslöser als der Stopp, bei dem das Urteil neu zu prüfen ist",\n'
             '  "confidence": "Hoch | Mittel | Niedrig",\n'
             '  "confidence_reason": "Genau 1 kurzer Satz zur Sicherheitseinstufung"\n'
             "}\n\n"
-            f"Anlagestil: {self.get_investment_style()}. {style_config(self.get_investment_style())['prompt']}\n"
+            f"{self._style_ai_instruction()}\n"
             "Hinweis für Krypto-Assets: Verwende bei Kryptowährungen stets den exakten Coin-Namen bzw. Ticker (z.B. ETH) "
             "und die Einheit 'Stück' oder 'Coins', niemals verfremdete Wörter.\n\n"
             f"Daten:\n{json.dumps(payload_summary, ensure_ascii=False)}"
@@ -2296,7 +2332,9 @@ class StockMonitor(hass.Hass):
                       "opportunity_cost: Alternative; whats_new und why_relevant: verifizierte News oder "
                       "'keine verifizierten News'. Keine unvollständigen Wörter. Sätze mit Punkt abschließen. Mengen immer als Coins "
                       "in deutschem Dezimalformat (8,05 Coins statt 8.050 Coins), Geld in EUR. "
-                      f"Anlagestil: {self.get_investment_style()}. "
+                      "Ist depot_position.kleinstposition true: komplett verkaufen, halten oder auf mindestens den Mindestbetrag aufstocken, "
+                      "nie Teilverkauf. Zahlen nur aus den Daten oder belegter Suche. "
+                      f"{self._style_ai_instruction()} "
                       f"Daten: {json.dumps(payload_summary, ensure_ascii=False)}")
         raw_txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
         if not raw_txt:
@@ -2375,7 +2413,7 @@ class StockMonitor(hass.Hass):
             confidence = next((lvl for lvl in ('Hoch','Mittel','Niedrig') if lvl.lower() in str(final_conf).lower()),'Mittel')
             summary = str(parsed.get('summary') or '').strip()
             # KI-Sätze nicht künstlich zu einer langen Einleitung verbinden.
-            summary = '. '.join([x.strip() for x in summary.split('. ')[:2]])
+            summary = self._first_sentences(summary, 1)
             confidence_note = f" · {conf_reason}" if conf_reason else ''
             md_lines = [
                 '### 1. Empfehlung',
@@ -5163,7 +5201,10 @@ class StockMonitor(hass.Hass):
                     self.log("Fast-Tick: keine derzeit handelbaren Titel; Kursstand unverändert.", level="DEBUG")
                     return
                 self.log(f"Fast-Tick gestartet: {len(symbols)} Titel.", level="DEBUG")
-                df = yf.download(symbols, period="2d", interval="5m", group_by="ticker", auto_adjust=False, progress=False, threads=True)
+                tick_t0 = time.time()
+                # Kurzer Timeout: Bei Yahoo-Störungen nicht minutenlang blockieren.
+                df = yf.download(symbols, period="2d", interval="5m", group_by="ticker", auto_adjust=False,
+                                 progress=False, threads=True, timeout=15)
                 quotes = {}
                 for t in symbols:
                     try:
@@ -5218,6 +5259,9 @@ class StockMonitor(hass.Hass):
                 self._publish_table_sensors(self.last_evaluated_items)
                 self.log(f"Fast-Tick erfolgreich um {datetime.now():%H:%M:%S}: "
                          f"{len(quotes)}/{len(symbols)} Kurse; Cockpit-Stand: {stand}.")
+                tick_dur = time.time() - tick_t0
+                if tick_dur > 90:
+                    self.log(f"Fast-Tick dauerte {tick_dur:.0f} s – Yahoo antwortet langsam.", level="WARNING")
             except Exception as exc:
                 self.log(f"Fast-Tick fehlgeschlagen: {exc}", level="WARNING")
             finally:
@@ -5487,7 +5531,9 @@ class StockMonitor(hass.Hass):
                 "Berücksichtige Quartalszahlen/Earnings, Investorentage/Konferenzen, Produkt-/Studien-Meilensteine, "
                 "Vertrags-/Übernahmefristen sowie relevante politische/gesetzliche Fristen (z. B. Haushalts-/Shutdown-Fristen, Zölle, FDA). "
                 "Wenn der exakte Tag noch nicht auf den Tag genau feststeht, aber der Termin vermutlich in den nächsten 30 Tagen liegt, "
-                "gib als 'date' z. B. 'YYYY-MM' oder 'ca. Mitte/Ende Monat' an. Suche ausdrücklich keine rückblickenden Nachrichten.\n\n"
+                "gib als 'date' z. B. 'YYYY-MM' oder 'ca. Mitte/Ende Monat' an. Suche ausdrücklich keine rückblickenden Nachrichten. "
+                "Ordne jeden Termin strikt nur dem Unternehmen zu, das er betrifft; übertrage keine Termine oder Formulierungen "
+                "von einer Aktie auf eine andere. Findest du für eine Aktie nichts, liefere eine leere Liste.\n\n"
                 "AKTIEN:\n" + "\n".join(roster) + "\n\n"
                 "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
                 '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}]}}}'
@@ -5684,7 +5730,10 @@ class StockMonitor(hass.Hass):
 
         lines_ctx = []
         over_notes = []
+        micro_notes = []
         eth_sizing_note = ""
+        ai_disk = self._load_gemini_disk_cache()
+        crypto_val = 0.0
         for t in depot_tickers + watchlist_tickers:
             it = evaluated_items.get(t)
             if not it:
@@ -5700,10 +5749,21 @@ class StockMonitor(hass.Hass):
             sig = it.get("signal") or {}
             earn_d = it.get("days_to_earnings")
             earn_s = f", Earnings in {earn_d}T" if earn_d is not None else ""
+            is_crypto_t = self._is_crypto_symbol(t)
+            asset_cls = "Krypto (Coin)" if is_crypto_t else ("ETF" if (it.get("is_etf") or self._is_etf_ticker(t)) else "Aktie")
+            if is_crypto_t and t in depot_tickers:
+                crypto_val += pv_t
+            min_amt_t = float(self.minimum_order_amount(t) or 0.0)
+            micro_s = ""
+            if t in depot_tickers and 0 < pv_t < min_amt_t:
+                micro_s = f" | KLEINSTPOSITION (unter Mindestbetrag je Order {self._fmt_eur(min_amt_t, decimals=0)})"
+                micro_notes.append(t)
+            ki_v, _, ki_ts = self._ai_cache_values(t, ai_disk)
+            ki_s = (f" | KI-Einzelanalyse: {self._localize_ai_verdict(ki_v)}" if ki_v and ki_ts and (time.time() - float(ki_ts)) <= 3 * 86400 else "")
             lines_ctx.append(
-                f"- [{grp}] {it['name']} ({t}) | Modus: {it['vol_profile']['role']} | Kurs: {self._fmt_eur(it['price'])}{w_str} | "
+                f"- [{grp}] {it['name']} ({t}) | Klasse: {asset_cls}{micro_s} | Modus: {it['vol_profile']['role']} | Kurs: {self._fmt_eur(it['price'])}{w_str} | "
                 f"Score: {it['pillars']['total']}/100 (Klasse B ab {style_config(self.get_investment_style())['score_b']}, Klasse A ab {style_config(self.get_investment_style())['score_a']}) | "
-                f"CRV: {self._fmt_de_number(it['rr_ratio'], decimals=1)}:1{fv_str}{earn_s} | Sperrgrund: {sig.get('veto_reason') or 'keins'} | Regelwerk: {it['recommendation']}"
+                f"CRV: {self._fmt_de_number(it['rr_ratio'], decimals=1)}:1{fv_str}{earn_s} | Sperrgrund: {sig.get('veto_reason') or 'keins'} | Regelwerk: {it['recommendation']}{ki_s}"
             )
             max_w_set = float(getattr(self, "max_position_weight", 25.0) or 25.0)
             if pv_t > 0 and total_depot_value > 0 and it["price"] > 0 and not it.get("is_etf"):
@@ -5719,6 +5779,8 @@ class StockMonitor(hass.Hass):
                     )
 
         eth_sizing_note = ("POSITIONEN ÜBER DEM LIMIT: " + " ".join(over_notes)) if over_notes else ""
+        crypto_pct = (crypto_val / total_depot_value * 100.0) if total_depot_value > 0 else 0.0
+        _, tranche_ctx = self.get_budget_and_tranche()
         news_ctx = [f"- [{', '.join(n['tickers'])}] ({n['relevance']}) {n['title']}" for n in news_items]
         valid_tickers = set(depot_tickers + watchlist_tickers)
         previous_briefing = self._load_typed_json(self._get_briefing_cache_path(), dict, {}) or {}
@@ -5741,10 +5803,20 @@ class StockMonitor(hass.Hass):
             "7. Wiederhole Übersehenes Risiko und Unterschätzte Chance nur bei neuen Erkenntnissen. Format pro Punkt: fette Titelzeile, eine Textzeile, danach → Handlung. Keine künstlichen 'Unverändert seit'-Datumsangaben. "
             "Die Handlung muss konkret sein (was, wie viel, bei welchem Kurs oder welcher Bedingung); allgemeine Formeln wie 'Kursmarken und Risiko prüfen' sind verboten. "
             "Der Titel nennt genau den Titel, um den es im Text geht; betrifft der Punkt mehrere Titel, nenne das Thema (z. B. 'Klumpenrisiko Defense').\n\n"
-            "8. Formatiere alle sichtbaren Zahlen deutsch: Dezimalkomma, Tausenderpunkt, Leerzeichen vor € und %.\n\n"
+            "8. Formatiere alle sichtbaren Zahlen deutsch: Dezimalkomma, Tausenderpunkt, Leerzeichen vor € und %.\n"
+            "9. Anlageklasse: Maßgeblich ist ausschließlich 'Klasse' in POSITIONEN. Aktien von Krypto-Minern, Rechenzentren oder Krypto-Infrastruktur "
+            "(z. B. IREN) sind Aktien und zählen NICHT zur Krypto-Quote. Die Krypto-Quote steht im KONTEXT; nenne keine andere.\n"
+            "10. Eine Handlung je Titel: Steht bei einem Titel 'KI-Einzelanalyse', darf deine Handlung dieser Einstufung nicht widersprechen "
+            "(z. B. bei 'Beobachten' kein fester Kaufauftrag, sondern Trigger/Bedingung). Stückzahlen nur passend zum Bestand oder zur Kauftranche.\n"
+            "11. Zahlen (Prozent, Kurse, Stückzahlen, Verwässerung) nur nennen, wenn sie in POSITIONEN/KONTEXT stehen oder per Google-Suche belegt sind; nichts schätzen.\n"
+            "12. Titel ohne interne Begriffe wie 'News-Filter', 'Regelwerk-Filter', 'Score-Filter' oder JSON-Feldnamen.\n"
+            "13. Kleinstpositionen (KLEINSTPOSITION in POSITIONEN): Gib für JEDE genau eine Handlung in 'micro_positions' – komplett verkaufen, halten "
+            "oder auf mindestens den Mindestbetrag aufstocken; nie Teilverkauf. Gibt es keine, liefere eine leere Liste.\n"
+            f"14. {self._style_ai_instruction()}\n\n"
             f"KONTEXT: Depot {self._fmt_eur(total_depot_value, decimals=0)}, Cash {self._fmt_eur(available_budget, decimals=0)} "
             f"(Reserve {self._fmt_pct(reserve_pct, decimals=0, signed=False)} = {self._fmt_eur(reserve_eur, decimals=0)}, "
-            f"frei investierbar {self._fmt_eur(investable_budget, decimals=0)}).\n"
+            f"frei investierbar {self._fmt_eur(investable_budget, decimals=0)}). "
+            f"Kauftranche {self._fmt_eur(tranche_ctx, decimals=0)}. Krypto-Quote (nur echte Coins) {self._fmt_pct(crypto_pct, decimals=1, signed=False)}.\n"
             + (f"{eth_sizing_note}\n\n" if eth_sizing_note else "\n")
             + "POSITIONEN:\n" + "\n".join(lines_ctx) + "\n\n"
             + f"VORHERIGES BRIEFING ({previous_day}):\n{prior_ai or 'Kein Vorbericht.'}\n\n"
@@ -5754,6 +5826,7 @@ class StockMonitor(hass.Hass):
             '  "overlooked_risk": {"ticker": "TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die das Risiko benennt", "text": "Eigenständiges zusätzliches Risiko (1-2 Sätze, inkl. Positionsgröße bei Konzentration)", "action": "Konkrete Handlung in 1 Satz mit Stückzahl, Kursmarke oder Bedingung"},\n'
             '  "underestimated_chance": {"ticker": "TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die die Chance benennt", "text": "Warum die Aktie interessant ist UND warum es aktuell noch kein Kauf ist (1-2 Sätze)", "action": "Konkrete Handlung in 1 Satz, z. B. Limit/Trigger für den Einstieg"},\n'
             '  "disagreement": {"ticker": "TICKER_ODER_LEER", "title": "Kurze Überschrift", "text": "Konkreter Widerspruch zum Regelwerk oder ehrliche Bestätigung, falls keine Abweichung besteht", "action": "Konkrete Handlung in 1 Satz"},\n'
+            '  "micro_positions": [{"ticker": "TICKER", "action": "Komplett verkaufen | Halten | Aufstocken auf mind. X € – mit 1 kurzem Grund"}],\n'
             '  "actions": [\n'
             '    "Konkrete Handlung 1 mit Marke/Betrag/Bedingung inkl. kurzer News-Einordnung",\n'
             '    "Konkrete Handlung 2 (nur aufnehmen, wenn wirklich relevant)"\n'
@@ -5773,6 +5846,7 @@ class StockMonitor(hass.Hass):
                 tk = str(obj_val.get("ticker") or "").strip().upper()
                 txt = self._de_display_text(str(obj_val.get("text") or "").strip())
                 title = str(obj_val.get("title") or "").strip().strip("*").rstrip(".:")
+                title = re.sub(r"(?i)\s*(?:ohne|mit)\s+(?:news|regelwerk|score)[- ]?filter\b", "", title).strip(" –-")
                 action = self._de_display_text(str(obj_val.get("action") or "").strip())
                 if len(action) < 8 or re.search(r"(?i)kursmarken und risiko prüfen|risiko prüfen\.?$", action):
                     it_a = evaluated_items.get(tk) or {}
@@ -5844,13 +5918,40 @@ class StockMonitor(hass.Hass):
 
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
-            return "\n\n".join([
+            blocks = [
                 self._labelled_review_block("⚠️ Übersehenes Risiko", risk_line),
                 self._labelled_review_block("💡 Unterschätzte Chance", chance_line),
-            ])
+            ]
+            micro_md = self._format_micro_review(data.get("micro_positions"), micro_notes, evaluated_items)
+            if micro_md:
+                blocks.append(micro_md)
+            return "\n\n".join(blocks)
         except Exception as e:
             self.log(f"Gemini Portfolio Review Fehler: {e}", level="WARNING")
             return "*KI-Zweitmeinung aktuell nicht verfügbar (API-Fehler).*"
+
+    def _format_micro_review(self, raw, micro_tickers: list[str], evaluated_items: dict) -> str:
+        """Kleinstpositionen: genau eine KI-Handlung je Kleinstposition."""
+        if not micro_tickers:
+            return ""
+        by_tk = {}
+        for row in (raw if isinstance(raw, list) else []):
+            if isinstance(row, dict):
+                tk = str(row.get("ticker") or "").strip().upper()
+                act = self._de_display_text(str(row.get("action") or "").strip())
+                if tk and len(act) >= 4:
+                    by_tk[tk] = act
+        lines = ["**🧹 Kleinstpositionen**", ""]
+        for tk in micro_tickers:
+            it = evaluated_items.get(tk) or {}
+            min_amt = float(self.minimum_order_amount(tk) or 0.0)
+            pv = float(it.get("pos_value") or 0.0)
+            act = by_tk.get(tk) or "Halten oder bei Gelegenheit komplett verkaufen; kein Teilverkauf."
+            if re.search(r"(?i)(?<!kein )(?<!keinen )teilverkauf|teilweise|reduzier", act):
+                act = "Kein Teilverkauf möglich – komplett verkaufen oder halten."
+            lines += [f"**{it.get('name', tk)} ({tk})** · Wert {self._fmt_eur(pv, decimals=0)} · Mindestbetrag {self._fmt_eur(min_amt, decimals=0)}  \n"
+                      f"→ **Handlung:** {act}", ""]
+        return "\n".join(lines).rstrip()
 
     @staticmethod
     def _labelled_review_block(label: str, body: str) -> str:
@@ -5864,10 +5965,10 @@ class StockMonitor(hass.Hass):
     def _briefing_ai_disagreements(self, evaluated_items):
         """KI und Regelwerk vergleichen, ohne KI-Texte erneut zu generieren.
 
-        ↔️ Widerspruch: entgegengesetzte Richtung (Kauf gegen Verkauf).
-        ≠ Andere Einschätzung: KI zurückhaltender oder vorsichtiger
-        (z. B. Kaufen gegen Beobachten, Halten gegen Reduzieren) – nur mit
-        KI-Urteilen, die höchstens 3 Tage alt sind.
+        Eine gemeinsame Liste: echte Gegensätze (Kauf gegen Verkauf) stehen oben
+        und tragen ↔️ in der Titelzeile, danach die übrigen Abweichungen. Nur
+        KI-Urteile, die höchstens 3 Tage alt sind (Gegensätze immer).
+        Kleinstpositionen stehen im eigenen Block der KI-Zweitmeinung.
         """
         disk = self._load_gemini_disk_cache() if self.license_client.has_active_subscription() else {}
         hard, soft = [], []
@@ -5878,8 +5979,6 @@ class StockMonitor(hass.Hass):
             if not verdict:
                 continue
             sig = it.get("signal") or {}
-            if sig.get("micro_position"):
-                continue
             raw_v = str(verdict).strip().upper()
             holding = float((self.watchlist.get(t) or {}).get("buy_in", 0) or 0) > 0
             stop_v = it.get("active_stop_loss") or sig.get("active_stop_loss")
@@ -5887,22 +5986,30 @@ class StockMonitor(hass.Hass):
             name = f"**{it.get('name', t)} ({t})**"
             rule_lbl = self._compact_signal_label(it, holding)
             ki_lbl = self._localize_ai_verdict("BUY" if (raw_v == "ADD" and not holding) else raw_v)
-            head = f"{name}  \nRegelwerk {rule_lbl} · KI {ki_lbl}{self._ai_age_suffix(t, disk)}  \n"
+            fresh = bool(ts) and (time.time() - float(ts)) <= 3 * 86400
+            ki_buy, ki_sell = raw_v in ("BUY", "ADD"), raw_v in ("SELL", "REDUCE")
+
+            def head(conflict: bool = False) -> str:
+                mark = " ↔️" if conflict else ""
+                return f"{name}{mark}  \nRegelwerk {rule_lbl} · KI {ki_lbl}{self._ai_age_suffix(t, disk)}  \n"
+
+            if holding and sig.get("micro_position"):
+                # Kleinstpositionen stehen gesammelt im Block „Kleinstpositionen“ der KI-Zweitmeinung.
+                continue
             if self._ai_rule_conflict(verdict, sig):
-                if sig.get("is_buy") and raw_v in ("SELL", "REDUCE"):
+                if sig.get("is_buy") and ki_sell:
                     action = ("Kauf vorerst aussetzen und die KI-Begründung in der Investmentanalyse prüfen"
                               + (f"; bei Kauf nur mit Stopp{stop_txt}." if stop_v else "."))
                 else:
                     action = ("Verkaufssignal des Regelwerks umsetzen" + (f" bzw. Stopp{stop_txt} halten" if stop_v else "")
                               + "; keine Nachkäufe allein auf Basis der KI-Einschätzung.")
-                hard += [head + f"→ **Handlung:** {action}", ""]
+                hard.append(head(True) + f"→ **Handlung:** {action}")
                 continue
-            if not ts or (time.time() - float(ts)) > 3 * 86400:
+            if not fresh:
                 continue
             rule_buy = bool(sig.get("is_buy"))
             rule_sell = int(sig.get("sell_stage") or 0) > 0 or sig.get("sell_category") in ("strategic", "reduce")
             rule_review = sig.get("sell_category") == "review"
-            ki_buy, ki_sell = raw_v in ("BUY", "ADD"), raw_v in ("SELL", "REDUCE")
             ki_neutral = not ki_buy and not ki_sell
             action = ""
             if rule_buy and ki_neutral:
@@ -5920,15 +6027,13 @@ class StockMonitor(hass.Hass):
                 action = "KI weniger streng: Regelwerk hat Vorrang – Verkauf laut Signal; KI-Einwand in der Analyse prüfen."
             elif not rule_buy and not rule_sell and ki_buy and (not holding or not rule_review):
                 zone = self._display_buy_zone(it)
-                action = ("KI optimistischer: kein Kauf ohne Regelwerk-Signal"
-                          + (f"; Kauf 1 bei {self._fmt_eur(zone)} abwarten." if zone else "; Kaufzone abwarten."))
+                action = ("KI sieht eine Kaufchance, das Regelwerk noch nicht: Kauf erst mit Regelwerk-Signal"
+                          + (f" bzw. bei Kauf 1 {self._fmt_eur(zone)}." if zone else "."))
             if action:
-                soft += [head + f"→ **Handlung:** {action}", ""]
+                soft.append(head() + f"→ **Handlung:** {action}")
         rows = []
-        if hard:
-            rows += ["**↔️ Widerspruch**", ""] + hard
-        if soft:
-            rows += ["**≠ Andere Einschätzung**", ""] + soft
+        for entry in hard + soft:
+            rows += [entry, ""]
         return rows
 
     def _market_indices_briefing(self):
@@ -6179,28 +6284,129 @@ class StockMonitor(hass.Hass):
                 fresh.append(it)
         return fresh
 
-    def _fetch_rss_news_7d(self, sym: str, cutoff_ts: float) -> list[dict]:
-        """Ersatz-News-Quellen ohne Schlüssel: Yahoo-Finance-RSS, danach Google-News-RSS."""
-        name = str((self.watchlist.get(sym) or {}).get("name") or "").strip()
-        sources = [
-            ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s="
-             + urllib.parse.quote(sym) + "&region=US&lang=en-US"),
-        ]
-        query = (f'"{name}" ' if name else "") + sym.split(".")[0] + " when:7d"
-        sources.append(("", "https://news.google.com/rss/search?q=" + urllib.parse.quote(query) + "&hl=de&gl=DE&ceid=DE:de"))
-        last_err = None
-        for default_source, url in sources:
+    _CRYPTO_NEWS_NAMES = {
+        "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "ADA": "Cardano",
+        "DOT": "Polkadot", "LINK": "Chainlink", "AVAX": "Avalanche", "DOGE": "Dogecoin", "LTC": "Litecoin",
+        "MATIC": "Polygon", "POL": "Polygon", "ATOM": "Cosmos", "VET": "VeChain", "SUI": "Sui",
+    }
+    _NEWS_LEGAL_SUFFIX_RE = re.compile(
+        r"(?:,?\s+(?:inc|incorporated|corp|corporation|co|company|ltd|limited|plc|ag|se|sa|s\.a|n\.v|nv|"
+        r"asa|ab|oyj|spa|s\.p\.a|holdings?|group|class\s+[a-c]|adr|eur|usd))+\.?\s*$",
+        re.I,
+    )
+
+    def _news_search_name(self, sym: str) -> str:
+        """Suchname für News: Coin-Name bzw. Firmenname ohne Rechtsform."""
+        sym = str(sym or "").strip().upper()
+        if self._is_crypto_symbol(sym):
+            base = sym.split("-")[0]
+            return self._CRYPTO_NEWS_NAMES.get(base, base)
+        name = ""
+        for src in (self.watchlist.get(sym) or {}, (getattr(self, "last_evaluated_items", {}) or {}).get(sym) or {},
+                    (getattr(self, "scanner_evaluated_items", {}) or {}).get(sym) or {}):
+            name = str((src or {}).get("name") or "").strip()
+            if name and name.upper() != sym:
+                break
+            name = ""
+        clean = name
+        for _ in range(3):
+            clean = self._NEWS_LEGAL_SUFFIX_RE.sub("", clean).strip(" ,.-")
+        return clean or name
+
+    def _fetch_rss_news_7d(self, sym: str, cutoff_ts: float, skip_yahoo: bool = False) -> tuple[list[dict], str]:
+        """Ersatz-News ohne Schlüssel: Yahoo-RSS, Google News (DE), Google News (EN).
+
+        Liefert (Meldungen, Quelle). Wirft nur, wenn keine Quelle erreichbar war.
+        """
+        sym = str(sym or "").strip().upper()
+        is_crypto = self._is_crypto_symbol(sym)
+        name = self._news_search_name(sym)
+        base = sym.split(".")[0].split("-")[0]
+        sources = []
+        if not skip_yahoo and not is_crypto:
+            sources.append(("Yahoo-RSS", "Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s="
+                            + urllib.parse.quote(sym) + "&region=US&lang=en-US"))
+        if is_crypto:
+            q_de = f'"{name}" Krypto when:7d'
+            q_en = f'"{name}" crypto when:7d'
+        else:
+            terms = [f'"{name}"'] if name else []
+            # Kurze Ticker (z. B. „S“) sind als Suchwort mehrdeutig.
+            if len(base) >= 3 and base.isalpha() and base.lower() != (name or "").lower():
+                terms.append(base)
+            core = "(" + " OR ".join(terms) + ")" if len(terms) > 1 else (terms[0] if terms else base)
+            is_etf = self._is_etf_ticker(sym)
+            q_de = f"{core} when:7d" if is_etf else f"{core} Aktie when:7d"
+            q_en = f"{core} when:7d" if is_etf else f"{core} stock when:7d"
+        sources.append(("Google News", "", "https://news.google.com/rss/search?q=" + urllib.parse.quote(q_de)
+                        + "&hl=de&gl=DE&ceid=DE:de"))
+        sources.append(("Google News", "", "https://news.google.com/rss/search?q=" + urllib.parse.quote(q_en)
+                        + "&hl=en-US&gl=US&ceid=US:en"))
+        if not is_crypto:
+            # Letzter Versuch ohne Zusatzwort „Aktie“/„stock“.
+            q_any = q_de.replace(" Aktie when:7d", " when:7d")
+            if q_any != q_de:
+                sources.append(("Google News", "", "https://news.google.com/rss/search?q=" + urllib.parse.quote(q_any)
+                                + "&hl=de&gl=DE&ceid=DE:de"))
+        errors, reached = [], False
+        for label, default_source, url in sources:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (StockMonitor)"})
-                with urllib.request.urlopen(req, timeout=12) as resp:
+                with urllib.request.urlopen(req, timeout=8) as resp:
                     items = self._parse_rss_news(resp.read(), cutoff_ts, default_source)
+                reached = True
                 if items:
-                    return items
+                    return items, label
             except Exception as err:
-                last_err = err
-        if last_err is not None:
-            raise last_err
-        return []
+                errors.append(f"{label}: {str(err)[:80]}")
+        if not reached and errors:
+            raise RuntimeError("; ".join(errors))
+        return [], ""
+
+    def _yfinance_news_7d(self, sym: str, cutoff_ts: float) -> list[dict]:
+        """Meldungen der letzten 7 Tage über yfinance (wirft bei Yahoo-Fehlern)."""
+        raw_news = getattr(yf.Ticker(sym), "news", None) or []
+        news_items, seen_titles = [], set()
+        for entry in raw_news:
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content") if isinstance(entry.get("content"), dict) else entry
+            title = str(content.get("title") or entry.get("title") or "").strip()
+            if not title or title.lower() in seen_titles:
+                continue
+            pub_raw = content.get("pubDate") or entry.get("providerPublishTime")
+            pub_ts = None
+            pub_str = ""
+            if isinstance(pub_raw, (int, float)):
+                pub_ts = float(pub_raw)
+                pub_str = datetime.fromtimestamp(pub_ts).strftime("%d.%m.%Y")
+            elif isinstance(pub_raw, str) and pub_raw.strip():
+                try:
+                    dt_p = datetime.fromisoformat(pub_raw.strip().replace("Z", "+00:00"))
+                    pub_ts = dt_p.timestamp()
+                    pub_str = dt_p.astimezone().strftime("%d.%m.%Y")
+                except Exception:
+                    pub_str = pub_raw.strip()[:10]
+            if pub_ts is not None and pub_ts < cutoff_ts:
+                continue
+            provider = ""
+            if isinstance(content.get("provider"), dict):
+                provider = str(content["provider"].get("displayName") or "").strip()
+            elif entry.get("publisher"):
+                provider = str(entry.get("publisher") or "").strip()
+            if isinstance(content.get("canonicalUrl"), dict):
+                url = str(content["canonicalUrl"].get("url") or "").strip()
+            elif isinstance(content.get("clickThroughUrl"), dict):
+                url = str(content["clickThroughUrl"].get("url") or "").strip()
+            else:
+                url = str(entry.get("link") or content.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                url = ""
+            seen_titles.add(title.lower())
+            news_items.append({"date": pub_str, "headline": title, "source": provider, "url": url})
+            if len(news_items) >= 3:
+                break
+        return news_items
 
     @staticmethod
     def _parse_rss_news(raw: bytes, cutoff_ts: float, default_source: str = "") -> list[dict]:
@@ -6230,159 +6436,78 @@ class StockMonitor(hass.Hass):
             x.pop("_ts", None)
         return out[:3]
 
+    NEWS_CACHE_VERSION = 3
+    NEWS_TTL_FOUND_SEC = 3 * 3600
+    NEWS_TTL_EMPTY_SEC = 3600
+
     def _get_feed_news_7d_locked(self, ticker: str) -> list[dict]:
-        """Holt wichtige Nachrichten der letzten 7 Tage mit Erfolgs- und Fehler-Cache."""
+        """News der letzten 7 Tage für Aktien, ETFs und Krypto – Quelle egal.
+
+        Reihenfolge: yfinance, Yahoo-RSS, Google News (DE), Google News (EN).
+        Treffer werden 3 Stunden, leere Ergebnisse nur 60 Minuten gespeichert.
+        """
         sym = str(ticker or "").strip().upper()
-        if not sym or self._is_crypto_symbol(sym) or self._is_etf_ticker(sym):
+        if not sym:
             return []
-
-        today_dt = datetime.now().date()
-        today_str = today_dt.strftime("%Y-%m-%d")
-        cutoff_ts = time.time() - (7 * 86400)
-
+        now_ts = time.time()
+        cutoff_ts = now_ts - (7 * 86400)
         base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
         cache_path = os.path.join(base_dir or sm_paths.SCRIPTS_DIR, "stock_monitor_feed_news_7d.json")
         cache_data = self._load_typed_json(cache_path, dict, {}) or {}
         if not isinstance(cache_data, dict):
             cache_data = {}
-
-        cached_entry = cache_data.get(sym)
-        if isinstance(cached_entry, dict) and cached_entry.get("date") == today_str and cached_entry.get("v") == 2:
-            items = cached_entry.get("items")
-            return items if isinstance(items, list) else []
-
-        now_ts = time.time()
-        if isinstance(cached_entry, dict):
+        cached_entry = cache_data.get(sym) if isinstance(cache_data.get(sym), dict) else {}
+        prior_items = cached_entry.get("items") if isinstance(cached_entry.get("items"), list) else []
+        if cached_entry.get("v") == self.NEWS_CACHE_VERSION:
             try:
-                retry_after = float(cached_entry.get("retry_after") or 0)
+                age = now_ts - float(cached_entry.get("fetched_ts") or 0)
+                ttl = float(cached_entry.get("ttl") or self.NEWS_TTL_EMPTY_SEC)
             except (TypeError, ValueError):
-                retry_after = 0.0
-            if retry_after > now_ts:
-                items = cached_entry.get("items")
-                return items if isinstance(items, list) else []
+                age, ttl = float("inf"), 0.0
+            if age < ttl:
+                return prior_items
 
-        news_items = []
+        is_crypto = self._is_crypto_symbol(sym)
+        yahoo_down = now_ts < float(getattr(self, "_yahoo_news_outage_until", 0.0) or 0.0)
+        news_items, source_lbl, errors = [], "", []
+        if not is_crypto and not yahoo_down:
+            try:
+                news_items = self._yfinance_news_7d(sym, cutoff_ts)
+                source_lbl = "Yahoo" if news_items else ""
+            except Exception as e:
+                msg = str(e).replace("\n", " ")
+                errors.append(f"Yahoo: {msg[:100]}")
+                if any(x in msg.lower() for x in ("currently down", "429", "too many requests")):
+                    yahoo_down = True
+                    self._yahoo_news_outage_until = now_ts + 1800
+                    today_key = datetime.now().strftime("%Y-%m-%d")
+                    if getattr(self, "_yahoo_news_outage_logged", "") != today_key:
+                        self._yahoo_news_outage_logged = today_key
+                        self.log("Feed-News: Yahoo Finance gestört – News kommen vorübergehend aus Ersatzquellen (Google News).",
+                                 level="INFO")
+        if not news_items:
+            try:
+                news_items, source_lbl = self._fetch_rss_news_7d(sym, cutoff_ts, skip_yahoo=yahoo_down)
+            except Exception as e:
+                errors.append(f"RSS: {str(e)[:160]}")
+
+        if news_items:
+            cache_data[sym] = {"v": self.NEWS_CACHE_VERSION, "fetched_ts": now_ts, "ttl": self.NEWS_TTL_FOUND_SEC,
+                               "items": news_items, "source": source_lbl}
+            self.log(f"Feed-News (7T) {sym}: {len(news_items)} Meldung(en) über {source_lbl}.", level="DEBUG")
+        else:
+            # Ältere Treffer (≤ 7 Tage, Filter im Aufrufer) weiter anzeigen, aber in 60 Min. neu suchen.
+            cache_data[sym] = {"v": self.NEWS_CACHE_VERSION, "fetched_ts": now_ts, "ttl": self.NEWS_TTL_EMPTY_SEC,
+                               "items": prior_items, "source": str(cached_entry.get("source") or ""),
+                               "last_error": "; ".join(errors)[:300]}
+            self.log(f"Feed-News (7T) {sym}: keine neue Meldung gefunden"
+                     + (f" ({'; '.join(errors)[:200]})" if errors else " (alle Quellen ohne Treffer)")
+                     + "; neuer Versuch in 60 Minuten.", level="DEBUG")
         try:
-            raw_news = getattr(yf.Ticker(sym), "news", None) or []
-            seen_titles = set()
-            for entry in raw_news:
-                if not isinstance(entry, dict):
-                    continue
-                content = entry.get("content") if isinstance(entry.get("content"), dict) else entry
-                title = str(content.get("title") or entry.get("title") or "").strip()
-                if not title:
-                    continue
-                t_key = title.lower()
-                if t_key in seen_titles:
-                    continue
-
-                pub_raw = content.get("pubDate") or entry.get("providerPublishTime")
-                pub_ts = None
-                pub_str = ""
-                if isinstance(pub_raw, (int, float)):
-                    pub_ts = float(pub_raw)
-                    pub_str = datetime.fromtimestamp(pub_ts).strftime("%d.%m.%Y")
-                elif isinstance(pub_raw, str) and pub_raw.strip():
-                    try:
-                        dt_p = datetime.fromisoformat(pub_raw.strip().replace("Z", "+00:00"))
-                        pub_ts = dt_p.timestamp()
-                        pub_str = dt_p.astimezone().strftime("%d.%m.%Y")
-                    except Exception:
-                        pub_str = pub_raw.strip()[:10]
-
-                if pub_ts is not None and pub_ts < cutoff_ts:
-                    continue
-
-                provider = ""
-                if isinstance(content.get("provider"), dict):
-                    provider = str(content["provider"].get("displayName") or "").strip()
-                elif entry.get("publisher"):
-                    provider = str(entry.get("publisher") or "").strip()
-
-                url = ""
-                if isinstance(content.get("canonicalUrl"), dict):
-                    url = str(content["canonicalUrl"].get("url") or "").strip()
-                elif isinstance(content.get("clickThroughUrl"), dict):
-                    url = str(content["clickThroughUrl"].get("url") or "").strip()
-                else:
-                    url = str(entry.get("link") or content.get("url") or "").strip()
-                if not url.startswith(("http://", "https://")):
-                    url = ""
-
-                seen_titles.add(t_key)
-                news_items.append({
-                    "date": pub_str,
-                    "headline": title,
-                    "source": provider,
-                    "url": url,
-                })
-                if len(news_items) >= 3:
-                    break
-            if not news_items:
-                # Yahoo liefert über yfinance teils nur ältere oder gar keine
-                # Meldungen – dann den RSS-Feed als zweite Quelle nutzen.
-                try:
-                    news_items = self._fetch_rss_news_7d(sym, cutoff_ts)
-                except Exception as rss_err:
-                    self.log(f"Feed-News RSS für {sym} nicht verfügbar: {rss_err}", level="DEBUG")
-        except Exception as e:
-            rss_items = []
-            try:
-                rss_items = self._fetch_rss_news_7d(sym, cutoff_ts)
-            except Exception:
-                rss_items = []
-            if rss_items:
-                cache_data[sym] = {"date": today_str, "items": rss_items, "v": 2}
-                try:
-                    self._atomic_write_json(cache_path, cache_data)
-                except Exception:
-                    pass
-                self.log(f"Feed-News (7T) für {sym}: yfinance-Fehler ({e}), RSS-Ersatz genutzt.", level="DEBUG")
-                return rss_items
-            warn_key = f"news_warn_{today_str}"
-            if not getattr(self, "_news_warned", {}).get(warn_key):
-                self._news_warned = {warn_key: True}
-                self.log(f"Feed-News: Abruf bei Yahoo fehlgeschlagen ({sym}: {str(e)[:160]}) – News werden später erneut versucht.", level="WARNING")
-            prior_entry = cached_entry if isinstance(cached_entry, dict) else {}
-            stale_items = (
-                prior_entry.get("items")
-                if isinstance(prior_entry.get("items"), list)
-                else []
-            )
-            try:
-                error_count = min(6, int(prior_entry.get("error_count") or 0) + 1)
-            except (TypeError, ValueError):
-                error_count = 1
-            # 5 Minuten gelten für einen erstmals/vereinzelt fehlgeschlagenen
-            # Abruf. Bei Yahoo-Ausfall sofort eine Stunde warten statt
-            # dauerhaft im Fünfminutentakt alle Titel neu abzufragen.
-            msg = str(e).lower()
-            provider_outage = any(x in msg for x in ("yahoo! finance is currently down", "429", "too many requests"))
-            backoff_seconds = 3600 if provider_outage else min(3600, 300 * (2 ** (error_count - 1)))
-            cache_data[sym] = {
-                "date": prior_entry.get("date", ""),
-                "items": stale_items,
-                "retry_after": now_ts + backoff_seconds,
-                "error_count": error_count,
-                "last_error": str(e)[:300],
-            }
-            try:
-                self._atomic_write_json(cache_path, cache_data)
-            except Exception as cache_error:
-                self.log(f"Feed-News-Fehlercache für {sym} konnte nicht gespeichert werden: {cache_error}", level="DEBUG")
-            self.log(
-                f"Feed-News (7T) Fehler für {sym}: {e}; erneuter Versuch frühestens in {backoff_seconds // 60} Minuten.",
-                level="DEBUG",
-            )
-            return stale_items
-
-        cache_data[sym] = {
-            "date": today_str,
-            "items": news_items,
-            "v": 2,
-        }
-        self._atomic_write_json(cache_path, cache_data)
-        return news_items
+            self._atomic_write_json(cache_path, cache_data)
+        except Exception as cache_error:
+            self.log(f"Feed-News-Cache für {sym} konnte nicht gespeichert werden: {cache_error}", level="DEBUG")
+        return cache_data[sym]["items"]
 
     def on_action_button_pressed(self, entity, attribute, old, new, kwargs):
         """Native input_button-Aktionen als robuste Alternative zu Custom Events.

@@ -6,9 +6,9 @@ import math
 import re
 
 STYLES = {
-    "Defensiv": {"risk": 1.5, "score_a": 75, "score_b": 65, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten."},
-    "Ausgewogen": {"risk": 2.0, "score_a": 70, "score_b": 60, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten."},
-    "Offensiv": {"risk": 2.5, "score_a": 65, "score_b": 55, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten."},
+    "Defensiv": {"risk": 1.5, "score_a": 75, "score_b": 65, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten.", "ai_rules": "BUY/ADD nur bei Confidence Hoch und intakter These. Bei Verwässerung über 10 % p. a., steigender Nettoverschuldung oder negativem Free Cashflow eher WATCH oder HOLD. Im Zweifel die vorsichtigere Einstufung wählen; Stopps nie ausweiten."},
+    "Ausgewogen": {"risk": 2.0, "score_a": 70, "score_b": 60, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Chance und Risiko mindestens ausgeglichen sind. Einzelne Schwächen wie Verwässerung oder negativer Free Cashflow gegen das Wachstum abwägen, nicht isoliert werten."},
+    "Offensiv": {"risk": 2.5, "score_a": 65, "score_b": 55, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Wachstum oder Momentum klar überwiegen. Verwässerung oder negativer Free Cashflow sind bei starkem Umsatzwachstum je Aktie allein kein Grund gegen einen Kauf. Stopp-, Positions- und Cash-Grenzen bleiben trotzdem hart."},
 }
 
 def normalize_investment_style(value: str) -> str:
