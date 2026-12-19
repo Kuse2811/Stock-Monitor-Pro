@@ -17,8 +17,8 @@ views:
         \ {{ state_attr(s, 'quotes_updated') or '–' }}{% else %}**Stand der Kurse:** {{ state_attr(s, 'quotes_updated') or\
         \ '–' }}{% endif %}  \n**Marktampel:** {{ '⚠️ Vorsicht – S&P 500 unter SMA200' if state_attr(s, 'market_cautious')\
         \ else '✅ Normal' }}  \n**KI-Kontingent:** {{ state_attr(s, 'ai_used_today') | int(0) }} / {{ state_attr(s, 'ai_daily_limit')\
-        \ | int(0) }} Einheiten  \n[Zum vollständigen Tagesbriefing →](./analyse)  \n**Risiko-Ampel:** {{ (state_attr('sensor.stock_monitor_risk',\
-        \ 'risk_ampel_md') or 'Wird berechnet') | replace('###','') | replace('**','') | truncate(220, True) }}  \n[Direkt\
+        \ | int(0) }} Einheiten  \n[Zum vollständigen Tagesbriefing →](./analyse)\n\n**Risiko-Ampel:**  \n{{ state_attr('sensor.stock_monitor_risk',\
+        \ 'risk_cockpit_md') or 'Wird berechnet' }}  \n[Direkt\
         \ zur Risikokarte →](./portfolio#risiko)"
     - type: entities
       title: 🤖 KI-Frage
@@ -35,7 +35,7 @@ views:
         state: 'on'
       card:
         type: markdown
-        content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set frage = state_attr('sensor.stock_monitor_gemini_qa','question') %}<details><summary><strong>Antwort auf: {{ frage or 'KI-Frage' }}</strong></summary>\n\n{{ antwort }}\n\n</details>"
+        content: "{% set antwort = state_attr('sensor.stock_monitor_gemini_qa','markdown') %}{% set zeit = state_attr('sensor.stock_monitor_gemini_qa','answered_at') %}<details open><summary style=\"list-style:none;cursor:pointer\"><strong>▼ Antwort{{ ' · ' ~ zeit ~ ' Uhr' if zeit else '' }}</strong></summary>\n\n{{ antwort }}\n\n</details>"
     - type: conditional
       conditions:
       - condition: state
@@ -43,7 +43,6 @@ views:
         state: 'on'
       card:
         type: markdown
-        title: Steuern
         content: '{{ state_attr(''sensor.stock_monitor_fifo_compact'', ''markdown'') or ''*Noch keine Steuerdaten.*'' }}'
     - type: entities
       title: Schnellsteuerung
@@ -70,17 +69,14 @@ views:
       content: '{% set s = ''sensor.stock_watchlist_summary'' %}
 
         {% if state_attr(s, ''today_nothing_to_do'') %}✅ Heute nichts zu tun{% else %}{{ state_attr(''sensor.stock_monitor_depot_actionable'',
-        ''markdown'') or '''' }}{% endif %}'
+        ''markdown'') or ''✅ Kein Handlungsbedarf im Depot.'' }}{% endif %}'
   - type: grid
     cards:
     - type: heading
       heading: Kaufgelegenheiten Watchlist
       icon: mdi:cart-arrow-down
     - type: markdown
-      content: '{% set s = ''sensor.stock_watchlist_summary'' %}
-
-        {% if not state_attr(s, ''today_nothing_to_do'') %}{{ state_attr(''sensor.stock_monitor_buy_opportunities'', ''markdown'')
-        or '''' }}{% endif %}'
+      content: '{{ state_attr(''sensor.stock_monitor_buy_opportunities'', ''markdown'') or ''Aktuell keine Kaufgelegenheiten.'' }}'
 - title: Portfolio
   path: portfolio
   icon: mdi:chart-donut-variant
@@ -108,7 +104,7 @@ views:
               - entity: input_boolean.stock_depot_only_actionable
                 name: Nur Positionen mit Signal
             - type: markdown
-              content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+              content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown_filtered'' if is_state(''input_boolean.stock_depot_only_actionable'', ''on'') else ''markdown'') or ''*Keine Depotpositionen.*'' }}'
           - type: vertical-stack
             cards:
             - type: heading
@@ -120,7 +116,7 @@ views:
               - entity: input_boolean.stock_only_actionable
                 name: Nur Watchlist-Titel mit Signal
             - type: markdown
-              content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown'') or ''*Keine Watchlist-Einträge.*''
+              content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown_filtered'' if is_state(''input_boolean.stock_only_actionable'', ''on'') else ''markdown'') or ''*Keine Watchlist-Einträge.*''
                 }}'
         - type: horizontal-stack
           cards:
@@ -191,14 +187,10 @@ views:
                 name: Ordergebühr (0 = auto)
               - entity: input_button.stock_watchlist_add
                 name: Position speichern
-            - type: markdown
-              content: '{{ state_attr(''sensor.stock_monitor_form_status'', ''message'') or ''Ticker vor dem Speichern prüfen.''
-                }}'
             - type: custom:csv-upload-card
               title: Broker-CSV importieren
             - type: markdown
-              content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or '' }} CSV-Daten werden lokal
-                im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+              content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
     - type: conditional
       conditions:
       - condition: screen
@@ -217,7 +209,7 @@ views:
             - entity: input_boolean.stock_depot_only_actionable
               name: Nur Positionen mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+            content: '{{ state_attr(''sensor.stock_monitor_depot'', ''markdown_filtered'' if is_state(''input_boolean.stock_depot_only_actionable'', ''on'') else ''markdown'') or ''*Keine Depotpositionen.*'' }}'
         - type: vertical-stack
           cards:
           - type: heading
@@ -229,7 +221,7 @@ views:
             - entity: input_boolean.stock_only_actionable
               name: Nur Watchlist-Titel mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
+            content: '{{ state_attr(''sensor.stock_monitor_watchlist'', ''markdown_filtered'' if is_state(''input_boolean.stock_only_actionable'', ''on'') else ''markdown'') or ''*Keine Watchlist-Einträge.*'' }}'
         - type: vertical-stack
           cards:
           - type: heading
@@ -296,14 +288,10 @@ views:
               name: Ordergebühr (0 = auto)
             - entity: input_button.stock_watchlist_add
               name: Position speichern
-          - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_form_status'', ''message'') or ''Ticker vor dem Speichern prüfen.''
-              }}'
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
           - type: markdown
-            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or '' }} CSV-Daten werden lokal
-              im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
     - type: conditional
       conditions:
       - condition: screen
@@ -322,7 +310,7 @@ views:
             - entity: input_boolean.stock_depot_only_actionable
               name: Nur Positionen mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_depot_mobile'', ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+            content: '{{ state_attr(''sensor.stock_monitor_depot_mobile'', ''markdown_filtered'' if is_state(''input_boolean.stock_depot_only_actionable'', ''on'') else ''markdown'') or ''*Keine Depotpositionen.*'' }}'
         - type: vertical-stack
           cards:
           - type: heading
@@ -334,7 +322,7 @@ views:
             - entity: input_boolean.stock_only_actionable
               name: Nur Watchlist-Titel mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_watchlist_mobile'', ''markdown'') or ''*Keine Watchlist-Einträge.*''
+            content: '{{ state_attr(''sensor.stock_monitor_watchlist_mobile'', ''markdown_filtered'' if is_state(''input_boolean.stock_only_actionable'', ''on'') else ''markdown'') or ''*Keine Watchlist-Einträge.*''
               }}'
         - type: vertical-stack
           cards:
@@ -402,14 +390,10 @@ views:
               name: Ordergebühr (0 = auto)
             - entity: input_button.stock_watchlist_add
               name: Position speichern
-          - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_form_status'', ''message'') or ''Ticker vor dem Speichern prüfen.''
-              }}'
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
           - type: markdown
-            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or '' }} CSV-Daten werden lokal
-              im Add-on verarbeitet. Die Steuerwerte sind Schätzungen und keine Steuerberatung.</small>
+            content: <small>{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Ticker wird vor dem Speichern geprüft.' }}</small>
 - title: Analyse
   path: analyse
   icon: mdi:chart-box-outline
@@ -526,9 +510,9 @@ views:
             - entity: input_select.stock_investment_style
               name: Anlagestil
             - entity: input_number.stock_max_position_weight
-              name: Max. Positionsgewicht
+              name: Max. Positionsgewicht (%)
             - entity: input_number.stock_sector_limit
-              name: Sektor-Limit
+              name: Sektor-Limit (%)
             - entity: input_boolean.stock_show_fifo
               name: Steuern anzeigen
         - type: vertical-stack
@@ -603,9 +587,9 @@ views:
             - entity: input_select.stock_investment_style
               name: Anlagestil
             - entity: input_number.stock_max_position_weight
-              name: Max. Positionsgewicht
+              name: Max. Positionsgewicht (%)
             - entity: input_number.stock_sector_limit
-              name: Sektor-Limit
+              name: Sektor-Limit (%)
             - entity: input_boolean.stock_show_fifo
               name: Steuern anzeigen
         - type: vertical-stack
@@ -719,7 +703,7 @@ views:
           ✏️ korrigieren. Übermengen-Verkäufe werden nicht blind verbucht.</p></details>
 
           <details><summary><strong>🧾 Steuern</strong></summary><p>Verkäufe werden nach FIFO den ältesten Lots zugeordnet.
-          Angezeigt werden nur realisierte G&amp;V, Gebühren, geschätzte Steuer und die beiden brokerübergreifenden Verlusttöpfe; Krypto-Steuer nur bei anfallendem Betrag. Korrektur G&amp;V beeinflusst auch die Verlusttöpfe. Es handelt sich um eine unverbindliche Steuerschätzung, getrennt nach Aktien, ETFs
+          Angezeigt werden nur realisierte G&amp;V, Gebühren, geschätzte Steuer und die beiden brokerübergreifenden Verlusttöpfe; Krypto-Steuer nur bei anfallendem Betrag. Korrektur G&amp;V erscheint in der Tabelle nur als Netto-Betrag und beeinflusst auch die Verlusttöpfe. Ein erneuter CSV-Import ergänzt Gewinne und Verluste je Anlageklasse ohne Doppelbuchung. Es handelt sich um eine unverbindliche Steuerschätzung, getrennt nach Aktien, ETFs
           und Krypto. ETF-Teilfreistellung und Krypto-Haltefrist werden berücksichtigt. Keine Steuerberatung. Die Karte kann
           über „Steuern anzeigen“ ausgeblendet werden.</p></details>
 
@@ -738,6 +722,38 @@ views:
           und werden als veraltet markiert. Besonders bei europäischen Titeln fehlen teilweise Fundamentaldaten; dann laufen
           Kurse und Signale weiter, die betroffenen Kennzahlen erscheinen als „–“. KI-Termine ergänzen nur das 30-Tage-Fenster
           und können unvollständig sein.</p></details>
+
+          <details><summary><strong>🔭 Scanner-Pool</strong></summary><p>Je Strategie (Core und Swing) besteht der Pool aus
+          bis zu 40 Titeln: die <strong>20 punktbesten Stammtitel</strong> sowie je 10 <strong>dynamische</strong> (⚡) und
+          10 <strong>KI-Titel</strong> (✨). Stammtitel werden nicht extra markiert; ist ein neuer Titel besser, verdrängt er
+          den schwächsten. Bei dynamischen und KI-Titeln werden pro Tag höchstens 5 der schwächsten ersetzt, Neuzugänge bleiben
+          mindestens 2 Tage im Pool.</p></details>
+
+          <details><summary><strong>⏱️ Aktualisierung</strong></summary><p>Kurse werden alle <strong>2 Minuten</strong> gebündelt
+          abgefragt (Stand im Cockpit). Die vollständige Bewertung mit Score, Zonen und Signalen läuft im Marktfenster alle
+          <strong>5 Minuten</strong>, außerhalb seltener; bei Krypto-Titeln auch am Wochenende. Viele Yahoo-Kurse sind leicht
+          verzögert. Die Filter „Nur … mit Signal“ schalten sofort um, ohne Neuberechnung.</p></details>
+
+          <details><summary><strong>🤖 KI-Frage</strong></summary><p>Die Frage wird zusammen mit einem kompakten Auszug aus Depot,
+          Watchlist und Scanner über den Lizenzserver an Gemini gesendet; dabei wird eine Websuche angefordert. „Heute“ und
+          „gestern“ werden als echtes Datum übergeben. Die Antwort lässt sich über „▼ Antwort“ auf- und zuklappen. Wird eine
+          Antwort abgeschnitten, versucht das Add-on es einmal mit kürzerer Vorgabe und markiert sie sonst als abgeschnitten.
+          Jede Frage verbraucht eine KI-Einheit.</p></details>
+
+          <details><summary><strong>💶 Mindestbetrag je Order</strong></summary><p>Der Mindestbetrag ergibt sich aus Ordergebühr
+          und „Max. Gebührenanteil (%)“: (Kaufgebühr + Verkaufsgebühr) ÷ Gebührenanteil. Beispiel: 1 € je Order und 1 % ergeben
+          mindestens 200 € je Kauf. Liegt ein Kauf darunter und lassen Tranche, Risikobudget oder Cash keine Erhöhung zu,
+          entsteht kein Kaufsignal. Restpositionen unter dem Mindestbetrag werden beim Teilverkauf vollständig verkauft.</p></details>
+
+          <details><summary><strong>🧪 Backtest</strong></summary><p>Jedes Kaufsignal wird gespeichert und nach 30 Handelstagen
+          ausgewertet: Trefferquote (Anteil mit positiver Rendite) und Durchschnittsrendite, getrennt nach Core und Swing sowie
+          für Signale, die die KI bestätigt hat. Bis genügend Signale 30 Handelstage alt sind, erscheint nur die Anzahl
+          erfasster Signale. Vergangene Ergebnisse sind keine Prognose.</p></details>
+
+          <details><summary><strong>🚦 Risikozeile im Cockpit</strong></summary><p>Zeigt je Zeile eine Auffälligkeit:
+          🛑 Einzeltitel über „Max. Positionsgewicht (%)“ oder Sektor über „Sektor-Limit (%)“, ⚠️ Einzeltitel bis 5 Prozentpunkte
+          unter dem Positionslimit. ETFs zählen nicht als Klumpen. Mehr als drei Hinweise werden gekürzt; alle stehen in der
+          Risikokarte im Portfolio. ✅ bedeutet: alle Limits eingehalten.</p></details>
 
           <details><summary><strong>🧩 Eigenes Dashboard anpassen</strong></summary><p>Das Dashboard <strong>StockMonitor</strong>
           wird vom Add-on bei jedem Update automatisch aus <code>stock_monitor_dashboard_modern.yaml</code> aktualisiert und

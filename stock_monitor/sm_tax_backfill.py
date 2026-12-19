@@ -10,7 +10,7 @@ import glob
 import os
 from collections import defaultdict, deque
 from sm_tax import timestamp
-from broker_utils import parse_broker_float, stable_transaction_id
+from broker_utils import parse_broker_float, stable_transaction_id, broker_header_signature, broker_namespace
 
 
 def _kind(raw):
@@ -34,7 +34,9 @@ def _csv_candidates(import_dir, isin_cache=None):
             text = data.decode('utf-8-sig', errors='replace')
             delim = ';' if text[:2048].count(';') > text[:2048].count(',') else ','
             repeated = defaultdict(int)
-            for row in csv.DictReader(text.splitlines(), delimiter=delim):
+            reader = csv.DictReader(text.splitlines(), delimiter=delim)
+            header_sig = broker_header_signature(reader.fieldnames)
+            for row in reader:
                 r = {str(k).strip().lower(): str(v or '').strip() for k,v in row.items() if k}
                 if r.get('category', 'TRADING').upper() not in ('TRADING','TRADE','ORDER'):
                     continue
@@ -53,12 +55,18 @@ def _csv_candidates(import_dir, isin_cache=None):
                 if (r.get('currency') or r.get('währung') or 'EUR').upper() != 'EUR':
                     continue
                 external = r.get('transaction_id') or r.get('position id') or r.get('order_id') or ''
-                sig = f'{date}|{ticker}|{side}|{qty:.6f}|{price:.4f}|{fee:.2f}'
-                repeated[sig] += 1
-                tx_id = stable_transaction_id(external, date, ticker, side, qty, price, fee, repeated[sig])
+                broker = broker_namespace(r, header_sig)
+                if external:
+                    occ = 1
+                else:
+                    sig = f'{broker}|{date}|{ticker}|{side}|{qty:.6f}|{price:.4f}|{fee:.2f}'
+                    repeated[sig] += 1
+                    occ = repeated[sig]
+                tx_id = stable_transaction_id(external, date, ticker, side, qty, price, fee, occ, broker=broker)
+                legacy_id = stable_transaction_id(external, date, ticker, side, qty, price, fee, occ)
                 asset = (r.get('asset_class') or '').upper()
                 kind = 'etf' if asset in ('ETF','FUND','ETP') else ('crypto' if ticker.endswith(('-EUR','-USD')) and ticker.split('-')[0] in ('BTC','ETH','SOL','SUI','VET','DOT','ADA','XRP','DOGE','AVAX','LINK') else 'stock')
-                item = {'date':date, 'ticker':ticker, 'type':side, 'shares':qty, 'price':price, 'fee':fee, 'tx_id':tx_id, 'asset_type_at_sale':kind}
+                item = {'date':date, 'ticker':ticker, 'type':side, 'shares':qty, 'price':price, 'fee':fee, 'tx_id':tx_id, 'legacy_tx_id':legacy_id, 'broker':broker, 'asset_type_at_sale':kind}
                 unique_rows.setdefault(tx_id, item)
         except (OSError, UnicodeError, csv.Error):
             continue
@@ -73,14 +81,30 @@ def rebuild_display_sales(history, import_dir):
     zu keiner Schätzung. Bestehende detaillierte SELL-Werte haben Vorrang.
     """
     recorded = [dict(t) for t in (history.get('trades') or []) if isinstance(t, dict)]
-    saved_by_id = {t['tx_id']:t for t in recorded if t.get('tx_id')}
+    saved_by_id = {}
+    for t in recorded:
+        for key in ('tx_id', 'tx_id_v2'):
+            if t.get(key):
+                saved_by_id.setdefault(t[key], t)
+    claimed = set()
     extras = []
     for row in _csv_candidates(import_dir, history.get('isin_ticker_cache')):
         existing = saved_by_id.get(row['tx_id'])
         if not existing:
+            # Altbuchung (vor 0.5.3, ohne Broker) – nur zulässig, wenn sie keinem
+            # anderen Broker zugeordnet ist und noch nicht verbraucht wurde.
+            cand = saved_by_id.get(row.get('legacy_tx_id'))
+            if cand is not None and id(cand) not in claimed and cand.get('broker') in (None, '', row.get('broker')):
+                existing = cand
+        if not existing:
             # Altimport kann abweichende IDs besitzen; identische Orderdaten
-            # dürfen auch dann nicht als zweiter Verkauf gezählt werden.
+            # dürfen auch dann nicht als zweiter Verkauf gezählt werden –
+            # jede Buchung wird aber nur einmal und nur brokergleich zugeordnet.
             for candidate in recorded:
+                if id(candidate) in claimed:
+                    continue
+                if candidate.get('broker') not in (None, '', row.get('broker')):
+                    continue
                 if (candidate.get('type') == row['type'] and
                     str(candidate.get('ticker') or '').upper() == row['ticker'] and
                     str(candidate.get('date') or '') == row['date'] and
@@ -89,6 +113,7 @@ def rebuild_display_sales(history, import_dir):
                     existing = candidate
                     break
         if existing:
+            claimed.add(id(existing))
             if not _kind(existing.get('asset_type_at_sale')) and _kind(row.get('asset_type_at_sale')):
                 existing['asset_type_at_sale'] = row['asset_type_at_sale']
             continue
