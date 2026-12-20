@@ -1,4 +1,4 @@
-# StockMonitor v0.5.7
+# StockMonitor v0.5.8
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.7"
+    BUILD_VERSION = "0.5.8"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -5831,8 +5831,11 @@ class StockMonitor(hass.Hass):
             "DEINE AUFGABE: Wiederhole NICHT bloß die StockMonitor-Daten! Bewerte eigenständig, decke blinde Flecken auf und widersprich dem Regelwerk ausdrücklich, wenn es zu starr oder einseitig urteilt.\n\n"
             "STRENGE REGELN:\n"
             "1. Keine Wiederholungen: Nenne in den 4 Blöcken jeweils andere Schwerpunkte und wiederhole keine Sätze oder Titel mehrfach.\n"
-            "2. Übersehenes Risiko: Welches Risiko (z. B. Klumpen-/Sektor-Korrelation, Makro-/Zinsrisiko, Verwässerungs- oder Bilanzrisiko) erkennt das Regelwerk noch nicht ausreichend?\n"
-            "3. Unterschätzte Chance: Welche Aktie aus Depot/Watchlist ist fundamental oder strategisch interessant, aber warum ist es aktuell noch kein Kauf (konkreter fehlender Trigger wie CRV, Kaufzone oder Stabilisierung)?\n"
+            "2. Übersehenes Risiko: Welches Risiko (z. B. Makro-/Zinsrisiko, Verwässerung, Bilanz, Bewertung, anstehende Quartalszahlen, Korrelation) erkennt das Regelwerk noch nicht ausreichend? "
+            "Ein Klumpen-, Gewichts- oder Sektorrisiko ist NUR erlaubt, wenn der Block POSITIONEN ÜBER DEM LIMIT existiert; sonst wähle zwingend ein anderes Risiko.\n"
+            "3. Unterschätzte Chance: Welche Aktie aus Depot/Watchlist ist fundamental oder strategisch interessant, aber warum ist es aktuell noch kein Kauf (konkreter fehlender Trigger wie CRV, Kaufzone oder Stabilisierung)? "
+            "Wähle NUR Titel, bei denen das Regelwerk KEIN Kaufsignal hat (Regelwerk-Empfehlung nicht Kaufen/Nachkaufen).\n"
+            "Handlungen nennen nur, was der Anleger konkret tun soll (Limit, Stopp, Stückzahl, Bedingung) – niemals Aufforderungen zum Recherchieren, Googeln oder News-/Analysten-Prüfen.\n"
             "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
             f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen und sprich nur dann von Klumpenrisiko, wenn eine Position oder ein Sektor das Limit überschreitet. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
             "6. Pflicht-Live-News-Check vor Kauf-/Aktionspunkten: Nutze die Google-Suche aktiv, um für alle Kandidaten mit Regelwerk-Kaufsignal (z. B. Watchlist-Setups wie DIS) sowie für kritische Depotpositionen selbst nach aktuellen Nachrichten, Quartalszahlen, Guidance, Analysten-Updates oder Risiken der letzten Tage zu suchen. Bestätige einen Kauf-Aktionspunkt nur, wenn auch die aktuelle Nachrichtenlage das Setup stützt – und benenne relevante News-Fakten oder Gegenwind direkt im Aktionspunkt.\n"
@@ -5880,9 +5883,11 @@ class StockMonitor(hass.Hass):
                 tk = str(obj_val.get("ticker") or "").strip().upper()
                 txt = self._de_display_text(str(obj_val.get("text") or "").strip())
                 title = str(obj_val.get("title") or "").strip().strip("*").rstrip(".:")
-                title = re.sub(r"(?i)\s*(?:ohne|mit)\s+(?:news|regelwerk|score)[- ]?filter\b", "", title).strip(" –-")
+                title = re.sub(r"(?i)\s*(?:ohne|mit)\s+(?:news|regelwerk|score)[- ]?(?:filter|stütze|bestätigung|signal|bezug)\b", "", title).strip(" –-")
+                if tk in valid_tickers and kind == "chance" and ((evaluated_items.get(tk) or {}).get("signal") or {}).get("is_buy"):
+                    return fallback_txt  # Regelwerk sieht den Kauf bereits – keine „unterschätzte“ Chance
                 action = self._de_display_text(str(obj_val.get("action") or "").strip())
-                if len(action) < 8 or re.search(r"(?i)kursmarken und risiko prüfen|risiko prüfen\.?$", action):
+                if len(action) < 8 or re.search(r"(?i)kursmarken und risiko prüfen|risiko prüfen\.?$|google|recherch|analysten-updates prüfen|news prüfen|nachrichten prüfen", action):
                     it_a = evaluated_items.get(tk) or {}
                     sig_a = it_a.get("signal") or {}
                     stop_a = it_a.get("active_stop_loss") or sig_a.get("active_stop_loss")
@@ -5896,8 +5901,8 @@ class StockMonitor(hass.Hass):
                 if tk in valid_tickers and len(txt) >= 8:
                     it = evaluated_items[tk]
                     extra_eth = ""  # Positionsgrößen-Hinweis nur noch im Prompt, nicht im Text
-                    head = f"{title} – {it['name']} ({tk})" if title else f"{it['name']} ({tk})"
-                    return f"**{head}**  \n{txt}{extra_eth}  \n→ **Handlung:** {action}"
+                    body = f"{title}: {txt}" if title else txt
+                    return f"**{self._short_company_name(it.get('name', tk))} ({tk})**  \n{body}{extra_eth}  \n→ **Handlung:** {action}"
                 if len(txt) >= 8:
                     return (f"**{title}**  \n" if title else "") + f"{txt}  \n→ **Handlung:** {action}"
                 return f"{fallback_txt}"
@@ -5918,22 +5923,8 @@ class StockMonitor(hass.Hass):
             self._atomic_write_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'),stable)
             risk_line = _fmt_single(data.get("overlooked_risk"), "Kein zusätzliches Risiko außerhalb des Regelwerks.", "risk") + first_risk
             # „Klumpenrisiko“ nur, wenn ein Limit aus den Einstellungen wirklich überschritten ist.
-            if re.search(r"(?i)klumpen", risk_line) and not over_notes:
-                max_w_g = float(getattr(self, "max_position_weight", 25.0) or 25.0)
-                sec_lim_g = float(getattr(self, "sector_limit_pct", 30.0) or 30.0)
-                depot_items = [(tk, ev) for tk, ev in evaluated_items.items() if ev and tk in depot_tickers and not ev.get("is_etf")]
-                sec_vals = {}
-                tot_v = float(total_depot_value or 0) or sum(float(ev.get("pos_value") or 0) for _, ev in depot_items)
-                for tk, ev in depot_items:
-                    sec_vals[self.get_sector(tk)] = sec_vals.get(self.get_sector(tk), 0.0) + float(ev.get("pos_value") or 0)
-                sector_over = any(tot_v > 0 and v / tot_v * 100.0 > sec_lim_g for v in sec_vals.values())
-                if not sector_over:
-                    top = max(depot_items, key=lambda x: float(x[1].get("weight_pct") or 0), default=None)
-                    top_txt = (f" Größte Position: {top[1].get('name', top[0])} mit {self._fmt_pct(float(top[1].get('weight_pct') or 0), signed=False)}."
-                               if top else "")
-                    risk_line = (f"**Positionsgewichte im Rahmen**  \nKeine Position über {self._fmt_pct(max_w_g, decimals=0, signed=False)} "
-                                 f"und kein Sektor über {self._fmt_pct(sec_lim_g, decimals=0, signed=False)} des Depots.{top_txt}  \n"
-                                 f"→ **Handlung:** Keine Maßnahme nötig; erst bei Überschreiten der Limits keine Nachkäufe mehr.")
+            if re.search(r"(?i)klumpen|positionsgewicht|sektorgewicht|konzentration", risk_line) and not over_notes:
+                risk_line = "Kein zusätzliches Risiko außerhalb des Regelwerks erkannt."
             chance_line = _fmt_single(data.get("underestimated_chance"), "Aktuell keine zusätzliche Chance außerhalb des Regelwerks.", "chance") + first_chance
             disagree_line = _fmt_single(data.get("disagreement"), "Keine wesentliche Abweichung zur aktuellen StockMonitor-Einstufung.")
 
@@ -5953,8 +5944,8 @@ class StockMonitor(hass.Hass):
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
             blocks = [
-                self._labelled_review_block("⚠️ Übersehenes Risiko", risk_line),
-                self._labelled_review_block("💡 Unterschätzte Chance", chance_line),
+                f"**⚠️ Übersehenes Risiko**\n\n{risk_line.strip()}",
+                f"**💡 Unterschätzte Chance**\n\n{chance_line.strip()}",
             ]
             return "\n\n".join(blocks)
         except Exception as e:
@@ -7159,6 +7150,18 @@ class StockMonitor(hass.Hass):
         )
         if not before and ticker in self.watchlist:
             self.log(f"Scanner-Übernahme: {ticker} zur Watchlist hinzugefügt.")
+            # Sofort anzeigen: bereits berechnete Scanner-Bewertung übernehmen,
+            # die Vollbewertung im Hintergrund ersetzt sie anschließend.
+            scan_item = self.scanner_evaluated_items.get(ticker)
+            if isinstance(scan_item, dict) and scan_item.get("price") and ticker not in self.last_evaluated_items:
+                with self._state_guard:
+                    self.last_evaluated_items[ticker] = dict(scan_item, pos_value=0.0, pnl_eur=None, pnl_pct=None)
+                try:
+                    self.refresh_summary_sensor()
+                except Exception as e:
+                    with self._state_guard:
+                        self.last_evaluated_items.pop(ticker, None)
+                    self.log(f"Sofortanzeige für {ticker} nicht möglich: {e}", level="DEBUG")
         elif not before:
             self.log(f"Scanner-Übernahme: {ticker} konnte nicht hinzugefügt werden (Ticker-Prüfung oder Lizenzgrenze).",
                      level="WARNING")
