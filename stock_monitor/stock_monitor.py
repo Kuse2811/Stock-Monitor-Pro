@@ -1,4 +1,4 @@
-# StockMonitor v0.5.8
+# StockMonitor v0.5.9
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.8"
+    BUILD_VERSION = "0.5.9"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1807,6 +1807,10 @@ class StockMonitor(hass.Hass):
                         self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
                         return None, f"Proxy HTTP {he.code}", False
                     except Exception as e:
+                        if type(e).__name__ == "AiLimitReached":
+                            # Kein Neuversuch: Das Tageslimit gilt bis Mitternacht.
+                            self.log("KI-Tageslimit am Lizenzserver erreicht – keine weiteren KI-Aufrufe heute.", level="INFO")
+                            return None, "Tageslimit erreicht", False
                         if retry_idx < 2:
                             time.sleep(1.5 * (retry_idx + 1))
                             continue

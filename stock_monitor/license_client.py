@@ -21,6 +21,10 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 DEFAULT_ED25519_PUBLIC_KEY_HEX = "c985a862cd2225b8af266853ae98793c998bec31e56b32a594b31d33f9fe6122"
 
 
+class AiLimitReached(RuntimeError):
+    """Tageslimit für KI-Aufrufe am Lizenzserver erreicht – nicht wiederholen."""
+
+
 class LicenseClient:
     """Prüft Basis-Lizenz & Pro-Abo gegen den Lizenzserver, verifiziert Ed25519/HMAC-Signaturen,
     verwaltet das tägliche AI Fair-Use-Kontingent und leitet KI-Anfragen über den Proxy."""
@@ -501,6 +505,18 @@ class LicenseClient:
                 return data
             except urllib.error.HTTPError as he:
                 last_err = he
+                if he.code == 429:
+                    try:
+                        err_body = json.loads(he.read().decode("utf-8") or "{}")
+                    except Exception:
+                        err_body = {}
+                    if (err_body or {}).get("code") == "daily_limit_reached":
+                        with self._lock:
+                            usage_map = self.state.setdefault("ai_usage_by_day", {})
+                            usage_map[self._today_key()] = max(int(usage_map.get(self._today_key(), 0) or 0),
+                                                               int(err_body.get("daily_limit") or self.ai_daily_limit))
+                            self._save_state_locked()
+                        raise AiLimitReached("KI-Tageslimit am Lizenzserver erreicht.") from None
                 if he.code in (502, 503, 504) and attempt == 0:
                     time.sleep(2.0)
                     continue
