@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.5.9"
+    BUILD_VERSION = "0.5.10"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1801,12 +1801,21 @@ class StockMonitor(hass.Hass):
                             return txt_out, mdl_out, False
                         return None, mdl_out, False
                     except urllib.error.HTTPError as he:
-                        if he.code in (502, 503, 504, 429) and retry_idx < 2:
-                            time.sleep(1.5 * (retry_idx + 1))
+                        # 502 wurde bereits im Lizenz-Client einmal wiederholt; der Server
+                        # probiert intern alle Modelle durch. Nur 503/504 noch einmal versuchen.
+                        if he.code in (503, 504) and retry_idx < 1:
+                            time.sleep(2.0)
                             continue
                         self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
                         return None, f"Proxy HTTP {he.code}", False
                     except Exception as e:
+                        if type(e).__name__ == "AiUpstreamLimited":
+                            # Kein Neuversuch: Google meldet ein erschöpftes Kontingent.
+                            now_ts = time.time()
+                            if now_ts - float(getattr(self, "_ai_upstream_log_ts", 0.0) or 0.0) > 600:
+                                self._ai_upstream_log_ts = now_ts
+                                self.log(f"{e} KI-Aufrufe pausieren bis dahin.", level="WARNING")
+                            return None, "Google-Kontingent erschöpft", False
                         if type(e).__name__ == "AiLimitReached":
                             # Kein Neuversuch: Das Tageslimit gilt bis Mitternacht.
                             self.log("KI-Tageslimit am Lizenzserver erreicht – keine weiteren KI-Aufrufe heute.", level="INFO")
@@ -6601,6 +6610,8 @@ class StockMonitor(hass.Hass):
             self.refresh_summary_sensor()
         elif val == "gemini-qa-CLOSE":
             self.handle_clear_qa_event("stock_monitor_clear_qa", {}, {})
+        elif val == "license-RELEASE_DEVICES":
+            threading.Thread(target=self.handle_release_other_devices, daemon=True).start()
 
         if self.entity_exists("input_text.stock_ui_action"):
             self.call_service("input_text/set_value", entity_id="input_text.stock_ui_action", value="")
@@ -10309,6 +10320,8 @@ class StockMonitor(hass.Hass):
                 "daily_ai_run_selected": int((getattr(self, "daily_ai_run_status", {}) or {}).get("selected") or 0),
                 "daily_ai_run_limit": int((getattr(self, "daily_ai_run_status", {}) or {}).get("limit") or 20),
                 "daily_ai_run_quota_exhausted": bool((getattr(self, "daily_ai_run_status", {}) or {}).get("quota_exhausted")),
+                "ai_upstream_blocked_until": (self.license_client.ai_block_status()[1] if self.license_client.ai_block_status()[0] else ""),
+                "device_release_message": str(getattr(self, "device_release_message", "") or ""),
             }
         self._last_summary_attrs = summary_attrs
         self.set_state("sensor.stock_watchlist_summary", state=len(self.watchlist), attributes=summary_attrs)
@@ -10380,6 +10393,16 @@ class StockMonitor(hass.Hass):
             f"Abo: {'Aktiv (' + str(st.get('plan')) + ')' if st.get('valid') else 'Inaktiv / Basis-Modus'} · {st.get('message')}",
             category="general",
         )
+
+    def handle_release_other_devices(self):
+        """Dashboard: alle anderen Geräte dieser Lizenz abmelden (Selbstbedienung, max. 1× je 7 Tage)."""
+        res = self.license_client.release_other_machines()
+        msg = str(res.get("message") or "")
+        self.device_release_message = f"{'✅' if res.get('ok') else '⚠️'} {msg} ({datetime.now().strftime('%d.%m. %H:%M')})"
+        self.log(f"Geräte abmelden: {msg}", level="INFO" if res.get("ok") else "WARNING")
+        self.last_license_status = self.license_client.verify_with_server(force=False)
+        self.refresh_summary_sensor()
+        self.send_ha_push("Lizenz: Geräte abmelden", msg, category="general")
 
     def handle_test_ntfy_event(self, event_name, data, kwargs):
         topic_ui = str(self.get_state("input_text.stock_ntfy_topic") or "").strip() if self.entity_exists("input_text.stock_ntfy_topic") else ""

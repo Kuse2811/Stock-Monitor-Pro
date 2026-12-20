@@ -25,6 +25,15 @@ class AiLimitReached(RuntimeError):
     """Tageslimit für KI-Aufrufe am Lizenzserver erreicht – nicht wiederholen."""
 
 
+class AiUpstreamLimited(RuntimeError):
+    """Gemini-Kontingent bei Google erschöpft – bis retry_at keine KI-Aufrufe."""
+
+    def __init__(self, msg: str, retry_at_ts: float, retry_at_local: str = ""):
+        super().__init__(msg)
+        self.retry_at_ts = float(retry_at_ts or 0)
+        self.retry_at_local = retry_at_local
+
+
 class LicenseClient:
     """Prüft Basis-Lizenz & Pro-Abo gegen den Lizenzserver, verifiziert Ed25519/HMAC-Signaturen,
     verwaltet das tägliche AI Fair-Use-Kontingent und leitet KI-Anfragen über den Proxy."""
@@ -62,6 +71,9 @@ class LicenseClient:
         self._lock = threading.RLock()
         self._last_remote_check = 0.0
         self._remote_interval_sec = 900
+        # Sperre nach „Google-Kontingent erschöpft“ (nur im Speicher; ein Add-on-Neustart hebt sie auf).
+        self.ai_blocked_until = 0.0
+        self.ai_blocked_until_local = ""
         self.state = self._load_or_init_state()
 
     def get_machine_fingerprint(self) -> str:
@@ -415,6 +427,10 @@ class LicenseClient:
             if not self.has_active_subscription():
                 return False, "🔒 KI-Funktionen erfordern ein aktives Abo."
 
+            if self.ai_blocked_until and time.time() < self.ai_blocked_until:
+                return False, (f"Gemini-Kontingent bei Google erschöpft – erneuter Versuch ab "
+                               f"{self.ai_blocked_until_local or 'später'} Uhr.")
+
             day = self._today_key()
             usage_map = self.state.setdefault("ai_usage_by_day", {})
             used = int(usage_map.get(day, 0) or 0)
@@ -502,15 +518,29 @@ class LicenseClient:
                 data = json.loads(raw)
                 if not isinstance(data, dict):
                     raise RuntimeError("Ungültige Proxy-Antwort vom Lizenzserver.")
+                self._sync_usage_from_server(data)
                 return data
             except urllib.error.HTTPError as he:
                 last_err = he
+                try:
+                    err_body = json.loads(he.read().decode("utf-8") or "{}")
+                except Exception:
+                    err_body = {}
+                if not isinstance(err_body, dict):
+                    err_body = {}
+                self._sync_usage_from_server(err_body)
                 if he.code == 429:
-                    try:
-                        err_body = json.loads(he.read().decode("utf-8") or "{}")
-                    except Exception:
-                        err_body = {}
-                    if (err_body or {}).get("code") == "daily_limit_reached":
+                    if err_body.get("code") == "upstream_rate_limited":
+                        retry_ts = time.time() + max(30, int(err_body.get("retry_after_sec") or 60))
+                        retry_lbl = str(err_body.get("retry_at_local") or datetime.fromtimestamp(retry_ts).strftime("%d.%m. %H:%M"))
+                        with self._lock:
+                            self.ai_blocked_until = retry_ts
+                            self.ai_blocked_until_local = retry_lbl
+                        raise AiUpstreamLimited(
+                            f"Gemini-Kontingent bei Google erschöpft – erneuter Versuch ab {retry_lbl} Uhr.",
+                            retry_ts, retry_lbl,
+                        ) from None
+                    if err_body.get("code") == "daily_limit_reached":
                         with self._lock:
                             usage_map = self.state.setdefault("ai_usage_by_day", {})
                             usage_map[self._today_key()] = max(int(usage_map.get(self._today_key(), 0) or 0),
@@ -528,6 +558,64 @@ class LicenseClient:
                     continue
                 raise
         raise RuntimeError(str(last_err or "Unbekannter Proxy-Fehler"))
+
+    def _sync_usage_from_server(self, data: dict):
+        """Im Proxy-Betrieb ist der Serverzähler maßgeblich (fehlgeschlagene Aufrufe werden dort erstattet)."""
+        try:
+            srv_used = data.get("used_today")
+            if srv_used is None:
+                return
+            with self._lock:
+                usage_map = self.state.setdefault("ai_usage_by_day", {})
+                usage_map[self._today_key()] = max(0, int(srv_used))
+                self._save_state_locked()
+        except Exception:
+            pass
+
+    def ai_block_status(self) -> tuple[bool, str]:
+        if self.ai_blocked_until and time.time() < self.ai_blocked_until:
+            return True, self.ai_blocked_until_local
+        return False, ""
+
+    def release_other_machines(self) -> dict:
+        """Selbstbedienung: alle anderen Geräte dieser Lizenz abmelden (höchstens einmal je 7 Tage)."""
+        if not self.server_url or not self.license_key:
+            return {"ok": False, "message": "Kein Lizenzserver oder Lizenzschlüssel konfiguriert."}
+        body = json.dumps({"license_key": self.license_key,
+                           "machine_id": self.get_machine_fingerprint()}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.server_url}/api/v1/license/release-other-machines",
+            data=body, headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as he:
+            try:
+                data = json.loads(he.read().decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            if he.code == 429 and data.get("message"):
+                return {"ok": False, "message": str(data["message"])}
+            if he.code == 404:
+                return {"ok": False, "message": "Lizenzschlüssel am Server nicht gefunden."}
+            if he.code == 403:
+                return {"ok": False, "message": "Lizenz gesperrt – Geräte können nicht abgemeldet werden."}
+            return {"ok": False, "message": f"Lizenzserver HTTP {he.code}."}
+        except Exception as e:
+            return {"ok": False, "message": f"Lizenzserver nicht erreichbar ({e})."}
+        if not isinstance(data, dict):
+            return {"ok": False, "message": "Ungültige Antwort vom Lizenzserver."}
+        self.verify_with_server(force=True)
+        msg = str(data.get("message") or "Andere Geräte abgemeldet.")
+        nxt = data.get("next_allowed_at")
+        if nxt and int(data.get("released") or 0) > 0:
+            try:
+                nxt_dt = datetime.fromisoformat(str(nxt).replace("Z", "+00:00")).astimezone()
+                msg += f" Nächste Abmeldung ab {nxt_dt.strftime('%d.%m.%Y')} möglich."
+            except Exception:
+                pass
+        return {"ok": bool(data.get("ok", True)), "message": msg, "released": int(data.get("released") or 0)}
 
     def get_status_summary(self) -> dict:
         with self._lock:

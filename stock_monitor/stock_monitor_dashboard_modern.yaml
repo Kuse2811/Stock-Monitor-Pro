@@ -560,12 +560,25 @@ views:
               \ 'daily_ai_run_time') %}{% if run_time %}**Letzter KI-Analyselauf:** {{ run_time }} · {{ state_attr(s, 'daily_ai_run_count')\
               \ | int(0) }} von {{ state_attr(s, 'daily_ai_run_limit') | int(20) }} Aktien{% if state_attr(s, 'daily_ai_run_quota_exhausted')\
               \ %}  \n⚠️ Wegen erschöpftem KI-Kontingent abgebrochen.{% endif %}{% else %}**Letzter KI-Analyselauf:** noch\
-              \ kein Lauf gespeichert{% endif %}"
+              \ kein Lauf gespeichert{% endif %}{% set blk = state_attr(s, 'ai_upstream_blocked_until') %}{% if blk %}  \n⚠️ Gemini-Kontingent bei Google erschöpft – KI pausiert bis {{ blk }} Uhr.{% endif %}{% set dev = state_attr(s, 'device_release_message') %}{% if dev %}  \n**Geräte:** {{ dev }}{% endif %}"
           - type: entities
             show_header_toggle: false
             entities:
             - entity: input_button.stock_refresh_license
               name: Lizenzstatus neu prüfen
+            - type: button
+              name: Andere Geräte abmelden
+              icon: mdi:cellphone-remove
+              action_name: Abmelden
+              tap_action:
+                action: perform-action
+                perform_action: input_text.set_value
+                target:
+                  entity_id: input_text.stock_ui_action
+                data:
+                  value: license-RELEASE_DEVICES
+                confirmation:
+                  text: Alle anderen Geräte dieser Lizenz abmelden? Nur dieses Home Assistant bleibt angemeldet. Das ist höchstens einmal alle 7 Tage möglich.
     - type: conditional
       conditions:
       - condition: screen
@@ -637,12 +650,25 @@ views:
               \ 'daily_ai_run_time') %}{% if run_time %}**Letzter KI-Analyselauf:** {{ run_time }} · {{ state_attr(s, 'daily_ai_run_count')\
               \ | int(0) }} von {{ state_attr(s, 'daily_ai_run_limit') | int(20) }} Aktien{% if state_attr(s, 'daily_ai_run_quota_exhausted')\
               \ %}  \n⚠️ Wegen erschöpftem KI-Kontingent abgebrochen.{% endif %}{% else %}**Letzter KI-Analyselauf:** noch\
-              \ kein Lauf gespeichert{% endif %}"
+              \ kein Lauf gespeichert{% endif %}{% set blk = state_attr(s, 'ai_upstream_blocked_until') %}{% if blk %}  \n⚠️ Gemini-Kontingent bei Google erschöpft – KI pausiert bis {{ blk }} Uhr.{% endif %}{% set dev = state_attr(s, 'device_release_message') %}{% if dev %}  \n**Geräte:** {{ dev }}{% endif %}"
           - type: entities
             show_header_toggle: false
             entities:
             - entity: input_button.stock_refresh_license
               name: Lizenzstatus neu prüfen
+            - type: button
+              name: Andere Geräte abmelden
+              icon: mdi:cellphone-remove
+              action_name: Abmelden
+              tap_action:
+                action: perform-action
+                perform_action: input_text.set_value
+                target:
+                  entity_id: input_text.stock_ui_action
+                data:
+                  value: license-RELEASE_DEVICES
+                confirmation:
+                  text: Alle anderen Geräte dieser Lizenz abmelden? Nur dieses Home Assistant bleibt angemeldet. Das ist höchstens einmal alle 7 Tage möglich.
     - type: vertical-stack
       cards:
       - type: heading
@@ -657,6 +683,8 @@ views:
           <details><summary><strong>🚦 Signale, Marktampel &amp; Sperren</strong></summary><p>Depot: 🟢 Nachkaufen · ✅ Halten · 🔍 Prüfen · 🟠 Teilverkauf · 🔴 Verkaufen · 🧹 Kleinstposition. Watchlist: 🟢 Kaufen · 🎯 Kaufbereit · 👀 Beobachten · ⛔ Gesperrt. <strong>Marktampel Vorsicht</strong> bedeutet: S&amp;P 500 unter SMA200; neue Tranchen werden reduziert. Weniger als 5 Tage vor Quartalszahlen gibt es für neue Titel keinen Kauf. Swing-Positionen ohne ausreichenden Fortschritt werden nach 30 Handelstagen als Zeitstopp zur Prüfung markiert.</p></details>
 
           <details><summary><strong>🧹 Kleinstposition</strong></summary><p>Liegt der Wert einer Position unter dem <strong>Mindestbetrag je Order</strong>, wird aus einem Verkaufs- oder Teilverkaufssignal der ruhige Hinweis „Kleinstposition – halten oder bei Gelegenheit verkaufen“. Grund: Die Ordergebühr frisst einen Großteil des Erlöses. Es gibt dafür keine Push-Nachricht und keinen Eintrag unter Handlungsbedarf. Teilverkäufe werden bei solchen Positionen nie vorgeschlagen. Die KI-Investmentanalyse nutzt dieselbe Grenze und empfiehlt nur komplett verkaufen, halten oder aufstocken. Im Briefing tauchen Kleinstpositionen nicht auf.</p></details>
+
+          <details><summary><strong>🔑 Lizenz, Geräte &amp; KI-Kontingent</strong></summary><p>Eine Lizenz lässt sich auf einer begrenzten Zahl von Home-Assistant-Installationen nutzen. Nach einem Umzug auf neue Hardware kann <strong>Andere Geräte abmelden</strong> unter Systemstatus alle übrigen Installationen abmelden; nur diese bleibt angemeldet. Das geht höchstens einmal alle 7 Tage. Die KI läuft über den Lizenzserver. Meldet Google ein erschöpftes Gemini-Kontingent, pausieren alle KI-Funktionen bis zur angegebenen Uhrzeit; ein Add-on-Neustart hebt die Pause auf.</p></details>
 
           <details><summary><strong>🔔 Preisalarme</strong></summary><p>Min.- und Max.-Preisalarm sind persönliche Kursgrenzen je Titel und unabhängig vom Regelwerk. Beim erstmaligen Unter- beziehungsweise Überschreiten wird eine Meldung ausgelöst; nach Rückkehr über/unter die Grenze wird der Alarm für ein späteres erneutes Kreuzen wieder scharf. Ein Preisalarm ist keine automatische Order.</p></details>
 
