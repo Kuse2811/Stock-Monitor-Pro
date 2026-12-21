@@ -5589,7 +5589,7 @@ class StockMonitor(hass.Hass):
         else:
             pending_tickers = valid_tickers
 
-        batch_size = 5
+        batch_size = 1  # one targeted web search per ticker; prevents cross-company mixing
         quota_units = max(1, math.ceil(len(pending_tickers) / batch_size))
         allowed_ai, quota_msg = self.license_client.consume_ai_quota(units=quota_units, feature_name="daily_catalysts")
         if not allowed_ai:
@@ -5609,7 +5609,7 @@ class StockMonitor(hass.Hass):
 
             prompt = (
                 f"Heutiges Datum: {today_str} (30-Tage-Fenster bis {max_cat_str}).\n"
-                "Recherchiere über die Google-Suche gezielt für jede dieser 5 Positionen:\n"
+                "Nutze aktuelle Webquellen (Tavily, Google als Fallback) für diese Aktie:\n"
                 "Die wichtigsten anstehenden Termine, Fristen und Katalysatoren, die IN DEN NÄCHSTEN 30 TAGEN "
                 f"(zwischen {today_str} und {max_cat_str}) stattfinden oder vermutlich in diesem 30-Tage-Zeitraum stattfinden "
                 "(keine abgelaufenen Termine vor heute und keine Termine nach den nächsten 30 Tagen). "
@@ -5620,10 +5620,14 @@ class StockMonitor(hass.Hass):
                 "Ordne jeden Termin strikt nur dem Unternehmen zu, das er betrifft; übertrage keine Termine oder Formulierungen "
                 "von einer Aktie auf eine andere.\n\n"
                 "AKTIEN:\n" + "\n".join(roster) + "\n\n"
+                "Bevorzuge die aktuellsten offiziellen Unternehmensmeldungen und pruefe, ob Ereignisse bereits abgeschlossen sind. "
+                "Nur zukuenftige Ereignisse aufnehmen, kein erfundenes Datum. "
+                "Jeder Termin braucht eine Quellen-URL (source_url) und einen Status bestaetigt/erwartet. "
+                f"Frage: {roster[0]} upcoming events catalysts earnings contracts regulatory decisions between {today_str} and {max_cat_str} latest company investor relations\n\n"
                 "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
-                '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}]}}}'
+                '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss", "source_url": "https://Quelle", "status": "bestaetigt oder erwartet"}]}}}'
             )
-            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
+            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
             parsed = self._extract_json_object(raw_txt) if raw_txt else None
             tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
             if not isinstance(tickers_obj, dict):
@@ -5666,6 +5670,8 @@ class StockMonitor(hass.Hass):
                         "date": d_clean,
                         "title": title_str,
                         "impact": str(c.get("impact") or "").strip(),
+                        "source_url": str(c.get("source_url") or "").strip()[:600],
+                        "status": str(c.get("status") or "erwartet").strip(),
                     })
 
                 prev = intel_cache.get(tk_u) if isinstance(intel_cache.get(tk_u), dict) else {}
