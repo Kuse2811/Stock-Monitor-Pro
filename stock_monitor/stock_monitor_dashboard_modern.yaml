@@ -185,11 +185,8 @@ views:
                 name: Preisalarm Obergrenze
               - entity: input_number.stock_order_fee_input
                 name: Ordergebühr (0 = auto)
-              - type: attribute
-                entity: sensor.stock_monitor_form_status
-                attribute: message
-                name: Hinweis
-                icon: mdi:information-outline
+              - type: markdown
+                content: "{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Hinweis: Formular bereit.' }}"
               - entity: input_button.stock_watchlist_add
                 name: Position speichern
             - type: custom:csv-upload-card
@@ -289,11 +286,8 @@ views:
               name: Preisalarm Obergrenze
             - entity: input_number.stock_order_fee_input
               name: Ordergebühr (0 = auto)
-            - type: attribute
-              entity: sensor.stock_monitor_form_status
-              attribute: message
-              name: Hinweis
-              icon: mdi:information-outline
+            - type: markdown
+              content: "{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Hinweis: Formular bereit.' }}"
             - entity: input_button.stock_watchlist_add
               name: Position speichern
           - type: custom:csv-upload-card
@@ -394,11 +388,8 @@ views:
               name: Preisalarm Obergrenze
             - entity: input_number.stock_order_fee_input
               name: Ordergebühr (0 = auto)
-            - type: attribute
-              entity: sensor.stock_monitor_form_status
-              attribute: message
-              name: Hinweis
-              icon: mdi:information-outline
+            - type: markdown
+              content: "{{ state_attr('sensor.stock_monitor_form_status', 'message') or 'Hinweis: Formular bereit.' }}"
             - entity: input_button.stock_watchlist_add
               name: Position speichern
           - type: custom:csv-upload-card

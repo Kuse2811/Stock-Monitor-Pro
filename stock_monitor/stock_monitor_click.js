@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.9";
+  const STOCK_MONITOR_UI_VERSION = "0.5.9-scrollfix1";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -446,6 +446,15 @@
       schedulePortfolioRiskScroll();
       return true;
     }
+    // Eine erneute KI-Bewertung darf weder die Ansicht wechseln noch
+    // die Scrollposition des Nutzers auf dem Smartphone veraendern.
+    if (key.startsWith("info-GEMINI_REFRESH_")) {
+      const ticker = extractTicker(key, "info-");
+      clearHashIfMatches(key);
+      hass.callService("script", "stock_watchlist_info", { ticker });
+      return true;
+    }
+
     if (key.startsWith("info-")) {
       const ticker = extractTicker(key, "info-");
       clearHashIfMatches(key);
