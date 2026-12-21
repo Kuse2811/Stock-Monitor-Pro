@@ -9988,8 +9988,17 @@ class StockMonitor(hass.Hass):
             )
             lines = [f'<div class="stock-monitor-mobile-item" style="{mobile_style}">']
             lines.append(f'<div style="{line_style}">{line1_html}</div>')
+            # Nur die vom Programm erzeugten Preisalarm-Markierungen als HTML
+            # erlauben. Alle anderen Inhalte bleiben HTML-escaped.
+            def mobile_detail_html(line):
+                escaped = html_lib.escape(str(line))
+                if line == alert_text or (alert_text and alert_text in str(line)):
+                    escaped = escaped.replace("&lt;strong&gt;", "<strong>").replace(
+                        "&lt;/strong&gt;", "</strong>")
+                return escaped
+
             lines.extend(
-                f'<div style="{line_style}">{html_lib.escape(str(line))}</div>'
+                f'<div style="{line_style}">{mobile_detail_html(line)}</div>'
                 for line in detail_lines
             )
             lines.append(f'<div style="{line_style}">{action_html}</div>')
