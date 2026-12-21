@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.9-scrollfix1";
+  const STOCK_MONITOR_UI_VERSION = "0.5.9-scrollfix2";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -32,6 +32,7 @@
       key === "scanner-core-CLOSE" ||
       key === "scanner-swing-CLOSE" ||
       key === "scanner-CLOSE" ||
+      key.startsWith("refresh-GEMINI_REFRESH_") ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
       key.startsWith("edit-") ||
@@ -448,8 +449,8 @@
     }
     // Eine erneute KI-Bewertung darf weder die Ansicht wechseln noch
     // die Scrollposition des Nutzers auf dem Smartphone veraendern.
-    if (key.startsWith("info-GEMINI_REFRESH_")) {
-      const ticker = extractTicker(key, "info-");
+    if (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) {
+      const ticker = key.replace(/^(refresh-|info-)/, "");
       clearHashIfMatches(key);
       hass.callService("script", "stock_watchlist_info", { ticker });
       return true;
@@ -524,11 +525,13 @@
     if (typeof ev.preventDefault === "function") {
       ev.preventDefault();
     }
+    if (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) {
+      ev.stopPropagation?.();
+    }
     dispatchAction(key);
   }
 
   document.addEventListener("click", onInteract, true);
-  document.addEventListener("touchend", onInteract, { capture: true, passive: false });
 
   window.addEventListener("hashchange", () => {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;

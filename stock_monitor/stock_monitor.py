@@ -7831,7 +7831,7 @@ class StockMonitor(hass.Hass):
         # Falls Fundamentaldaten/Bewertung bei Krypto entfallen, aus den
         # tatsächlich vorhandenen Kapiteln 1..N ohne Sprünge bilden.
         lines = [self._renumber_investment_sections("\n".join(lines))]
-        lines += ["", "---", f"### 🤖 KI-Investmentanalyse · [🔄 Neu bewerten](#info-GEMINI_REFRESH_{ticker})"]
+        lines += ["", "---", f"### 🤖 KI-Investmentanalyse · [🔄 Neu bewerten](#refresh-GEMINI_REFRESH_{ticker})"]
         if not self.license_client.has_active_subscription(): lines.append("🔒 *Abo-Feature.*")
         elif ai_text:
             stamp = datetime.fromtimestamp(ai_ts).strftime('%d.%m., %H:%M Uhr') if ai_ts else 'unbekannt'
