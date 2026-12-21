@@ -514,6 +514,7 @@ class StockMonitor(hass.Hass):
             dict,
             {"trades": [], "realized_pnl_eur": 0.0, "fees_eur": 0.0, "taxes_eur": 0.0, "realized_by_year": {}},
         )
+        self._restore_missing_fifo_positions()
         self._tax_ui_written = {}
         # Rein darstellende, einmalige Ergänzung aus den archivierten CSV-Orders.
         # Keine Transaktions-/Jahresbuchung und kein Eingriff in Steuer oder Töpfe.
@@ -2980,6 +2981,39 @@ class StockMonitor(hass.Hass):
             self.alert_state[ticker] = self._default_ticker_state()
             if preserve_strategy and prev_role in ("Core", "Swing"):
                 self.alert_state[ticker]["fixed_role"] = prev_role
+
+    def _restore_missing_fifo_positions(self):
+        """Restore missing held tickers from FIFO without changing trade records."""
+        lots_by_ticker = self.trade_history.get("fifo_lots", {})
+        if not isinstance(lots_by_ticker, dict):
+            return
+        recovered = {}
+        for ticker, lots in lots_by_ticker.items():
+            if ticker in self.watchlist or not isinstance(lots, list):
+                continue
+            try:
+                active = [(float(lot["shares"]), float(lot["price"]),
+                           float(lot.get("fee", 0) or 0))
+                          for lot in lots if isinstance(lot, dict)
+                          and float(lot.get("shares", 0) or 0) > 0]
+                qty = sum(row[0] for row in active)
+                if qty <= 0.000001:
+                    continue
+                cost = sum(q * price + fee for q, price, fee in active)
+                if cost < 0:
+                    continue
+                name = next((t.get("name") for t in reversed(self.trade_history.get("trades", []))
+                             if isinstance(t, dict) and t.get("ticker") == ticker
+                             and t.get("name")), None)
+                recovered[ticker] = {"name": name or ("NVIDIA" if ticker == "NVDA" else ticker),
+                                     "buy_in": round(cost / qty, 2),
+                                     "shares": round(qty, 4)}
+            except (TypeError, ValueError, KeyError, OverflowError):
+                continue
+        if recovered:
+            self.watchlist.update(recovered)
+            self.save_watchlist()
+            self.log("FIFO-Watchlist-Wiederherstellung: " + ", ".join(sorted(recovered)))
 
     def save_watchlist(self):
         try:
