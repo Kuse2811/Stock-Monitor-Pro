@@ -4591,6 +4591,7 @@ class StockMonitor(hass.Hass):
 
 
     def _execute_opportunity_scanner(self):
+        started_scanner = time.monotonic()
         try:
             self.log("[PERF] Scanner gestartet", level="DEBUG")
             usd_to_eur = self.get_usd_to_eur()
@@ -4762,10 +4763,21 @@ class StockMonitor(hass.Hass):
                 except Exception:
                     continue
 
+            # Independent fundamentals can be loaded concurrently; bounded to
+            # three workers to avoid flooding Yahoo. Preserve all candidates.
             fund_bundle = {}
-            for sym in tech_map:
-                time.sleep(0.10)
-                fund_bundle[sym] = (self.get_fundamentals_cached(sym), self.get_deep_financials_cached(sym))
+            def fetch_fundamentals(sym):
+                return sym, (self.get_fundamentals_cached(sym), self.get_deep_financials_cached(sym))
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = {pool.submit(fetch_fundamentals, sym): sym for sym in tech_map}
+                for future in as_completed(futures):
+                    sym = futures[future]
+                    try:
+                        _, bundle = future.result()
+                        fund_bundle[sym] = bundle
+                    except Exception as exc:
+                        self.log(f"Scanner-Fundamentaldaten {sym}: {exc}", level="WARNING")
+                        fund_bundle[sym] = ({}, {})
 
             new_scanner_eval_items = {}
             rankings_by_mode = {"Core": [], "Swing": []}
@@ -5124,6 +5136,7 @@ class StockMonitor(hass.Hass):
         except Exception as e:
             self.log(f"Scanner-Fehler: {e}", level="ERROR")
         finally:
+            self.log(f"[PERF] Scanner gesamt: {time.monotonic()-started_scanner:.2f}s", level="INFO")
             self._scanner_lock.release()
 
     @staticmethod
@@ -6301,6 +6314,7 @@ class StockMonitor(hass.Hass):
         return self._normalize_briefing_markdown(data.get("markdown") or "")
 
     def send_morning_briefing(self, event_name=None, data=None, kwargs=None):
+        started_briefing = time.monotonic()
         self.log("[PERF] Tagesbriefing gestartet", level="DEBUG")
         if not self.last_evaluated_items:
             self._run_market_check_blocking()
@@ -6362,6 +6376,7 @@ class StockMonitor(hass.Hass):
             click_url=web_app_url,
             email_message=full_briefing,
         )
+        self.log(f"[PERF] Tagesbriefing gesamt: {time.monotonic()-started_briefing:.2f}s", level="INFO")
 
     def _get_feed_news_7d(self, ticker: str) -> list[dict]:
         """Holt Feed-News seriell, damit parallele Ansichten Yahoo nicht doppelt abfragen."""
