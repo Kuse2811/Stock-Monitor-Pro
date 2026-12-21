@@ -6574,6 +6574,12 @@ class StockMonitor(hass.Hass):
             except Exception as e:
                 msg = str(e).replace("\n", " ")
                 errors.append(f"Yahoo: {msg[:100]}")
+                # Diagnose nur mit Fehlerklasse und gekürzter Meldung, ohne URL/Token.
+                reason = "HTTP 429 / Rate-Limit" if any(x in msg.lower() for x in ("429", "too many requests")) else ("Yahoo nicht erreichbar" if "currently down" in msg.lower() else type(e).__name__)
+                today_key = datetime.now().strftime("%Y-%m-%d")
+                if getattr(self, "_yahoo_news_error_logged", "") != (today_key, reason):
+                    self._yahoo_news_error_logged = (today_key, reason)
+                    self.log(f"Feed-News Yahoo-Fehler ({reason}): {msg[:140]}", level="WARNING")
                 if any(x in msg.lower() for x in ("currently down", "429", "too many requests")):
                     yahoo_down = True
                     self._yahoo_news_outage_until = now_ts + 1800
@@ -10031,7 +10037,7 @@ class StockMonitor(hass.Hass):
             room = max(3000, 15500 - len(full_b.encode("utf-8")))
             return {"markdown": full_b, "markdown_filtered": self._bounded_ha_text(sig, room)}
         # Mobile HTML in complete ticker cards, never in the middle of a tag.
-        def mobile_chunks(text, limit=5900):
+        def mobile_chunks(text, limit=7400):
             marker = '<div class="stock-monitor-mobile-item"'
             parts = text.split(marker)
             cards = ([parts[0]] if parts[0] else []) + [marker + x for x in parts[1:]]
@@ -10046,7 +10052,7 @@ class StockMonitor(hass.Hass):
             if current:
                 chunks.append(current)
             if len(chunks) > 6:
-                raise ValueError("Mobile view needs more than six chunks")
+                raise ValueError(f"Mobile view needs {len(chunks)} chunks, configured maximum is six; no output was truncated")
             return chunks
 
         def mobile_payloads(prefix, label, full, filtered):
@@ -10574,7 +10580,18 @@ class StockMonitor(hass.Hass):
             self._market_lock.release()
             if self._market_rerun_pending.is_set():
                 self._market_rerun_pending.clear()
-                self.check_market({"reason": "pending_rerun"})
+                # Normaler Zeitplan und Fast-Tick bleiben unverändert.
+                # Kurze Doppeltrigger benötigen keine sofortige zweite Vollbewertung.
+                try:
+                    csv_pending = bool(glob.glob(os.path.join(self.import_dir, "*.csv")))
+                except Exception:
+                    csv_pending = False
+                elapsed = time.time() - float(getattr(self, "last_market_check_ts", 0.0) or 0.0)
+                if csv_pending or elapsed >= 90:
+                    self.check_market({"reason": "pending_rerun"})
+                else:
+                    self.log("[TRACE] Doppelter Marktcheck zusammengefasst; nächster regulärer Termin bleibt bestehen.", level="DEBUG")
+            self._last_full_check_finished_ts = time.time()
 
     def _run_market_check_blocking(self):
         """Synchroner, gelockter Lauf für Briefing/Precheck ohne Race mit dem Tick."""
