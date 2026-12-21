@@ -10024,12 +10024,43 @@ class StockMonitor(hass.Hass):
             # Beide Attribute zusammen unter dem 16-KiB-Limit halten.
             room = max(3000, 15500 - len(full_b.encode("utf-8")))
             return {"markdown": full_b, "markdown_filtered": self._bounded_ha_text(sig, room)}
-        return {
+        # Mobile HTML in complete ticker cards, never in the middle of a tag.
+        def mobile_chunks(text, limit=5900):
+            marker = '<div class="stock-monitor-mobile-item"'
+            parts = text.split(marker)
+            cards = ([parts[0]] if parts[0] else []) + [marker + x for x in parts[1:]]
+            chunks, current = [], ""
+            for card in cards:
+                if current and len((current + "\n" + card).encode("utf-8")) > limit:
+                    chunks.append(current)
+                    current = ""
+                if len(card.encode("utf-8")) > limit:
+                    raise ValueError("Mobile ticker card exceeds Home Assistant sensor limit")
+                current = current + ("\n" if current else "") + card
+            if current:
+                chunks.append(current)
+            if len(chunks) > 6:
+                raise ValueError("Mobile view needs more than six chunks")
+            return chunks
+
+        def mobile_payloads(prefix, label, full, filtered):
+            full_parts, filtered_parts = mobile_chunks(full), mobile_chunks(filtered)
+            result = {}
+            for i in range(6):
+                entity = prefix if i == 0 else f"{prefix}_part_{i+1}"
+                result[entity] = (f"{label} {i+1}", {
+                    "markdown": full_parts[i] if i < len(full_parts) else "",
+                    "markdown_filtered": filtered_parts[i] if i < len(filtered_parts) else "",
+                })
+            return result
+
+        payloads = {
             "sensor.stock_monitor_depot": ("StockMonitor Depot", attrs(d_all, d_sig)),
             "sensor.stock_monitor_watchlist": ("StockMonitor Watchlist", attrs(w_all, w_sig)),
-            "sensor.stock_monitor_depot_mobile": ("StockMonitor Depot Mobil", attrs(md_all, md_sig)),
-            "sensor.stock_monitor_watchlist_mobile": ("StockMonitor Watchlist Mobil", attrs(mw_all, mw_sig)),
         }
+        payloads.update(mobile_payloads("sensor.stock_monitor_depot_mobile", "StockMonitor Depot Mobil", md_all, md_sig))
+        payloads.update(mobile_payloads("sensor.stock_monitor_watchlist_mobile", "StockMonitor Watchlist Mobil", mw_all, mw_sig))
+        return payloads
 
     def _publish_table_sensors(self, evaluated_items: dict, updated: str | None = None) -> dict:
         payloads = self._table_sensor_payloads(evaluated_items)

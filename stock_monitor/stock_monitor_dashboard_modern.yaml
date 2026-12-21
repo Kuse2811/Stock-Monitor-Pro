@@ -308,7 +308,7 @@ views:
             - entity: input_boolean.stock_depot_only_actionable
               name: Nur Positionen mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_depot_mobile'', ''markdown_filtered'' if is_state(''input_boolean.stock_depot_only_actionable'', ''on'') else ''markdown'') or ''*Keine Depotpositionen.*'' }}'
+            content: '{% set key = ''markdown_filtered'' if is_state(''input_boolean.stock_depot_only_actionable'', ''on'') else ''markdown'' %} {% set ns = namespace(text='''') %} {% for i in range(1, 7) %} {% set entity = ''sensor.stock_monitor_depot_mobile'' ~ (''_part_'' ~ i if i > 1 else '''') %} {% set ns.text = ns.text ~ (state_attr(entity, key) or '''') %} {% endfor %} {{ ns.text or ''*Keine Depotpositionen.*'' }}'
         - type: vertical-stack
           cards:
           - type: heading
@@ -320,8 +320,7 @@ views:
             - entity: input_boolean.stock_only_actionable
               name: Nur Watchlist-Titel mit Signal
           - type: markdown
-            content: '{{ state_attr(''sensor.stock_monitor_watchlist_mobile'', ''markdown_filtered'' if is_state(''input_boolean.stock_only_actionable'', ''on'') else ''markdown'') or ''*Keine Watchlist-Einträge.*''
-              }}'
+            content: '{% set key = ''markdown_filtered'' if is_state(''input_boolean.stock_only_actionable'', ''on'') else ''markdown'' %} {% set ns = namespace(text='''') %} {% for i in range(1, 7) %} {% set entity = ''sensor.stock_monitor_watchlist_mobile'' ~ (''_part_'' ~ i if i > 1 else '''') %} {% set ns.text = ns.text ~ (state_attr(entity, key) or '''') %} {% endfor %} {{ ns.text or ''*Keine Watchlist-Einträge.*'' }}'
         - type: vertical-stack
           cards:
           - type: heading
