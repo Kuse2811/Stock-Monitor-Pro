@@ -513,7 +513,7 @@ class LicenseClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=160) as resp:
+                with urllib.request.urlopen(req, timeout=340) as resp:
                     raw = resp.read().decode("utf-8")
                 data = json.loads(raw)
                 if not isinstance(data, dict):
