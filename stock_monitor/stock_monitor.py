@@ -4592,6 +4592,7 @@ class StockMonitor(hass.Hass):
 
     def _execute_opportunity_scanner(self):
         try:
+            self.log("[PERF] Scanner gestartet", level="DEBUG")
             usd_to_eur = self.get_usd_to_eur()
             sp500_30d = self.last_sp500_30d_pct if self.last_sp500_30d_pct is not None else self.get_sp500_30d_return()
             portfolio_and_wl = {k.upper() for k in self.watchlist.keys()}
@@ -6300,6 +6301,7 @@ class StockMonitor(hass.Hass):
         return self._normalize_briefing_markdown(data.get("markdown") or "")
 
     def send_morning_briefing(self, event_name=None, data=None, kwargs=None):
+        self.log("[PERF] Tagesbriefing gestartet", level="DEBUG")
         if not self.last_evaluated_items:
             self._run_market_check_blocking()
 
@@ -7135,7 +7137,7 @@ class StockMonitor(hass.Hass):
         # Ein erneuter Klick auf dieselbe Aktie aktualisiert die Detailansicht,
         # schließt sie aber nicht. Schließen ist nur noch explizit über CLOSE möglich.
         if ticker == self.selected_info_ticker and not force_gemini:
-            self._refresh_analysis_only()
+            self._queue_fast_analysis_refresh(ticker)
             return
 
         scanner_tickers = {
@@ -7145,14 +7147,52 @@ class StockMonitor(hass.Hass):
         if ticker in self.watchlist or ticker in self.scanner_evaluated_items or ticker in scanner_tickers:
             self.selected_info_ticker = ticker
             item = self.last_evaluated_items.get(ticker) or self.scanner_evaluated_items.get(ticker)
+            # Die neue Auswahl sofort publizieren, noch vor potentiell langsamen Datenabrufen.
+            self._show_analysis_loading(ticker)
             if item is None and ticker in scanner_tickers:
-                item = self._build_on_demand_scanner_item(ticker)
+                def prepare_scanner():
+                    started = time.monotonic()
+                    try:
+                        prepared = self._build_on_demand_scanner_item(ticker)
+                        if ticker != self.selected_info_ticker:
+                            return
+                        if prepared:
+                            self._prefill_add_stock_form(ticker, prepared.get("name", ticker), (prepared.get("vol_profile") or {}).get("role"))
+                            self._request_gemini_async(ticker, prepared, force=force_gemini)
+                        self._refresh_analysis_only()
+                    finally:
+                        self.log(f"[PERF] Scanner-Detail {ticker}: {time.monotonic()-started:.2f}s", level="DEBUG")
+                threading.Thread(target=prepare_scanner, daemon=True).start()
+                return
             if item:
                 self._prefill_add_stock_form(ticker, item.get("name", ticker), (item.get("vol_profile") or {}).get("role"))
                 self._request_gemini_async(ticker, item, force=force_gemini)
-        self._refresh_analysis_only()
-        if item:
-            threading.Thread(target=lambda: self._get_feed_news_7d(ticker), daemon=True).start()
+            self._queue_fast_analysis_refresh(ticker)
+            if item:
+                threading.Thread(target=lambda: self._get_feed_news_7d(ticker), daemon=True).start()
+
+    def _show_analysis_loading(self, ticker):
+        self.selected_chart_url = ""
+        self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"),
+                       attributes={"selected_info_md": f"**{ticker}**\n\n*Investmentanalyse wird geladen …*",
+                                   "selected_chart_url": "", "friendly_name": "StockMonitor Detailanalyse"})
+
+    def _queue_fast_analysis_refresh(self, ticker):
+        self._show_analysis_loading(ticker)
+        def work():
+            started = time.monotonic()
+            try:
+                if ticker == self.selected_info_ticker:
+                    self._refresh_analysis_only()
+            except Exception as exc:
+                self.log(f"Analyse {ticker} fehlgeschlagen: {exc}", level="WARNING")
+                if ticker == self.selected_info_ticker:
+                    self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"),
+                                   attributes={"selected_info_md": f"**{ticker}**\n\n*Analyse konnte nicht geladen werden.*",
+                                               "selected_chart_url": ""})
+            finally:
+                self.log(f"[PERF] Detailanalyse {ticker}: {time.monotonic()-started:.2f}s", level="DEBUG")
+        threading.Thread(target=work, daemon=True).start()
 
     def _refresh_analysis_only(self):
         """Analyse-Text sofort publizieren; Diagramm erst im Hintergrund rendern."""
@@ -7182,6 +7222,9 @@ class StockMonitor(hass.Hass):
         # zweiten System bleiben unberührt; kein neuer KI-Aufruf nötig.
         # Nie einen funktionierenden Chart beim Neuzeichnen der KI-Antwort
         # durch "" ersetzen: erst NACH erfolgreichem Rendern URL austauschen.
+        # Ein inzwischen ausgewaehlter anderer Titel darf nicht ueberschrieben werden.
+        if ticker != self.selected_info_ticker:
+            return
         old_url = self._visible_chart_url(ticker)
         self._last_analysis_md = guide
         self.set_state("sensor.stock_monitor_analysis", state=datetime.now().isoformat(timespec="seconds"), attributes={"selected_info_md": self._bounded_ha_text(guide), "selected_chart_url": old_url, "friendly_name": "StockMonitor Detailanalyse"})
