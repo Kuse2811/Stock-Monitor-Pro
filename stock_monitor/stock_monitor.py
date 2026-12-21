@@ -5103,8 +5103,8 @@ class StockMonitor(hass.Hass):
             }
             self._atomic_write_json(self.scanner_pool_file, self.scanner_pool)
 
-            core_top = [x for x in rankings_by_mode["Core"] if x.get("holding_status") == "NEU"][:3]
-            swing_top = [x for x in rankings_by_mode["Swing"] if x.get("holding_status") == "NEU"][:3]
+            core_top = self._scanner_new_candidates(rankings_by_mode["Core"])[:3]
+            swing_top = self._scanner_new_candidates(rankings_by_mode["Swing"])[:3]
             promotions_all = sorted(
                 [
                     dict(x, promotion_reason="Neuzugang mit starkem Strategie-Fit")
@@ -5202,6 +5202,14 @@ class StockMonitor(hass.Hass):
             + (f" · **KI:** {p.get('reason')}" if p.get("tier") == "gemini" and p.get("reason") else "")
         )
 
+    def _scanner_new_candidates(self, ranking):
+        """Only genuinely untracked opportunities, not the general top-ranked stocks."""
+        tracked = {str(t).upper() for t in self.watchlist}
+        return [p for p in ranking if isinstance(p, dict)
+                and str(p.get("ticker") or p.get("symbol") or "").upper() not in tracked
+                and str(p.get("holding_status") or "").upper() == "NEU"
+                and not p.get("in_watchlist")]
+
     def build_scanner_markdown(self) -> tuple[str, str, str]:
         upd = self.scanner_results.get("updated", "")
         q_mode = self.scanner_results.get("quote_mode", "Letzter Schlusskurs")
@@ -5226,7 +5234,7 @@ class StockMonitor(hass.Hass):
             f"*Stand: {upd} Uhr · Datenbasis: **{q_mode}** · Titel antippen für Detailanalyse*\n",
             "### 🏛️ Core – Neue Chancen",
         ]
-        core_new = [x for x in core_list if (x.get("holding_status") or ("WATCHLIST" if x.get("in_watchlist") else "NEU")) == "NEU"]
+        core_new = self._scanner_new_candidates(core_list)
         for i, p in enumerate(core_new[:3], 1):
             header_lines.append(self._format_scanner_line(i, p, show_status_badge=False))
         header_lines.append("")
@@ -5234,7 +5242,7 @@ class StockMonitor(hass.Hass):
 
         header_lines.append("")
         header_lines.append("### ⚡ Swing – Neue Chancen")
-        swing_new = [x for x in swing_list if (x.get("holding_status") or ("WATCHLIST" if x.get("in_watchlist") else "NEU")) == "NEU"]
+        swing_new = self._scanner_new_candidates(swing_list)
         for i, p in enumerate(swing_new[:3], 1):
             header_lines.append(self._format_scanner_line(i, p, show_status_badge=False))
         header_lines.append("")
@@ -5783,6 +5791,32 @@ class StockMonitor(hass.Hass):
                         "source_url": str(c.get("source_url") or "").strip(),
                         "status": str(c.get("status") or "").strip(),
                     })
+        # Merge calendar events and researched catalysts describing the same event.
+        def event_family(entry):
+            text = (str(entry.get("title") or "") + " " + str(entry.get("impact") or "")).lower()
+            if any(k in text for k in ("dividend", "ausschütt", "ausschuett")):
+                return "dividend"
+            if any(k in text for k in ("earnings", "quartalszahl", "ergebnisveröffentlich")):
+                return "earnings"
+            return re.sub(r"[^a-z0-9]+", " ", str(entry.get("title") or "").lower()).strip()
+
+        merged = {}
+        for entry in items:
+            raw_date = str(entry.get("date") or "").strip()
+            # Exact calendar day only: never merge approximate month-wide events.
+            day = raw_date[:10] if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_date[:10]) else None
+            key = (day, event_family(entry)) if day else (raw_date, str(entry.get("title") or "").lower())
+            previous = merged.get(key)
+            if previous is None:
+                merged[key] = entry
+                continue
+            def quality(x):
+                return (bool(x.get("source_url")),
+                        str(x.get("status") or "").lower() in ("confirmed", "bestätigt", "bestaetigt"),
+                        len(str(x.get("impact") or "")) + len(str(x.get("title") or "")))
+            if quality(entry) > quality(previous):
+                merged[key] = entry
+        items = list(merged.values())
         items.sort(key=lambda x: self._event_sort_key(x.get("date")))
         return items
 
