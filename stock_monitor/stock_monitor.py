@@ -9911,7 +9911,10 @@ class StockMonitor(hass.Hass):
                 verdict, _, _ = self._ai_cache_values(ticker, disk_cache)
                 disagree=self._ai_rule_conflict(verdict, item.get("signal"))
                 age=self._ai_age_suffix(ticker, disk_cache)
-                ai_cell=f" {self._format_ai_verdict(verdict, holding=holding)}{' ↔️' if disagree else ''}{age} |"
+                if holding and (item.get("signal") or {}).get("micro_position"):
+                    ai_cell=" 🧹 Kleinstposition |"
+                else:
+                    ai_cell=f" {self._format_ai_verdict(verdict, holding=holding)}{' ↔️' if disagree else ''}{age} |"
             row=f"| {title} | {price_cell} | {pos} | {score} | {sig_label} |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         empty_d = "Keine Positionen mit Signal." if filtered else "Aktuell keine Depot-Positionen."
@@ -9979,7 +9982,10 @@ class StockMonitor(hass.Hass):
             detail_lines=[line2,line3,line4]
             if show_ai and not is_etf:
                 verdict, _, _=self._ai_cache_values(ticker, disk_cache)
-                detail_lines.append(f"KI: {self._format_ai_verdict(verdict, holding=holding)}{self._ai_age_suffix(ticker, disk_cache)}")
+                if holding and (it.get("signal") or {}).get("micro_position"):
+                    detail_lines.append("KI: 🧹 Kleinstposition")
+                else:
+                    detail_lines.append(f"KI: {self._format_ai_verdict(verdict, holding=holding)}{self._ai_age_suffix(ticker, disk_cache)}")
             mobile_style = "font-size:0.80rem;line-height:1.22;margin:0 0 6px 0"
             line_style = "display:block;margin:0 0 2px 0"
             action_html=(
