@@ -5622,7 +5622,9 @@ class StockMonitor(hass.Hass):
                 "AKTIEN:\n" + "\n".join(roster) + "\n\n"
                 "Bevorzuge die aktuellsten offiziellen Unternehmensmeldungen und pruefe, ob Ereignisse bereits abgeschlossen sind. "
                 "Nur zukuenftige Ereignisse aufnehmen, kein erfundenes Datum. "
-                "Jeder Termin braucht eine Quellen-URL (source_url) und einen Status bestaetigt/erwartet. "
+                "Schreibe date, title, impact und status immer auf Deutsch (Eigennamen unveraendert). "
+                "Jeder Termin braucht eine echte Quellen-URL (source_url) aus den Suchtreffern und einen Status bestaetigt/erwartet. "
+                "Beruecksichtige besonders Fristen und erwartete Bekanntgaben bei laufenden Uebernahmen. "
                 f"Frage: {roster[0]} upcoming events catalysts earnings contracts regulatory decisions between {today_str} and {max_cat_str} latest company investor relations\n\n"
                 "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
                 '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss", "source_url": "https://Quelle", "status": "bestaetigt oder erwartet"}]}}}'
@@ -5730,6 +5732,8 @@ class StockMonitor(hass.Hass):
                         "date": d_raw,
                         "title": t_str,
                         "impact": str(c.get("impact") or "").strip(),
+                        "source_url": str(c.get("source_url") or "").strip(),
+                        "status": str(c.get("status") or "").strip(),
                     })
         items.sort(key=lambda x: self._event_sort_key(x.get("date")))
         return items
@@ -7853,7 +7857,11 @@ class StockMonitor(hass.Hass):
         cats = self._get_active_catalysts_for_ticker(ticker, days_to_earnings)
         for c in cats[:6]:
             impact = str(c.get("impact") or "").strip()
-            lines.append(f"- {self._fmt_event_date(c.get('date')) or 'Termin offen'}: {c.get('title')}" + (f" — {impact}" if impact else ""))
+            url = str(c.get("source_url") or "").strip()
+            source = f" ([Quelle]({url.replace(')', '%29')}))" if url.startswith("https://") else ""
+            status = str(c.get("status") or "").strip().lower()
+            status_label = " · Erwartet" if status.startswith("erwart") else (" · Bestätigt" if status.startswith("best") else "")
+            lines.append(f"- {self._fmt_event_date(c.get('date')) or 'Termin offen'}{status_label}: {c.get('title')}" + (f" — {impact}" if impact else "") + source)
         if not cats:
             lines.append("- Keine relevanten Termine erfasst.")
 
