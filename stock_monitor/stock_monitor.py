@@ -1654,13 +1654,22 @@ class StockMonitor(hass.Hass):
         q_dated = re.sub(r"\bheute\b", f"heute ({today_s})", question, flags=re.I)
         q_dated = re.sub(r"\bgestern\b", f"gestern ({yesterday_s})", q_dated, flags=re.I)
 
+        search_question = bool(re.search(
+            r"(?i)\b(heute|aktuell|neueste|nachrichten|news|termin|wann|auftrag|ausschreibung|vergabe|government|partnerschaft|ereignis|recherchier|suche)\b",
+            question,
+        ))
+        search_instruction = (
+            "Nutze Google-Suche fuer aktuelle Ereignisse und nenne Datum und Quelle. "
+            if search_question else
+            "Nutze die uebergebenen Portfolio-, Kurs- und Nachrichtendaten; keine eigenstaendige Websuche erforderlich. "
+        )
         prompt = (
             "Du bist der Portfoliomanager-Assistent im StockMonitor-Dashboard. "
             "Starte ohne Begrüßung und ohne Meta-Kommentar zum Datum. Antworte sachlich, direkt und in klaren Bulletpoints auf Deutsch. "
             f"Heute ist {weekdays[now_dt.weekday()]}, der {today_s}; gestern war {weekdays[yesterday_dt.weekday()]}, der {yesterday_s}. "
             "Verwende in der Antwort immer diese echten Kalenderdaten statt 'heute'/'gestern'. "
-            "PFLICHT: Führe vor der Antwort immer eine Google-Suche zu den genannten Titeln bzw. zum Thema der Frage durch "
-            "(aktuelle Meldungen, Kursauslöser, Zahlen, Analysten) und kombiniere die Treffer mit den übergebenen Depot-, Watchlist- und Kursdaten. "
+            + search_instruction
+            + "Kombiniere die vorhandenen Daten mit belegten Informationen. "
             "Nenne bei Meldungen Datum und Quelle.\n\n"
             "Verbindliche Regeln:\n"
             "1. Schreibe Firmennamen und Ticker (z. B. NVIDIA / NVDA) niemals getrennt oder aufgeteilt.\n"
@@ -1678,8 +1687,13 @@ class StockMonitor(hass.Hass):
         )
 
         txt, used_model, is_fallback = self._call_gemini_api(
-            prompt, json_mode=False, use_thinking=False, enable_search=True
+            prompt, json_mode=False, use_thinking=False, enable_search=search_question
         )
+        if not txt and search_question:
+            txt, used_model, is_fallback = self._call_gemini_api(
+                prompt + "\nWebsuche nicht verfuegbar. Nutze ausschliesslich uebergebene Daten; kennzeichne nicht verifizierte Termine.",
+                json_mode=False, use_thinking=False, enable_search=False,
+            )
         if not txt:
             return f"⚠️ *Keine Antwort von Gemini erhalten ({used_model}).*"
         meta = self._last_gemini_meta()
@@ -1687,7 +1701,7 @@ class StockMonitor(hass.Hass):
             self.log("KI-Frage: Antwort abgeschnitten erkannt – Neuversuch mit kürzerer Vorgabe.", level="INFO")
             retry_txt, retry_model, retry_fb = self._call_gemini_api(
                 prompt + "\nWICHTIG: Die vorige Antwort wurde abgeschnitten. Antworte in höchstens 200 Wörtern und beende jeden Punkt vollständig.",
-                json_mode=False, use_thinking=False, enable_search=True,
+                json_mode=False, use_thinking=False, enable_search=search_question,
             )
             if retry_txt:
                 txt, used_model, is_fallback = retry_txt, retry_model, retry_fb
@@ -2343,7 +2357,7 @@ class StockMonitor(hass.Hass):
                       "nie Teilverkauf. Zahlen nur aus den Daten oder belegter Suche. "
                       f"{self._style_ai_instruction()} "
                       f"Daten: {json.dumps(payload_summary, ensure_ascii=False)}")
-        raw_txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+        raw_txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
         if not raw_txt:
             return f"⚠️ *Gemini-Analyse aktuell nicht erreichbar ({used_model}) – bitte kurz auf **Neu bewerten** klicken.*", ""
 
@@ -5582,7 +5596,7 @@ class StockMonitor(hass.Hass):
                 "Antworte AUSSCHLIESSLICH als valides JSON-Objekt:\n"
                 '{"tickers": {"TICKER": {"catalysts": [{"date": "YYYY-MM-DD oder ca. Zeitraum (30T)", "title": "Prägnanter Termin/Katalysator", "impact": "Kurzer Einfluss"}]}}}'
             )
-            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
             parsed = self._extract_json_object(raw_txt) if raw_txt else None
             tickers_obj = parsed.get("tickers") if isinstance(parsed, dict) else None
             if not isinstance(tickers_obj, dict):
@@ -5885,7 +5899,7 @@ class StockMonitor(hass.Hass):
         )
 
         try:
-            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
             data = self._extract_json_object(raw_txt) if raw_txt else None
             if not data:
                 return "*KI-Zweitmeinung aktuell nicht verfügbar (API-Zeitüberschreitung).*"
