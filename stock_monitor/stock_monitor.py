@@ -1654,14 +1654,27 @@ class StockMonitor(hass.Hass):
         q_dated = re.sub(r"\bheute\b", f"heute ({today_s})", question, flags=re.I)
         q_dated = re.sub(r"\bgestern\b", f"gestern ({yesterday_s})", q_dated, flags=re.I)
 
-        search_question = bool(re.search(
-            r"(?i)\b(heute|aktuell|neueste|nachrichten|news|termin|wann|auftrag|ausschreibung|vergabe|government|partnerschaft|ereignis|recherchier|suche)\b",
-            question,
+        # Broad, sector-independent research detection: explicit research always wins.
+        # Only clearly internal portfolio questions skip grounding.
+        q_norm = str(question or "").casefold()
+        explicit_research = bool(re.search(
+            r"recherch|such|finde|prüf|pruef|quelle|beleg|online|internet|web|aktuell|heut|gestern|morgen|neu|kommend|zukünftig|zukuenftig|"
+            r"termin|datum|wann|nachricht|news|ereign|katalysator|auftrag|vergabe|ausschreib|partnerschaft|vertrag|"
+            r"entscheidung|zulassung|genehmigung|studie|produkt|launch|release|konferenz|earnings|quartal|"
+            r"dividende|ex.tag|fusion|übernahme|uebernahme|gesetz|regulier|politik|wettbewerb|prognose|ausblick|"
+            r"trend|entwicklung|markt|branche|wirtschaft|inflation|zins|fed|ezb|fda|government|"
+            r"government|contract|tender|procurement|partnership|milestone|event|deadline",
+            q_norm,
         ))
+        internal_only = bool(re.search(
+            r"\b(mein depot|mein portfolio|mein buy.in|meine position|meine stück|meine stueck|"
+            r"meine watchlist|meine steuern|mein gewinn|mein verlust)\b", q_norm,
+        ))
+        search_question = explicit_research or not internal_only
         search_instruction = (
-            "Nutze Google-Suche fuer aktuelle Ereignisse und nenne Datum und Quelle. "
+            "Recherchiere aktuelle Quellen mit Google-Suche, nenne Datum und Quelle und erfinde keine Termine. "
             if search_question else
-            "Nutze die uebergebenen Portfolio-, Kurs- und Nachrichtendaten; keine eigenstaendige Websuche erforderlich. "
+            "Nutze die uebergebenen Portfolio-, Kurs- und Nachrichtendaten ohne zusaetzliche Websuche. "
         )
         prompt = (
             "Du bist der Portfoliomanager-Assistent im StockMonitor-Dashboard. "
@@ -1669,7 +1682,7 @@ class StockMonitor(hass.Hass):
             f"Heute ist {weekdays[now_dt.weekday()]}, der {today_s}; gestern war {weekdays[yesterday_dt.weekday()]}, der {yesterday_s}. "
             "Verwende in der Antwort immer diese echten Kalenderdaten statt 'heute'/'gestern'. "
             + search_instruction
-            + "Kombiniere die vorhandenen Daten mit belegten Informationen. "
+            + "Kombiniere die Treffer mit den uebergebenen Depot-, Watchlist- und Kursdaten. "
             "Nenne bei Meldungen Datum und Quelle.\n\n"
             "Verbindliche Regeln:\n"
             "1. Schreibe Firmennamen und Ticker (z. B. NVIDIA / NVDA) niemals getrennt oder aufgeteilt.\n"
@@ -1689,9 +1702,12 @@ class StockMonitor(hass.Hass):
         txt, used_model, is_fallback = self._call_gemini_api(
             prompt, json_mode=False, use_thinking=False, enable_search=search_question
         )
+        search_unavailable = False
         if not txt and search_question:
+            search_unavailable = True
             txt, used_model, is_fallback = self._call_gemini_api(
-                prompt + "\nWebsuche nicht verfuegbar. Nutze ausschliesslich uebergebene Daten; kennzeichne nicht verifizierte Termine.",
+                prompt + "\nDie Webrecherche ist derzeit nicht verfuegbar. Verwende nur vorhandene Daten. "
+                         "Nenne keine unbestaetigten Termine als Fakten und behaupte nicht, dass keine Ereignisse existieren.",
                 json_mode=False, use_thinking=False, enable_search=False,
             )
         if not txt:
@@ -1701,7 +1717,7 @@ class StockMonitor(hass.Hass):
             self.log("KI-Frage: Antwort abgeschnitten erkannt – Neuversuch mit kürzerer Vorgabe.", level="INFO")
             retry_txt, retry_model, retry_fb = self._call_gemini_api(
                 prompt + "\nWICHTIG: Die vorige Antwort wurde abgeschnitten. Antworte in höchstens 200 Wörtern und beende jeden Punkt vollständig.",
-                json_mode=False, use_thinking=False, enable_search=search_question,
+                json_mode=False, use_thinking=False, enable_search=(search_question and not search_unavailable),
             )
             if retry_txt:
                 txt, used_model, is_fallback = retry_txt, retry_model, retry_fb
@@ -1712,8 +1728,13 @@ class StockMonitor(hass.Hass):
         ts_str = datetime.now().strftime("%H:%M")
         fb_tag = " · Fallback ohne Web-Suche" if is_fallback else ""
         search_tag = " · Web-Suche genutzt" if meta.get("grounded") else ""
+        research_note = (
+            "\n\n⚠️ **Aktuelle Webrecherche nicht verfügbar oder nicht nachgewiesen.** "
+            "Die Antwort basiert auf vorhandenen Daten. Es wurde nicht bestätigt, dass keine weiteren Ereignisse existieren."
+            if search_question and (search_unavailable or not meta.get("grounded")) else ""
+        )
         return (
-            f"{txt}{truncated_note}\n\n"
+            f"{txt}{truncated_note}{research_note}\n\n"
             f"<small>✨ *{used_model}{fb_tag}{search_tag} · {ts_str} Uhr*</small>"
         )
 
