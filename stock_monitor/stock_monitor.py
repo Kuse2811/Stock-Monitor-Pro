@@ -1712,6 +1712,12 @@ class StockMonitor(hass.Hass):
             )
         if not txt:
             return f"⚠️ *Keine Antwort von Gemini erhalten ({used_model}).*"
+        if search_unavailable:
+            # Prevent unverified old information being labeled as confirmed.
+            txt = re.sub(r"(?i)\bBESTÄTIGTE(?:\s+|[-_])(?:MEILENSTEINE|TERMINE|EREIGNISSE)\b",
+                         "BISHER BEKANNTE INFORMATIONEN (NICHT AKTUELL VERIFIZIERT)", txt)
+            txt = re.sub(r"(?i)\bERWARTETE ZEITRÄUME\b",
+                         "MÖGLICHE ZEITRÄUME (UNBESTÄTIGT)", txt)
         meta = self._last_gemini_meta()
         if self._looks_truncated(txt, meta.get("finish_reason")):
             self.log("KI-Frage: Antwort abgeschnitten erkannt – Neuversuch mit kürzerer Vorgabe.", level="INFO")
