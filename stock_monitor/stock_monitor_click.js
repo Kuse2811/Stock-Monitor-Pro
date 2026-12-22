@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.5.9-scrollfix2";
+  const STOCK_MONITOR_UI_VERSION = "0.6.0-keepopen";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -232,6 +232,38 @@
     [120, 450, 900, 1600].forEach((delay) => {
       setTimeout(() => scrollToInvestmentAnalysis(), delay);
     });
+  }
+
+  // Alle <details> in Dokument und Shadow-DOMs (HA-Markdown) finden.
+  function allDetails() {
+    const out = [], roots = [document], seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      for (const el of root.querySelectorAll('details')) out.push(el);
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    return out;
+  }
+
+  // Beim „+“ im Scanner bleiben geöffnete Ranglisten und Scrollposition
+  // erhalten, auch wenn Home Assistant die Markdown-Karte neu rendert.
+  function keepScannerListsOpen() {
+    const labels = allDetails()
+      .filter(d => d.open)
+      .map(d => String(d.querySelector?.('summary')?.textContent || '').trim())
+      .filter(t => t.includes('Rangliste'));
+    if (!labels.length) return;
+    const y = window.scrollY;
+    const restore = () => {
+      for (const d of allDetails()) {
+        const t = String(d.querySelector?.('summary')?.textContent || '').trim();
+        if (labels.includes(t) && !d.open) d.open = true;
+      }
+      if (Math.abs(window.scrollY - y) > 40) window.scrollTo({ top: y });
+    };
+    [150, 400, 800, 1500, 2500, 4000, 6000].forEach(ms => setTimeout(restore, ms));
   }
 
   function closeScannerList(key, ev) {
@@ -473,6 +505,7 @@
 
     if (key.startsWith("add-")) {
       const ticker = extractTicker(key, "add-");
+      keepScannerListsOpen();
       hass.callService("script", "stock_scanner_watchlist_add", { ticker });
       clearHashIfMatches(key);
       return true;
