@@ -7258,9 +7258,11 @@ class StockMonitor(hass.Hass):
         if not alert_only:
             self.gemini_cache.pop(ticker, None)
             self.gemini_verdict_cache.pop(ticker, None)
+        _ui_save_started = time.monotonic()
         self.save_watchlist()
         self.save_state()
         self.save_ui_prefs_cache()
+        self.log(f"[PERF] UI Speichern {ticker}: Dateien {time.monotonic()-_ui_save_started:.2f}s", level="INFO")
         strat_log = new_entry.get("strategy", "auto")
         alarm_log = self._price_alert_text(ticker, new_entry, None) or "kein Preisalarm"
         self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log} | {alarm_log}")
@@ -7329,8 +7331,10 @@ class StockMonitor(hass.Hass):
         self.gemini_verdict_cache.pop(ticker, None)
         with self._state_guard:
             self.last_evaluated_items.pop(ticker, None)
+        _ui_delete_started = time.monotonic()
         self.save_watchlist()
         self.save_state()
+        self.log(f"[PERF] UI Löschen {ticker}: Dateien {time.monotonic()-_ui_delete_started:.2f}s", level="INFO")
 
         self.log(f"Aktie gelöscht: {removed_name} ({ticker})")
         # Tabellen sofort ohne den Titel zeigen; Neubewertung folgt im Hintergrund.
@@ -10558,16 +10562,47 @@ class StockMonitor(hass.Hass):
                    for t in list((getattr(self, "_pending_eval", None) or {}).keys()))
 
     def _publish_fast_after_change(self, reason: str = "") -> None:
-        """Nur Depot/Watchlist, Scanner-Listen und Briefing-➕ aktualisieren.
+        """Sichtbare Tabellen zuerst; Scanner/Briefing später aktualisieren.
 
-        Keine Kursabrufe, kein Backtest, keine FIFO- oder Analyseberechnung –
-        Ziel ist eine sichtbare Rückmeldung in unter einer Sekunde.
+        Die frühere Schnellanzeige aktualisierte synchron über 20 Sensoren
+        und baute dabei Scanner/Briefing neu. Das verzögerte auch reine
+        Preisalarm-Änderungen und Löschungen.
         """
         started = time.monotonic()
         try:
-            self._publish_table_sensors(self.last_evaluated_items)
+            payloads = self._table_sensor_payloads(self.last_evaluated_items)
+            built = time.monotonic()
+            updated = datetime.now().astimezone().isoformat(timespec="seconds")
+            # Watchlist hat Vorrang. Erst Desktop, dann die sechs Mobilteile.
+            # Die übrigen Sensoren dürfen die Anzeige nicht blockieren.
+            priority = ["sensor.stock_monitor_watchlist"] + [
+                "sensor.stock_monitor_watchlist_mobile" + (f"_part_{i}" if i > 1 else "")
+                for i in range(1, 7)
+            ]
+            for entity in priority:
+                if entity in payloads:
+                    friendly, attrs = payloads[entity]
+                    self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
+            visible = time.monotonic()
+            self.log(f"[PERF] UI {reason}: Tabellenbau {built-started:.2f}s, "
+                     f"Watchlist-Sensoren {visible-built:.2f}s, sichtbar gesendet nach {visible-started:.2f}s", level="INFO")
+            # Depot und Scanner im nächsten AppDaemon-Tick, damit die
+            # Watchlist nicht hinter anderen Karten warten muss.
+            self.run_in(self._publish_change_followup, 1, reason=reason)
+        except Exception as e:
+            self.log(f"Schnellanzeige ({reason}) fehlgeschlagen: {e}", level="WARNING")
+
+    def _publish_change_followup(self, kwargs=None) -> None:
+        reason = str((kwargs or {}).get("reason") or "")
+        started = time.monotonic()
+        try:
+            payloads = self._table_sensor_payloads(self.last_evaluated_items)
+            updated = datetime.now().astimezone().isoformat(timespec="seconds")
+            for entity, (friendly, attrs) in payloads.items():
+                if entity == "sensor.stock_monitor_watchlist" or entity.startswith("sensor.stock_monitor_watchlist_mobile"):
+                    continue
+                self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
             scanner_md, core_md, swing_md = self.build_scanner_markdown()
-            upd = datetime.now().astimezone().isoformat(timespec="seconds")
             for sensor_id, friendly, content in (
                 ("sensor.stock_monitor_scanner", "StockMonitor Chancen-Scanner", scanner_md),
                 ("sensor.stock_monitor_scanner_core", "StockMonitor Core-Rangliste", core_md),
@@ -10575,15 +10610,15 @@ class StockMonitor(hass.Hass):
                 ("sensor.stock_monitor_briefing", "StockMonitor Tagesbriefing", self._strip_added_plus(self.last_morning_briefing_md)),
                 ("sensor.stock_monitor_briefing_compact", "StockMonitor Heute zu tun", self._strip_added_plus(self.last_briefing_compact_md)),
             ):
-                self._set_state_if_changed(sensor_id, upd, {"friendly_name": friendly, "markdown": self._bounded_ha_text(content)})
+                self._set_state_if_changed(sensor_id, updated, {"friendly_name": friendly, "markdown": self._bounded_ha_text(content)})
             attrs = dict(getattr(self, "_last_summary_attrs", None) or {})
             if attrs:
                 attrs["count"] = len(self.watchlist)
                 self._set_state_if_changed("sensor.stock_watchlist_summary", len(self.watchlist), attrs, compare_state=True)
         except Exception as e:
-            self.log(f"Schnellanzeige ({reason}) fehlgeschlagen: {e}", level="WARNING")
-            return
-        self.log(f"[PERF] Schnellanzeige {reason}: {time.monotonic() - started:.2f}s", level="DEBUG")
+            self.log(f"UI-Nachlauf ({reason}) fehlgeschlagen: {e}", level="WARNING")
+        finally:
+            self.log(f"[PERF] UI-Nachlauf {reason}: {time.monotonic()-started:.2f}s", level="INFO")
 
     def _publish_table_sensors(self, evaluated_items: dict, updated: str | None = None) -> dict:
         payloads = self._table_sensor_payloads(evaluated_items)
