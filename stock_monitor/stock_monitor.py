@@ -10272,7 +10272,10 @@ class StockMonitor(hass.Hass):
 
     def build_tables_markdown(self, evaluated_items: dict, filtered: bool = False) -> tuple[str, str]:
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
+                      else self._load_gemini_disk_cache()) if show_ai else {}
+        if disk_cache is None:
+            disk_cache = self._load_gemini_disk_cache()
         cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         cols_w = "| Titel | Kurs / heute | Kaufplan | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
@@ -10348,7 +10351,10 @@ class StockMonitor(hass.Hass):
     def build_mobile_markdown(self, evaluated_items: dict, filtered: bool = False) -> tuple[str, str]:
         depot, watch = [], []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
+                      else self._load_gemini_disk_cache()) if show_ai else {}
+        if disk_cache is None:
+            disk_cache = self._load_gemini_disk_cache()
         depot_value = sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x)
         for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             it=evaluated_items.get(ticker)
@@ -10459,10 +10465,32 @@ class StockMonitor(hass.Hass):
         Der Filter-Schalter wählt im Dashboard nur das Attribut aus; das
         Add-on baut beim Umschalten nichts neu auf.
         """
-        d_all, w_all = self.build_tables_markdown(evaluated_items, filtered=False)
-        d_sig, w_sig = self.build_tables_markdown(evaluated_items, filtered=True)
-        md_all, mw_all = self.build_mobile_markdown(evaluated_items, filtered=False)
-        md_sig, mw_sig = self.build_mobile_markdown(evaluated_items, filtered=True)
+        # Ein gemeinsamer KI-Cache statt vier separater Datei-Ladevorgänge.
+        # Teilschritte einzeln messen: nur so lässt sich die verbleibende
+        # Latenz bei 30+ Titeln zuverlässig zuordnen.
+        t0 = time.monotonic()
+        if not hasattr(self, "_table_render_local"):
+            self._table_render_local = threading.local()
+        self._table_render_local.active = True
+        try:
+            self._table_render_local.cache = (self._load_gemini_disk_cache()
+                                              if self.license_client.has_active_subscription() else {})
+            t1 = time.monotonic()
+            d_all, w_all = self.build_tables_markdown(evaluated_items, filtered=False)
+            t2 = time.monotonic()
+            d_sig, w_sig = self.build_tables_markdown(evaluated_items, filtered=True)
+            t3 = time.monotonic()
+            md_all, mw_all = self.build_mobile_markdown(evaluated_items, filtered=False)
+            t4 = time.monotonic()
+            md_sig, mw_sig = self.build_mobile_markdown(evaluated_items, filtered=True)
+            t5 = time.monotonic()
+        finally:
+            self._table_render_local.active = False
+            self._table_render_local.cache = None
+        if t5 - t0 > 1.0:
+            self.log(f"[PERF] Tabellen-Details: KI-Cache {t1-t0:.2f}s, Desktop {t2-t1:.2f}s, "
+                     f"Desktop-Filter {t3-t2:.2f}s, Mobil {t4-t3:.2f}s, "
+                     f"Mobil-Filter {t5-t4:.2f}s", level="INFO")
         def attrs(full, sig):
             full_b = self._bounded_ha_text(full, 12000)
             # Beide Attribute zusammen unter dem 16-KiB-Limit halten.
@@ -10571,6 +10599,7 @@ class StockMonitor(hass.Hass):
         started = time.monotonic()
         try:
             payloads = self._table_sensor_payloads(self.last_evaluated_items)
+            self._latest_table_payloads = payloads
             built = time.monotonic()
             updated = datetime.now().astimezone().isoformat(timespec="seconds")
             # Watchlist hat Vorrang. Erst Desktop, dann die sechs Mobilteile.
@@ -10596,7 +10625,9 @@ class StockMonitor(hass.Hass):
         reason = str((kwargs or {}).get("reason") or "")
         started = time.monotonic()
         try:
-            payloads = self._table_sensor_payloads(self.last_evaluated_items)
+            payloads = getattr(self, "_latest_table_payloads", None)
+            if payloads is None:
+                payloads = self._table_sensor_payloads(self.last_evaluated_items)
             updated = datetime.now().astimezone().isoformat(timespec="seconds")
             for entity, (friendly, attrs) in payloads.items():
                 if entity == "sensor.stock_monitor_watchlist" or entity.startswith("sensor.stock_monitor_watchlist_mobile"):
@@ -10622,6 +10653,7 @@ class StockMonitor(hass.Hass):
 
     def _publish_table_sensors(self, evaluated_items: dict, updated: str | None = None) -> dict:
         payloads = self._table_sensor_payloads(evaluated_items)
+        self._latest_table_payloads = payloads
         updated = updated or datetime.now().astimezone().isoformat(timespec="seconds")
         for entity, (friendly, attrs) in payloads.items():
             self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
@@ -10652,7 +10684,10 @@ class StockMonitor(hass.Hass):
         """Kompakte Cockpit-Liste mit echtem Handlungsbedarf, nach Dringlichkeit."""
         rows = []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
+                      else self._load_gemini_disk_cache()) if show_ai else {}
+        if disk_cache is None:
+            disk_cache = self._load_gemini_disk_cache()
         for ticker, cfg in self._get_effective_watchlist().items():
             buy_in = self._finite_number(cfg.get("buy_in"), 0.0)
             shares = self._finite_number(cfg.get("shares"), 0.0)
@@ -10685,7 +10720,10 @@ class StockMonitor(hass.Hass):
         """Cockpit: kaufbereite bzw. bestätigte Watchlist-Titel mit Limit und Stückzahl."""
         rows = []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = self._load_gemini_disk_cache() if show_ai else {}
+        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
+                      else self._load_gemini_disk_cache()) if show_ai else {}
+        if disk_cache is None:
+            disk_cache = self._load_gemini_disk_cache()
         depot_value = sum(float(x.get("pos_value") or 0) for x in evaluated_items.values() if x)
         for ticker, cfg in self._get_effective_watchlist().items():
             item = evaluated_items.get(ticker)
