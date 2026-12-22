@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.6.1-persistent-scanner";
+  const STOCK_MONITOR_UI_VERSION = "0.6.2-scanner-shadow-observer";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -247,60 +247,124 @@
     return out;
   }
 
-  // Nur explizit geoeffnete Scanner-Listen behalten ihren Zustand.
-  // Kein Timeout: der Observer reagiert auch auf HA-Updates nach 25+ Sekunden.
+  // Öffnungszustand der Scanner-Ranglisten (Core/Swing) je Browser.
+  // HA rendert Markdown in Shadow-DOMs neu; ein Observer am Dokument sieht
+  // diese Änderungen nicht. Deshalb wird jede Shadow-Root mit einer
+  // Rangliste direkt beobachtet und der Zustand SYNCHRON im Observer-Callback
+  // (Microtask, vor dem nächsten Bildaufbau) wiederhergestellt – ohne
+  // sichtbares Zu- und wieder Aufklappen.
   const scannerOpen = new Map();
+  const observedRoots = new WeakSet();
   let scannerRestoring = false;
-  let scannerObserverTimer = 0;
   function scannerKey(d) {
-    const label = String(d.querySelector?.('summary')?.textContent || '');
+    const label = String(d.querySelector?.(':scope > summary')?.textContent || d.querySelector?.('summary')?.textContent || '');
     if (label.includes('Core-Rangliste')) return 'core';
     if (label.includes('Swing-Rangliste')) return 'swing';
     return '';
   }
-  function captureScannerState() {
-    for (const d of allDetails()) {
-      const k = scannerKey(d);
-      if (k && !scannerOpen.has(k)) scannerOpen.set(k, Boolean(d.open));
-    }
-  }
-  function restoreScannerState() {
-    if (scannerRestoring) return;
+  function restoreIn(root) {
+    if (!root || !root.querySelectorAll) return false;
+    let found = false;
     scannerRestoring = true;
     try {
-      for (const d of allDetails()) {
+      for (const d of root.querySelectorAll('details')) {
         const k = scannerKey(d);
         if (!k) continue;
-        if (!scannerOpen.has(k)) scannerOpen.set(k, Boolean(d.open));
-        if (d.open !== scannerOpen.get(k)) d.open = scannerOpen.get(k);
+        found = true;
+        if (!scannerOpen.has(k)) { scannerOpen.set(k, Boolean(d.open)); continue; }
+        const want = scannerOpen.get(k);
+        if (d.open !== want) d.open = want;
       }
     } finally { scannerRestoring = false; }
+    return found;
+  }
+  function observeRoot(root) {
+    if (!root || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    new MutationObserver(() => {
+      if (scannerRestoring) return;
+      // Inhalt direkt in dieser Root ersetzt -> sofort wiederherstellen.
+      // Wurde ein Unterelement mit eigener Shadow-Root neu erzeugt, diese
+      // (noch leere) Root ebenfalls beobachten.
+      if (!restoreIn(root)) observeDescendantRoots(root);
+    }).observe(root, { childList: true, subtree: true });
+  }
+  function observeDescendantRoots(start) {
+    const roots = [start], seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      if (root !== start) { observeRoot(root); restoreIn(root); }
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+  }
+  // Alle Shadow-Roots durchsuchen, die eine Rangliste enthalten, und diese
+  // samt ihrer übergeordneten Root beobachten (falls die Karte neu entsteht).
+  function discoverScannerRoots() {
+    const roots = [document], seen = new Set();
+    let any = false;
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      if (restoreIn(root)) {
+        any = true;
+        observeRoot(root);
+        const host = root.host;
+        const parentRoot = host && host.getRootNode ? host.getRootNode() : null;
+        if (parentRoot && parentRoot !== document) observeRoot(parentRoot);
+      }
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    return any;
+  }
+  function allDetailsScanner() {
+    const out = [], roots = [document], seen = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      for (const el of root.querySelectorAll('details')) if (scannerKey(el)) out.push(el);
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    return out;
   }
   function keepScannerListsOpen() {
-    captureScannerState();
-    restoreScannerState();
+    // Vor einer Aktion den aktuellen sichtbaren Zustand festschreiben.
+    for (const d of allDetailsScanner()) {
+      const k = scannerKey(d);
+      if (k) scannerOpen.set(k, Boolean(d.open));
+    }
+    discoverScannerRoots();
   }
-  // Nur echte Benutzerinteraktion aendert den Sollzustand, nicht ein Re-Render.
+  // Nur echte Benutzerinteraktion ändert den Sollzustand, nie ein Re-Render.
+  // Das native 'toggle'-Event bubbelt nicht; der Klick auf <summary> schon.
   document.addEventListener('click', ev => {
     const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
     const summary = path.find(el => el && el.tagName === 'SUMMARY');
-    const d = summary?.closest?.('details');
-    const k = d && scannerKey(d);
-    if (k) scannerOpen.set(k, !d.open);
+    const d = summary && path[path.indexOf(summary) + 1];
+    const det = d && d.tagName === 'DETAILS' ? d : summary?.parentElement;
+    const k = det && det.tagName === 'DETAILS' && scannerKey(det);
+    if (k) {
+      scannerOpen.set(k, !det.open);
+      const root = det.getRootNode ? det.getRootNode() : null;
+      if (root) observeRoot(root);
+    }
   }, true);
-  const scannerObserver = new MutationObserver(() => {
-    if (scannerRestoring || scannerObserverTimer) return;
-    scannerObserverTimer = setTimeout(() => {
-      scannerObserverTimer = 0;
-      restoreScannerState();
-    }, 120);
+  // Neue/ausgetauschte Karten (View-Wechsel, Dashboard-Neuaufbau) finden.
+  const docObserver = new MutationObserver(() => {
+    if (docObserver._t) return;
+    docObserver._t = setTimeout(() => { docObserver._t = 0; discoverScannerRoots(); }, 250);
   });
-  scannerObserver.observe(document.documentElement, { childList: true, subtree: true });
-  // Shadow-DOM-Re-Renders koennen den Observer umgehen: seltene Absicherung.
+  docObserver.observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener('location-changed', () => setTimeout(discoverScannerRoots, 400));
+  setTimeout(discoverScannerRoots, 800);
+  // Sicherheitsnetz für tief verschachtelte Neuaufbauten.
   setInterval(() => {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
-    if ([...scannerOpen.values()].some(Boolean)) restoreScannerState();
-  }, 8000);
+    if (scannerOpen.size) discoverScannerRoots();
+  }, 3000);
 
   function closeScannerList(key, ev) {
     // Markdown steckt in HA oft in mehreren Shadow-DOMs; der angeklickte

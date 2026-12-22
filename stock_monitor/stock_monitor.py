@@ -7265,11 +7265,17 @@ class StockMonitor(hass.Hass):
         alarm_log = self._price_alert_text(ticker, new_entry, None) or "kein Preisalarm"
         self.log(f"Watchlist gespeichert: {name} ({ticker}) | Buy-In: {buy_in:.2f} € | Stk.: {shares} | Strategie: {strat_log} | {alarm_log}")
         self._set_form_status(f"✅ {name} gespeichert")
-        if ticker in (self.last_evaluated_items or {}):
-            try:
-                self.refresh_summary_sensor()  # bestehende Bewertung sofort anzeigen
-            except Exception as e:
-                self.log(f"Sofort-Aktualisierung nach dem Speichern fehlgeschlagen: {e}", level="DEBUG")
+        if ticker not in (self.last_evaluated_items or {}):
+            # Scanner-Treffer: vorhandene Bewertung sofort übernehmen,
+            # sonst Platzhalterzeile bis zur Vollbewertung.
+            scan_item = (self.scanner_evaluated_items or {}).get(ticker)
+            if isinstance(scan_item, dict) and scan_item.get("price"):
+                with self._state_guard:
+                    self.last_evaluated_items[ticker] = dict(scan_item, pos_value=0.0, pnl_eur=None, pnl_pct=None)
+            else:
+                self._mark_pending_evaluation(ticker)
+        # Nur Tabellen/Listen neu aufbauen – kein kompletter Cockpit-Refresh.
+        self._publish_fast_after_change(f"Speichern {ticker}")
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
         if not alert_only:
             self.run_in(self.check_market, 1)
@@ -7327,11 +7333,12 @@ class StockMonitor(hass.Hass):
         self.save_state()
 
         self.log(f"Aktie gelöscht: {removed_name} ({ticker})")
-        # Tabellen und Cockpit sofort ohne den Titel zeigen; Neubewertung folgt im Hintergrund.
-        try:
-            self.refresh_summary_sensor()
-        except Exception as e:
-            self.log(f"Sofort-Aktualisierung nach dem Löschen fehlgeschlagen: {e}", level="DEBUG")
+        # Tabellen sofort ohne den Titel zeigen; Neubewertung folgt im Hintergrund.
+        (getattr(self, "_pending_eval", None) or {}).pop(ticker, None)
+        self._publish_fast_after_change(f"Löschen {ticker}")
+        if not was_holding:
+            # Cockpit-Kennzahlen ohne Kursabruf leicht verzögert nachziehen.
+            self.run_in(self._deferred_summary_refresh, 2)
         self.send_ha_push("Watchlist aktualisiert", f"{removed_name} ({ticker}) wurde entfernt.", category="general")
         # Ein reiner Watchlist-Titel ändert keine anderen Bewertungen -> keine Vollbewertung nötig.
         if was_holding:
@@ -7640,18 +7647,7 @@ class StockMonitor(hass.Hass):
         )
         if not before and ticker in self.watchlist:
             self.log(f"Scanner-Übernahme: {ticker} zur Watchlist hinzugefügt.")
-            # Sofort anzeigen: bereits berechnete Scanner-Bewertung übernehmen,
-            # die Vollbewertung im Hintergrund ersetzt sie anschließend.
-            scan_item = self.scanner_evaluated_items.get(ticker)
-            if isinstance(scan_item, dict) and scan_item.get("price") and ticker not in self.last_evaluated_items:
-                with self._state_guard:
-                    self.last_evaluated_items[ticker] = dict(scan_item, pos_value=0.0, pnl_eur=None, pnl_pct=None)
-                try:
-                    self.refresh_summary_sensor()
-                except Exception as e:
-                    with self._state_guard:
-                        self.last_evaluated_items.pop(ticker, None)
-                    self.log(f"Sofortanzeige für {ticker} nicht möglich: {e}", level="DEBUG")
+            # Sofortanzeige erfolgt bereits in handle_add_stock (Schnellpfad).
         elif not before:
             self.log(f"Scanner-Übernahme: {ticker} konnte nicht hinzugefügt werden (Ticker-Prüfung oder Lizenzgrenze).",
                      level="WARNING")
@@ -10280,7 +10276,17 @@ class StockMonitor(hass.Hass):
         has_d = has_w = False
         for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             item = evaluated_items.get(ticker); buy_in = float(cfg.get("buy_in",0) or 0); shares=float(cfg.get("shares",0) or 0); holding=buy_in>0
-            if not item: continue
+            if not item:
+                # Frisch gespeicherter Titel: sofort sichtbar, Bewertung folgt.
+                if self._is_pending_evaluation(ticker):
+                    name_p = cfg.get("name", ticker)
+                    alert_p = self._price_alert_text(ticker, cfg, None)
+                    title_p = f"**{name_p}** ({ticker})<br><small>⏳ Bewertung läuft" + (f" · {alert_p}" if alert_p else "") + "</small>"
+                    ai_p = " – |" if show_ai else ""
+                    row_p = f"| {title_p} | – | – | – | ⏳ |{ai_p} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+                    (depot_rows if holding else watch_rows).append(row_p)
+                    has_d = has_d or holding; has_w = has_w or not holding
+                continue
             if filtered and not self._ai_filter_signal(ticker, holding, disk_cache) and (
                     (holding and not self._has_actionable_signal(item))
                     or (not holding and not self._has_watchlist_signal(item))):
@@ -10342,7 +10348,21 @@ class StockMonitor(hass.Hass):
         depot_value = sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x)
         for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             it=evaluated_items.get(ticker)
-            if not it: continue
+            if not it:
+                if self._is_pending_evaluation(ticker):
+                    holding_p=float(cfg.get("buy_in",0) or 0)>0
+                    t_attr=html_lib.escape(str(ticker), quote=True)
+                    alert_p=self._price_alert_text(ticker, cfg, None)
+                    st_p="font-size:0.80rem;line-height:1.22;margin:0 0 6px 0"; ln_p="display:block;margin:0 0 2px 0"
+                    card_p=[f'<div class="stock-monitor-mobile-item" style="{st_p}">',
+                            f'<div style="{ln_p}"><strong>{html_lib.escape(str(cfg.get("name", ticker)))}</strong> · ⏳ Bewertung läuft</div>']
+                    if alert_p:
+                        card_p.append(f'<div style="{ln_p}">{html_lib.escape(str(alert_p)).replace("&lt;strong&gt;", "<strong>").replace("&lt;/strong&gt;", "</strong>")}</div>')
+                    card_p.append(f'<div style="{ln_p}"><a href="#edit-{t_attr}">✏️ Bearbeiten</a> · <a href="#remove-{t_attr}">🗑️ Löschen</a></div>')
+                    card_p.append('</div>')
+                    card_p.append('<hr style="margin:6px 0;border:0;border-top:1px solid var(--divider-color)">')
+                    (depot if holding_p else watch).append("\n".join(card_p))
+                continue
             holding=float(cfg.get("buy_in",0) or 0)>0; sig=it.get("signal") or {}
             if filtered and not self._ai_filter_signal(ticker, holding, disk_cache) and (
                     (holding and not self._has_actionable_signal(it))
@@ -10482,11 +10502,94 @@ class StockMonitor(hass.Hass):
         payloads.update(mobile_payloads("sensor.stock_monitor_watchlist_mobile", "StockMonitor Watchlist Mobil", mw_all, mw_sig))
         return payloads
 
+    PENDING_EVAL_TTL_S = 600
+    SENSOR_REPUBLISH_S = 300
+
+    def _mark_pending_evaluation(self, ticker: str) -> None:
+        pend = getattr(self, "_pending_eval", None)
+        if pend is None:
+            pend = self._pending_eval = {}
+        pend[ticker] = time.time()
+
+    def _is_pending_evaluation(self, ticker: str) -> bool:
+        ts = (getattr(self, "_pending_eval", None) or {}).get(ticker)
+        return bool(ts and time.time() - ts < self.PENDING_EVAL_TTL_S and ticker in self.watchlist)
+
+    def _set_state_if_changed(self, entity: str, state, attributes: dict, compare_state: bool = False) -> bool:
+        """Großen Markdown-Sensor nur bei geändertem Inhalt neu senden.
+
+        Jede Zustandsänderung lässt HA die Karten neu rendern und schreibt
+        bis zu 16 KiB in den Recorder. Gleicher Inhalt wird übersprungen; nach
+        SENSOR_REPUBLISH_S wird trotzdem erneut gesendet (z. B. nach HA-Neustart).
+        """
+        cache = getattr(self, "_sensor_sig", None)
+        if cache is None:
+            cache = self._sensor_sig = {}
+        try:
+            sig = hashlib.sha1(json.dumps(
+                {"a": attributes, "s": state if compare_state else None},
+                sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+        except Exception:
+            sig = None
+        old = cache.get(entity)
+        if sig and old and old[0] == sig and time.time() - old[1] < self.SENSOR_REPUBLISH_S:
+            return False
+        self.set_state(entity, state=state, attributes=attributes)
+        if sig:
+            cache[entity] = (sig, time.time())
+        return True
+
+    def _strip_added_plus(self, md: str) -> str:
+        """➕ im gespeicherten Briefing entfernen, sobald der Titel übernommen ist."""
+        if not md or "#add-" not in md:
+            return md
+        wl = self.watchlist
+        return re.sub(r"\s?\[➕\]\(#add-([^)\s]+)\)",
+                      lambda m: "" if m.group(1).upper() in wl else m.group(0), md)
+
+    def _deferred_summary_refresh(self, kwargs=None) -> None:
+        try:
+            self.refresh_summary_sensor()
+        except Exception as e:
+            self.log(f"Verzögerte Cockpit-Aktualisierung fehlgeschlagen: {e}", level="DEBUG")
+
+    def _has_unevaluated_pending(self) -> bool:
+        return any(self._is_pending_evaluation(t) and t not in (self.last_evaluated_items or {})
+                   for t in list((getattr(self, "_pending_eval", None) or {}).keys()))
+
+    def _publish_fast_after_change(self, reason: str = "") -> None:
+        """Nur Depot/Watchlist, Scanner-Listen und Briefing-➕ aktualisieren.
+
+        Keine Kursabrufe, kein Backtest, keine FIFO- oder Analyseberechnung –
+        Ziel ist eine sichtbare Rückmeldung in unter einer Sekunde.
+        """
+        started = time.monotonic()
+        try:
+            self._publish_table_sensors(self.last_evaluated_items)
+            scanner_md, core_md, swing_md = self.build_scanner_markdown()
+            upd = datetime.now().astimezone().isoformat(timespec="seconds")
+            for sensor_id, friendly, content in (
+                ("sensor.stock_monitor_scanner", "StockMonitor Chancen-Scanner", scanner_md),
+                ("sensor.stock_monitor_scanner_core", "StockMonitor Core-Rangliste", core_md),
+                ("sensor.stock_monitor_scanner_swing", "StockMonitor Swing-Rangliste", swing_md),
+                ("sensor.stock_monitor_briefing", "StockMonitor Tagesbriefing", self._strip_added_plus(self.last_morning_briefing_md)),
+                ("sensor.stock_monitor_briefing_compact", "StockMonitor Heute zu tun", self._strip_added_plus(self.last_briefing_compact_md)),
+            ):
+                self._set_state_if_changed(sensor_id, upd, {"friendly_name": friendly, "markdown": self._bounded_ha_text(content)})
+            attrs = dict(getattr(self, "_last_summary_attrs", None) or {})
+            if attrs:
+                attrs["count"] = len(self.watchlist)
+                self._set_state_if_changed("sensor.stock_watchlist_summary", len(self.watchlist), attrs, compare_state=True)
+        except Exception as e:
+            self.log(f"Schnellanzeige ({reason}) fehlgeschlagen: {e}", level="WARNING")
+            return
+        self.log(f"[PERF] Schnellanzeige {reason}: {time.monotonic() - started:.2f}s", level="DEBUG")
+
     def _publish_table_sensors(self, evaluated_items: dict, updated: str | None = None) -> dict:
         payloads = self._table_sensor_payloads(evaluated_items)
         updated = updated or datetime.now().astimezone().isoformat(timespec="seconds")
         for entity, (friendly, attrs) in payloads.items():
-            self.set_state(entity, state=updated, attributes={"friendly_name": friendly, **attrs})
+            self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
         return payloads
 
     def _ai_view(self, ticker: str, disk_cache: dict | None = None) -> tuple[str, str]:
@@ -10890,14 +10993,16 @@ class StockMonitor(hass.Hass):
             "sensor.stock_monitor_gemini_qa": ("StockMonitor KI-Antwort", "markdown", self.last_gemini_qa_answer),
         }
         for sensor_id, (friendly_name, attrs_tbl) in table_payloads.items():
-            self.set_state(sensor_id, state=updated_state, attributes={"friendly_name": friendly_name, **attrs_tbl})
+            self._set_state_if_changed(sensor_id, updated_state, {"friendly_name": friendly_name, **attrs_tbl})
         for sensor_id, (friendly_name, attr_name, content) in content_sensors.items():
-            self.set_state(sensor_id, state=('on' if self.last_gemini_qa_answer else 'off')
-                           if sensor_id == 'sensor.stock_monitor_gemini_qa' else updated_state, attributes={
+            is_qa = sensor_id == 'sensor.stock_monitor_gemini_qa'
+            if sensor_id in ("sensor.stock_monitor_briefing", "sensor.stock_monitor_briefing_compact"):
+                content = self._strip_added_plus(content)
+            self._set_state_if_changed(sensor_id, ('on' if self.last_gemini_qa_answer else 'off') if is_qa else updated_state, {
                 "friendly_name": friendly_name,
                 attr_name: self._bounded_ha_text(content),
-                **({'question': self.last_gemini_qa_question, 'answered_at': getattr(self, 'last_gemini_qa_time', '')} if sensor_id == 'sensor.stock_monitor_gemini_qa' else {}),
-            })
+                **({'question': self.last_gemini_qa_question, 'answered_at': getattr(self, 'last_gemini_qa_time', '')} if is_qa else {}),
+            }, compare_state=is_qa)
 
         chart_url = self._visible_chart_url(self.selected_info_ticker or "")
         self.set_state("sensor.stock_monitor_analysis", state=updated_state, attributes={
@@ -10995,7 +11100,9 @@ class StockMonitor(hass.Hass):
                 except Exception:
                     csv_pending = False
                 elapsed = time.time() - float(getattr(self, "last_market_check_ts", 0.0) or 0.0)
-                if csv_pending or elapsed >= 90:
+                # Neu hinzugefügte, noch unbewertete Titel nicht bis zum
+                # nächsten regulären Termin als Platzhalter stehen lassen.
+                if csv_pending or elapsed >= 90 or self._has_unevaluated_pending():
                     self.check_market({"reason": "pending_rerun"})
                 else:
                     self.log("[TRACE] Doppelter Marktcheck zusammengefasst; nächster regulärer Termin bleibt bestehen.", level="DEBUG")
