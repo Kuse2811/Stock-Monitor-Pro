@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.6.0-keepopen";
+  const STOCK_MONITOR_UI_VERSION = "0.6.1-persistent-scanner";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -247,24 +247,60 @@
     return out;
   }
 
-  // Beim „+“ im Scanner bleiben geöffnete Ranglisten und Scrollposition
-  // erhalten, auch wenn Home Assistant die Markdown-Karte neu rendert.
-  function keepScannerListsOpen() {
-    const labels = allDetails()
-      .filter(d => d.open)
-      .map(d => String(d.querySelector?.('summary')?.textContent || '').trim())
-      .filter(t => t.includes('Rangliste'));
-    if (!labels.length) return;
-    const y = window.scrollY;
-    const restore = () => {
-      for (const d of allDetails()) {
-        const t = String(d.querySelector?.('summary')?.textContent || '').trim();
-        if (labels.includes(t) && !d.open) d.open = true;
-      }
-      if (Math.abs(window.scrollY - y) > 40) window.scrollTo({ top: y });
-    };
-    [150, 400, 800, 1500, 2500, 4000, 6000].forEach(ms => setTimeout(restore, ms));
+  // Nur explizit geoeffnete Scanner-Listen behalten ihren Zustand.
+  // Kein Timeout: der Observer reagiert auch auf HA-Updates nach 25+ Sekunden.
+  const scannerOpen = new Map();
+  let scannerRestoring = false;
+  let scannerObserverTimer = 0;
+  function scannerKey(d) {
+    const label = String(d.querySelector?.('summary')?.textContent || '');
+    if (label.includes('Core-Rangliste')) return 'core';
+    if (label.includes('Swing-Rangliste')) return 'swing';
+    return '';
   }
+  function captureScannerState() {
+    for (const d of allDetails()) {
+      const k = scannerKey(d);
+      if (k && !scannerOpen.has(k)) scannerOpen.set(k, Boolean(d.open));
+    }
+  }
+  function restoreScannerState() {
+    if (scannerRestoring) return;
+    scannerRestoring = true;
+    try {
+      for (const d of allDetails()) {
+        const k = scannerKey(d);
+        if (!k) continue;
+        if (!scannerOpen.has(k)) scannerOpen.set(k, Boolean(d.open));
+        if (d.open !== scannerOpen.get(k)) d.open = scannerOpen.get(k);
+      }
+    } finally { scannerRestoring = false; }
+  }
+  function keepScannerListsOpen() {
+    captureScannerState();
+    restoreScannerState();
+  }
+  // Nur echte Benutzerinteraktion aendert den Sollzustand, nicht ein Re-Render.
+  document.addEventListener('click', ev => {
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    const summary = path.find(el => el && el.tagName === 'SUMMARY');
+    const d = summary?.closest?.('details');
+    const k = d && scannerKey(d);
+    if (k) scannerOpen.set(k, !d.open);
+  }, true);
+  const scannerObserver = new MutationObserver(() => {
+    if (scannerRestoring || scannerObserverTimer) return;
+    scannerObserverTimer = setTimeout(() => {
+      scannerObserverTimer = 0;
+      restoreScannerState();
+    }, 120);
+  });
+  scannerObserver.observe(document.documentElement, { childList: true, subtree: true });
+  // Shadow-DOM-Re-Renders koennen den Observer umgehen: seltene Absicherung.
+  setInterval(() => {
+    if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
+    if ([...scannerOpen.values()].some(Boolean)) restoreScannerState();
+  }, 8000);
 
   function closeScannerList(key, ev) {
     // Markdown steckt in HA oft in mehreren Shadow-DOMs; der angeklickte
@@ -288,6 +324,8 @@
       }
     }
     if (details) {
+      const k = scannerKey(details);
+      if (k) scannerOpen.set(k, false);
       details.open = false;
       (details.querySelector?.('summary') || details).scrollIntoView?.({behavior:'smooth',block:'start'});
       return true;

@@ -1018,7 +1018,7 @@ class StockMonitor(hass.Hass):
         else:
             limit_reason = f"Max. {self.max_budget_share_per_buy * 100:.0f} % des Budgets je Kauf"
         if self.market_cautious:
-            limit_reason += f" · Marktampel × {self._fmt_de_number(self._market_caution_factor(), decimals=2)}"
+            limit_reason += f" (Marktampel-Faktor {self._fmt_de_number(self._market_caution_factor(), decimals=2)} bereits enthalten)"
         min_amount = self.minimum_order_amount(ticker)
         min_qty = min_amount / entry0 if entry0 > 0 else float('inf')
         if is_crypto:
@@ -6257,8 +6257,19 @@ class StockMonitor(hass.Hass):
                 txt = self._de_display_text(str(obj_val.get("text") or "").strip())
                 title = str(obj_val.get("title") or "").strip().strip("*").rstrip(".:")
                 title = re.sub(r"(?i)\s*(?:ohne|mit)\s+(?:news|regelwerk|score)[- ]?(?:filter|stütze|bestätigung|signal|bezug)\b", "", title).strip(" –-")
-                if tk in valid_tickers and kind == "chance" and ((evaluated_items.get(tk) or {}).get("signal") or {}).get("is_buy"):
-                    return fallback_txt  # Regelwerk sieht den Kauf bereits – keine „unterschätzte“ Chance
+                if kind == "chance" and (tk not in valid_tickers or
+                        ((evaluated_items.get(tk) or {}).get("signal") or {}).get("is_buy")):
+                    return fallback_txt  # Kein neuer KI-Kaufpunkt fuer bestehendes Kaufsignal.
+                # Kurse und konkrete Kaufbetraege der KI nicht ungeprueft ausgeben.
+                if tk in valid_tickers and kind == "chance":
+                    it_ref = evaluated_items.get(tk) or {}
+                    zone = self._display_buy_zone(it_ref)
+                    if zone:
+                        # Zahlen mit Eurozeichen im Fliesstext, die als Kaufzone
+                        # bezeichnet sind, muessen nahe der echten Kaufzone liegen.
+                        mentioned = re.findall(r"(?i)(?:kaufzone\s*1|kauf\s*1|limit)\s*(?:bei|von|:)\s*(\d+(?:[.,]\d+)?)\s*€", txt + ' ' + str(obj_val.get('action') or ''))
+                        if any(abs(float(x.replace(',', '.')) - float(zone)) > max(.05, float(zone) * .01) for x in mentioned):
+                            return fallback_txt
                 action = self._de_display_text(str(obj_val.get("action") or "").strip())
                 if len(action) < 8 or re.search(r"(?i)kursmarken und risiko prüfen|risiko prüfen\.?$|google|recherch|analysten-updates prüfen|news prüfen|nachrichten prüfen", action):
                     it_a = evaluated_items.get(tk) or {}
@@ -6392,9 +6403,10 @@ class StockMonitor(hass.Hass):
             ki_neutral = not ki_buy and not ki_sell
             action = ""
             if rule_buy and ki_neutral:
-                _, tranche = self.get_budget_and_tranche()
-                half = f" (ca. {self._fmt_eur(tranche / 2.0, decimals=0)})" if tranche and tranche > 0 else ""
-                action = (f"KI zurückhaltender: Kauf höchstens mit halber Tranche{half}"
+                actual_plan = self._executable_plan(t)
+                actual_amount = float(actual_plan.get("total_amount") or 0)
+                half = f" (ca. {self._fmt_eur(actual_amount / 2.0, decimals=0)})" if actual_amount > 0 else ""
+                action = (f"KI zurückhaltender: Kauf höchstens mit halbem Regelwerk-Kaufplan{half}"
                           + (f", Stopp{stop_txt} sofort setzen." if stop_v else "."))
             elif rule_review and ki_sell:
                 action = (f"KI vorsichtiger: Prüffall entscheiden – Teilverkauf erwägen"
@@ -7239,8 +7251,13 @@ class StockMonitor(hass.Hass):
                     self.alert_state[ticker]["position_started_at"] = None
                     self.alert_state[ticker]["entry_thesis"] = None
 
-        self.gemini_cache.pop(ticker, None)
-        self.gemini_verdict_cache.pop(ticker, None)
+        # Reine Preisalarm- oder Gebuehrenaenderung: keine neue KI-Analyse,
+        # keine Vollbewertung. Bereits vorhandene Berechnungen bleiben gueltig.
+        _base_fields = ("name", "buy_in", "shares", "strategy", "asset_type")
+        alert_only = bool(is_existing and all(old_cfg.get(k) == new_entry.get(k) for k in _base_fields))
+        if not alert_only:
+            self.gemini_cache.pop(ticker, None)
+            self.gemini_verdict_cache.pop(ticker, None)
         self.save_watchlist()
         self.save_state()
         self.save_ui_prefs_cache()
@@ -7254,7 +7271,8 @@ class StockMonitor(hass.Hass):
             except Exception as e:
                 self.log(f"Sofort-Aktualisierung nach dem Speichern fehlgeschlagen: {e}", level="DEBUG")
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
-        self.run_in(self.check_market, 1)
+        if not alert_only:
+            self.run_in(self.check_market, 1)
 
     def handle_edit_stock(self, event_name, data, kwargs):
         ticker = str(data.get("ticker", "")).strip().upper()
@@ -10315,10 +10333,7 @@ class StockMonitor(hass.Hass):
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         empty_d = "Keine Positionen mit Signal." if filtered else "Aktuell keine Depot-Positionen."
         empty_w = "Keine Watchlist-Titel mit Signal." if filtered else "Aktuell keine Watchlist-Titel."
-        legend = ("\n\n<small>🟢 <b>Kaufen</b> = alle Kaufbedingungen erfüllt, Order sinnvoll · 🎯 <b>Kaufbereit</b> = Kaufzone/Score passen, "
-                  "Bestätigung (Stabilisierung) fehlt noch – Plan vorbereiten, noch nicht kaufen · 👀 <b>Beobachten</b> = noch kein Einstieg · "
-                  "⛔ <b>Gesperrt</b> = eine Regel blockiert den Kauf</small>")
-        return (self._md_tables_full_width("\n".join(depot_rows)) if has_d else empty_d), ((self._md_tables_full_width("\n".join(watch_rows)) + legend) if has_w else empty_w)
+        return (self._md_tables_full_width("\n".join(depot_rows)) if has_d else empty_d), (self._md_tables_full_width("\n".join(watch_rows)) if has_w else empty_w)
 
     def build_mobile_markdown(self, evaluated_items: dict, filtered: bool = False) -> tuple[str, str]:
         depot, watch = [], []
@@ -11193,6 +11208,25 @@ class StockMonitor(hass.Hass):
                         act_pct = float(vol_prof.get("tsl_activate_pct", 12.0))
                         if gain_from_buy_pct >= act_pct:
                             prev_floor = t_state.get("tsl_floor")
+                            # Einmalige Reparatur: historischer Trailing-Floor weniger
+                            # als 1 ATR unter dem Peak ist mit dem ATR-Modell unvereinbar.
+                            # Historische Marke und Ausloesezustand bleiben protokolliert.
+                            a_check = self._finite_number(atr)
+                            floor_check = self._finite_number(prev_floor)
+                            if (a_check and a_check > 0 and floor_check is not None
+                                    and 0 <= peak_f - floor_check < a_check
+                                    and not t_state.get("tsl_gap_fix_v2")):
+                                candidate = self.compute_atr_structure_tsl(
+                                    price, peak_f, None, atr, support, vol_prof.get("role", "Core"))
+                                if candidate < floor_check:
+                                    t_state["tsl_pre_fix"] = floor_check
+                                    t_state["tsl_fix_at"] = datetime.now(timezone.utc).isoformat()
+                                    t_state["tsl_floor"] = candidate
+                                    prev_floor = candidate
+                                    state_changed = True
+                                    self.log(f"Trailing-Floor korrigiert {ticker}: {floor_check:.2f} -> {candidate:.2f} EUR; alter Wert dokumentiert", level="WARNING")
+                                t_state["tsl_gap_fix_v2"] = True
+                                state_changed = True
                             new_floor = self.compute_atr_structure_tsl(
                                 price=price,
                                 current_peak=peak_f,
@@ -11211,6 +11245,17 @@ class StockMonitor(hass.Hass):
                     valid_target_floor_break = bool(target_1_floor is not None and price <= target_1_floor)
                     trailing_stop_price = active_stop_loss
                     trailing_triggered = bool(anchored_stop_triggered or valid_trailing_break or valid_target_floor_break)
+                    if trailing_triggered:
+                        if not t_state.get("stop_breach_at"):
+                            t_state["stop_breach_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            t_state["stop_breach_price"] = round(price, 4)
+                            state_changed = True
+                    else:
+                        # Nach voller Neubewertung wieder freigeben, nicht allein
+                        # aufgrund eines kurzfristigen Fast-Ticks.
+                        if t_state.pop("stop_breach_at", None) is not None:
+                            t_state.pop("stop_breach_price", None)
+                            state_changed = True
                     stop_kind = 'trailing' if valid_trailing_break and not anchored_stop_triggered and not valid_target_floor_break else 'loss'
                     # Der normale, verankerte Stopp bleibt ein Vollausstieg;
                     # nur ein tatsächlich verletzter ATR-Trailing-Stopp wird gestuft.
