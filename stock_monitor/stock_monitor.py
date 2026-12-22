@@ -437,6 +437,11 @@ class StockMonitor(hass.Hass):
         self._scanner_lock = threading.Lock()
         self._plot_lock = threading.Lock()
         self._state_guard = threading.RLock()
+        # Inkrementelle Tabellen: Zeilen-Cache je Titel und Render-Kontext
+        # (thread-lokal) mit get_state-Zwischenspeicher je Renderlauf.
+        self._render_tls = threading.local()
+        self._row_cache = {}
+        self._row_cache_lock = threading.Lock()
         self._file_locks = {}
         self._file_locks_guard = threading.Lock()
         self._fx_cache = {}
@@ -7261,7 +7266,8 @@ class StockMonitor(hass.Hass):
         _ui_save_started = time.monotonic()
         self.save_watchlist()
         self.save_state()
-        self.save_ui_prefs_cache()
+        # UI-Einstellungs-Cache liest viele HA-Helfer; nicht im Klickpfad.
+        self._ui_prefs_save_pending = True
         self.log(f"[PERF] UI Speichern {ticker}: Dateien {time.monotonic()-_ui_save_started:.2f}s", level="INFO")
         strat_log = new_entry.get("strategy", "auto")
         alarm_log = self._price_alert_text(ticker, new_entry, None) or "kein Preisalarm"
@@ -7277,7 +7283,7 @@ class StockMonitor(hass.Hass):
             else:
                 self._mark_pending_evaluation(ticker)
         # Nur Tabellen/Listen neu aufbauen – kein kompletter Cockpit-Refresh.
-        self._publish_fast_after_change(f"Speichern {ticker}")
+        self._publish_fast_after_change(f"Speichern {ticker}", changed={ticker})
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
         if not alert_only:
             self.run_in(self.check_market, 1)
@@ -7339,9 +7345,10 @@ class StockMonitor(hass.Hass):
         self.log(f"Aktie gelöscht: {removed_name} ({ticker})")
         # Tabellen sofort ohne den Titel zeigen; Neubewertung folgt im Hintergrund.
         (getattr(self, "_pending_eval", None) or {}).pop(ticker, None)
-        self._publish_fast_after_change(f"Löschen {ticker}")
+        self._publish_fast_after_change(f"Löschen {ticker}", removed={ticker})
         if not was_holding:
-            # Cockpit-Kennzahlen ohne Kursabruf leicht verzögert nachziehen.
+            # Cockpit-Kennzahlen ohne Kursabruf leicht verzögert nachziehen
+            # (Tabellen dabei nur inkrementell, nicht komplett neu).
             self.run_in(self._deferred_summary_refresh, 2)
         self.send_ha_push("Watchlist aktualisiert", f"{removed_name} ({ticker}) wurde entfernt.", category="general")
         # Ein reiner Watchlist-Titel ändert keine anderen Bewertungen -> keine Vollbewertung nötig.
@@ -10272,16 +10279,13 @@ class StockMonitor(hass.Hass):
 
     def build_tables_markdown(self, evaluated_items: dict, filtered: bool = False) -> tuple[str, str]:
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
-                      else self._load_gemini_disk_cache()) if show_ai else {}
-        if disk_cache is None:
-            disk_cache = self._load_gemini_disk_cache()
+        disk_cache = self._render_disk_cache() if show_ai else {}
         cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         cols_w = "| Titel | Kurs / heute | Kaufplan | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
         depot_rows, watch_rows = [cols, align], [cols_w, align]
         has_d = has_w = False
-        for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
+        for ticker, cfg in sorted(self._table_source_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             item = evaluated_items.get(ticker); buy_in = float(cfg.get("buy_in",0) or 0); shares=float(cfg.get("shares",0) or 0); holding=buy_in>0
             if not item:
                 # Frisch gespeicherter Titel: sofort sichtbar, Bewertung folgt.
@@ -10346,17 +10350,14 @@ class StockMonitor(hass.Hass):
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         empty_d = "Keine Positionen mit Signal." if filtered else "Aktuell keine Depot-Positionen."
         empty_w = "Keine Watchlist-Titel mit Signal." if filtered else "Aktuell keine Watchlist-Titel."
-        return (self._md_tables_full_width("\n".join(depot_rows)) if has_d else empty_d), (self._md_tables_full_width("\n".join(watch_rows)) if has_w else empty_w)
+        return (self._tbl_finish("\n".join(depot_rows)) if has_d else empty_d), (self._tbl_finish("\n".join(watch_rows)) if has_w else empty_w)
 
     def build_mobile_markdown(self, evaluated_items: dict, filtered: bool = False) -> tuple[str, str]:
         depot, watch = [], []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
-                      else self._load_gemini_disk_cache()) if show_ai else {}
-        if disk_cache is None:
-            disk_cache = self._load_gemini_disk_cache()
+        disk_cache = self._render_disk_cache() if show_ai else {}
         depot_value = sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x)
-        for ticker, cfg in sorted(self._get_effective_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
+        for ticker, cfg in sorted(self._table_source_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             it=evaluated_items.get(ticker)
             if not it:
                 if self._is_pending_evaluation(ticker):
@@ -10459,38 +10460,187 @@ class StockMonitor(hass.Hass):
         empty_w = "Keine Watchlist-Titel mit Signal." if filtered else "Aktuell keine Watchlist-Titel."
         return ("\n".join(depot) if depot else empty_d), ("\n".join(watch) if watch else empty_w)
 
-    def _table_sensor_payloads(self, evaluated_items: dict) -> dict:
-        """Beide Varianten (alle / nur mit Signal) für Desktop und Mobil.
+    # ------------------------------------------------------------------
+    # Inkrementelle Tabellen (Depot/Watchlist, Desktop + Mobil)
+    # ------------------------------------------------------------------
+    def _rctx(self):
+        tls = getattr(self, "_render_tls", None)
+        if tls is None:
+            tls = self._render_tls = threading.local()
+        return tls
 
-        Der Filter-Schalter wählt im Dashboard nur das Attribut aus; das
-        Add-on baut beim Umschalten nichts neu auf.
-        """
-        # Ein gemeinsamer KI-Cache statt vier separater Datei-Ladevorgänge.
-        # Teilschritte einzeln messen: nur so lässt sich die verbleibende
-        # Latenz bei 30+ Titeln zuverlässig zuordnen.
-        t0 = time.monotonic()
-        if not hasattr(self, "_table_render_local"):
-            self._table_render_local = threading.local()
-        self._table_render_local.active = True
+    class _RenderPass:
+        """Ein Renderlauf: get_state/entity_exists und KI-Cache nur einmal lesen."""
+        def __init__(self, app):
+            self.app = app
+        def __enter__(self):
+            ctx = self.app._rctx()
+            depth = getattr(ctx, "depth", 0)
+            if depth == 0:
+                ctx.states = {}
+                ctx.disk_cache = None
+            ctx.depth = depth + 1
+            return ctx
+        def __exit__(self, *exc):
+            ctx = self.app._rctx()
+            ctx.depth = max(0, getattr(ctx, "depth", 1) - 1)
+            if ctx.depth == 0:
+                ctx.states = {}
+                ctx.disk_cache = None
+            return False
+
+    def _render_pass(self):
+        return self._RenderPass(self)
+
+    def get_state(self, *args, **kwargs):
+        """Wie AppDaemon get_state; innerhalb eines Tabellen-Renderlaufs
+        werden Einstellungen je Entität nur einmal von HA gelesen (vorher
+        ~10 Abrufe je Zeile × 4 Varianten × 30 Titel)."""
+        ctx = getattr(getattr(self, "_render_tls", None), "depth", 0)
+        if ctx:
+            eid = args[0] if args else kwargs.get("entity_id")
+            if isinstance(eid, str) and kwargs.get("attribute") != "all" and len(args) <= 1:
+                key = ("s", eid, tuple(sorted((k, repr(v)) for k, v in kwargs.items() if k != "entity_id")))
+                states = self._render_tls.states
+                if key in states:
+                    return states[key]
+                val = super().get_state(*args, **kwargs)
+                if not isinstance(val, (dict, list)):
+                    states[key] = val
+                return val
+        return super().get_state(*args, **kwargs)
+
+    def entity_exists(self, *args, **kwargs):
+        ctx = getattr(getattr(self, "_render_tls", None), "depth", 0)
+        if ctx and len(args) == 1 and not kwargs and isinstance(args[0], str):
+            key = ("e", args[0])
+            states = self._render_tls.states
+            if key not in states:
+                states[key] = super().entity_exists(*args)
+            return states[key]
+        return super().entity_exists(*args, **kwargs)
+
+    def _render_disk_cache(self) -> dict:
+        ctx = self._rctx()
+        if getattr(ctx, "depth", 0):
+            if getattr(ctx, "disk_cache", None) is None:
+                ctx.disk_cache = self._load_gemini_disk_cache()
+            return ctx.disk_cache
+        return self._load_gemini_disk_cache()
+
+    def _table_source_watchlist(self) -> dict:
+        only = getattr(self._rctx(), "only", None)
+        return only if only is not None else self._get_effective_watchlist()
+
+    def _tbl_finish(self, md: str) -> str:
+        return md if getattr(self._rctx(), "raw_tables", False) else self._md_tables_full_width(md)
+
+    _EMPTY_TABLE_TEXTS = ("Keine Positionen mit Signal.", "Aktuell keine Depot-Positionen.",
+                          "Keine Watchlist-Titel mit Signal.", "Aktuell keine Watchlist-Titel.")
+
+    def _render_ticker_rows(self, ticker: str, cfg: dict, evaluated_items: dict) -> dict:
+        """Baut Desktop-/Mobilzeile (mit und ohne Signalfilter) für genau einen Titel
+        mit denselben Funktionen wie die Gesamttabelle."""
+        ctx = self._rctx()
+        prev_only, prev_raw = getattr(ctx, "only", None), getattr(ctx, "raw_tables", False)
+        ctx.only, ctx.raw_tables = {ticker: cfg}, True
         try:
-            self._table_render_local.cache = (self._load_gemini_disk_cache()
-                                              if self.license_client.has_active_subscription() else {})
-            t1 = time.monotonic()
-            d_all, w_all = self.build_tables_markdown(evaluated_items, filtered=False)
-            t2 = time.monotonic()
-            d_sig, w_sig = self.build_tables_markdown(evaluated_items, filtered=True)
-            t3 = time.monotonic()
-            md_all, mw_all = self.build_mobile_markdown(evaluated_items, filtered=False)
-            t4 = time.monotonic()
-            md_sig, mw_sig = self.build_mobile_markdown(evaluated_items, filtered=True)
-            t5 = time.monotonic()
+            holding = float(cfg.get("buy_in", 0) or 0) > 0
+            side = 0 if holding else 1
+            d_all = self.build_tables_markdown(evaluated_items, filtered=False)[side]
+            d_sig = self.build_tables_markdown(evaluated_items, filtered=True)[side]
+            m_all = self.build_mobile_markdown(evaluated_items, filtered=False)[side]
+            m_sig = self.build_mobile_markdown(evaluated_items, filtered=True)[side]
         finally:
-            self._table_render_local.active = False
-            self._table_render_local.cache = None
-        if t5 - t0 > 1.0:
-            self.log(f"[PERF] Tabellen-Details: KI-Cache {t1-t0:.2f}s, Desktop {t2-t1:.2f}s, "
-                     f"Desktop-Filter {t3-t2:.2f}s, Mobil {t4-t3:.2f}s, "
-                     f"Mobil-Filter {t5-t4:.2f}s", level="INFO")
+            ctx.only, ctx.raw_tables = prev_only, prev_raw
+
+        def table_row(md):
+            if md in self._EMPTY_TABLE_TEXTS or not str(md).lstrip().startswith("|"):
+                return None
+            rows = str(md).split("\n")[2:]
+            return "\n".join(rows) if rows else None
+
+        def card(md):
+            return None if (not md or md in self._EMPTY_TABLE_TEXTS) else md
+
+        return {"holding": holding, "desk": table_row(d_all), "desk_sig": table_row(d_sig),
+                "mob": card(m_all), "mob_sig": card(m_sig)}
+
+    def _assemble_table_strings(self, eff: dict, cache: dict) -> tuple:
+        show_ai = self.license_client.has_active_subscription()
+        cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
+        cols_w = "| Titel | Kurs / heute | Kaufplan | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
+        align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
+        buckets = {k: [] for k in ("d", "d_sig", "w", "w_sig", "md", "md_sig", "mw", "mw_sig")}
+        for ticker, cfg in sorted(eff.items(), key=lambda x: x[1].get("name", x[0]).lower()):
+            entry = (cache.get(ticker) or (None, None))[1]
+            if not entry:
+                continue
+            pre = "d" if entry["holding"] else "w"
+            for key, val in ((pre, entry["desk"]), (pre + "_sig", entry["desk_sig"]),
+                             ("m" + pre, entry["mob"]), ("m" + pre + "_sig", entry["mob_sig"])):
+                if val:
+                    buckets[key].append(val)
+
+        def table(rows, header, empty):
+            return self._md_tables_full_width("\n".join([header, align] + rows)) if rows else empty
+        d_all = table(buckets["d"], cols, "Aktuell keine Depot-Positionen.")
+        d_sig = table(buckets["d_sig"], cols, "Keine Positionen mit Signal.")
+        w_all = table(buckets["w"], cols_w, "Aktuell keine Watchlist-Titel.")
+        w_sig = table(buckets["w_sig"], cols_w, "Keine Watchlist-Titel mit Signal.")
+        md_all = "\n".join(buckets["md"]) or "Aktuell keine Depot-Positionen."
+        md_sig = "\n".join(buckets["md_sig"]) or "Keine Positionen mit Signal."
+        mw_all = "\n".join(buckets["mw"]) or "Aktuell keine Watchlist-Titel."
+        mw_sig = "\n".join(buckets["mw_sig"]) or "Keine Watchlist-Titel mit Signal."
+        return d_all, w_all, d_sig, w_sig, md_all, mw_all, md_sig, mw_sig
+
+    def _table_payloads_incremental(self, evaluated_items: dict, changed=(), removed=(),
+                                    rebuild_all: bool = False) -> dict:
+        """Nur geänderte Zeilen neu berechnen; alles andere aus dem Zeilen-Cache.
+
+        rebuild_all=True (Vollbewertung, Fast-Tick, Einstellungen) baut alle
+        Zeilen neu. Ältere parallele Läufe überschreiben nie neuere Zeilen.
+        """
+        started = time.monotonic()
+        eff = dict(self._get_effective_watchlist())
+        with self._row_cache_lock:
+            for t in removed or ():
+                self._row_cache.pop(t, None)
+            cached = set(self._row_cache)
+        if rebuild_all:
+            targets = list(eff)
+        else:
+            targets = [t for t in eff if t in set(changed or ()) or t not in cached]
+        built = {}
+        with self._render_pass():
+            for t in targets:
+                try:
+                    built[t] = self._render_ticker_rows(t, eff[t], evaluated_items)
+                except Exception as e:
+                    self.log(f"Tabellenzeile {t} konnte nicht erstellt werden: {e}", level="WARNING")
+        with self._row_cache_lock:
+            for t, entry in built.items():
+                old = self._row_cache.get(t)
+                if old is None or old[0] <= started:
+                    self._row_cache[t] = (started, entry)
+            for t in [t for t in self._row_cache if t not in self.watchlist]:
+                self._row_cache.pop(t, None)
+            snapshot = dict(self._row_cache)
+        rows_done = time.monotonic()
+        d_all, w_all, d_sig, w_sig, md_all, mw_all, md_sig, mw_sig = self._assemble_table_strings(eff, snapshot)
+        payloads = self._payloads_from_table_strings(d_all, w_all, d_sig, w_sig, md_all, mw_all, md_sig, mw_sig)
+        total = time.monotonic() - started
+        if total > 0.5 or not rebuild_all:
+            self.log(f"[PERF] Tabellen {'komplett' if rebuild_all else 'inkrementell'}: "
+                     f"{len(built)}/{len(eff)} Zeilen neu in {rows_done-started:.2f}s, gesamt {total:.2f}s",
+                     level="INFO" if total > 0.5 else "DEBUG")
+        return payloads
+
+    def _table_sensor_payloads(self, evaluated_items: dict) -> dict:
+        """Beide Varianten (alle / nur mit Signal) für Desktop und Mobil – komplett."""
+        return self._table_payloads_incremental(evaluated_items, rebuild_all=True)
+
+    def _payloads_from_table_strings(self, d_all, w_all, d_sig, w_sig, md_all, mw_all, md_sig, mw_sig) -> dict:
         def attrs(full, sig):
             full_b = self._bounded_ha_text(full, 12000)
             # Beide Attribute zusammen unter dem 16-KiB-Limit halten.
@@ -10581,7 +10731,7 @@ class StockMonitor(hass.Hass):
 
     def _deferred_summary_refresh(self, kwargs=None) -> None:
         try:
-            self.refresh_summary_sensor()
+            self.refresh_summary_sensor(tables_full=False)
         except Exception as e:
             self.log(f"Verzögerte Cockpit-Aktualisierung fehlgeschlagen: {e}", level="DEBUG")
 
@@ -10589,50 +10739,32 @@ class StockMonitor(hass.Hass):
         return any(self._is_pending_evaluation(t) and t not in (self.last_evaluated_items or {})
                    for t in list((getattr(self, "_pending_eval", None) or {}).keys()))
 
-    def _publish_fast_after_change(self, reason: str = "") -> None:
-        """Sichtbare Tabellen zuerst; Scanner/Briefing später aktualisieren.
-
-        Die frühere Schnellanzeige aktualisierte synchron über 20 Sensoren
-        und baute dabei Scanner/Briefing neu. Das verzögerte auch reine
-        Preisalarm-Änderungen und Löschungen.
-        """
+    def _publish_fast_after_change(self, reason: str = "", changed=(), removed=()) -> None:
+        """Sofortanzeige nach Benutzeraktion: nur betroffene Zeilen neu bauen."""
         started = time.monotonic()
         try:
-            payloads = self._table_sensor_payloads(self.last_evaluated_items)
+            payloads = self._table_payloads_incremental(self.last_evaluated_items, changed=changed, removed=removed)
             self._latest_table_payloads = payloads
             built = time.monotonic()
             updated = datetime.now().astimezone().isoformat(timespec="seconds")
-            # Watchlist hat Vorrang. Erst Desktop, dann die sechs Mobilteile.
-            # Die übrigen Sensoren dürfen die Anzeige nicht blockieren.
-            priority = ["sensor.stock_monitor_watchlist"] + [
-                "sensor.stock_monitor_watchlist_mobile" + (f"_part_{i}" if i > 1 else "")
-                for i in range(1, 7)
-            ]
-            for entity in priority:
-                if entity in payloads:
-                    friendly, attrs = payloads[entity]
-                    self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
+            for entity, (friendly, attrs) in payloads.items():
+                self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
             visible = time.monotonic()
-            self.log(f"[PERF] UI {reason}: Tabellenbau {built-started:.2f}s, "
-                     f"Watchlist-Sensoren {visible-built:.2f}s, sichtbar gesendet nach {visible-started:.2f}s", level="INFO")
-            # Depot und Scanner im nächsten AppDaemon-Tick, damit die
-            # Watchlist nicht hinter anderen Karten warten muss.
-            self.run_in(self._publish_change_followup, 1, reason=reason)
+            self.log(f"[PERF] UI {reason}: Tabellen {built-started:.2f}s, Sensoren {visible-built:.2f}s, "
+                     f"sichtbar nach {visible-started:.2f}s", level="INFO")
         except Exception as e:
             self.log(f"Schnellanzeige ({reason}) fehlgeschlagen: {e}", level="WARNING")
+        # Scanner, Briefing-➕, Status und UI-Einstellungs-Cache danach.
+        self.run_in(self._publish_change_followup, 1, reason=reason)
 
     def _publish_change_followup(self, kwargs=None) -> None:
         reason = str((kwargs or {}).get("reason") or "")
         started = time.monotonic()
         try:
-            payloads = getattr(self, "_latest_table_payloads", None)
-            if payloads is None:
-                payloads = self._table_sensor_payloads(self.last_evaluated_items)
             updated = datetime.now().astimezone().isoformat(timespec="seconds")
-            for entity, (friendly, attrs) in payloads.items():
-                if entity == "sensor.stock_monitor_watchlist" or entity.startswith("sensor.stock_monitor_watchlist_mobile"):
-                    continue
-                self._set_state_if_changed(entity, updated, {"friendly_name": friendly, **attrs})
+            if getattr(self, "_ui_prefs_save_pending", False):
+                self._ui_prefs_save_pending = False
+                self.save_ui_prefs_cache()
             scanner_md, core_md, swing_md = self.build_scanner_markdown()
             for sensor_id, friendly, content in (
                 ("sensor.stock_monitor_scanner", "StockMonitor Chancen-Scanner", scanner_md),
@@ -10684,10 +10816,7 @@ class StockMonitor(hass.Hass):
         """Kompakte Cockpit-Liste mit echtem Handlungsbedarf, nach Dringlichkeit."""
         rows = []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
-                      else self._load_gemini_disk_cache()) if show_ai else {}
-        if disk_cache is None:
-            disk_cache = self._load_gemini_disk_cache()
+        disk_cache = self._render_disk_cache() if show_ai else {}
         for ticker, cfg in self._get_effective_watchlist().items():
             buy_in = self._finite_number(cfg.get("buy_in"), 0.0)
             shares = self._finite_number(cfg.get("shares"), 0.0)
@@ -10720,10 +10849,7 @@ class StockMonitor(hass.Hass):
         """Cockpit: kaufbereite bzw. bestätigte Watchlist-Titel mit Limit und Stückzahl."""
         rows = []
         show_ai = self.license_client.has_active_subscription()
-        disk_cache = (getattr(getattr(self, "_table_render_local", None), "cache", None) if getattr(getattr(self, "_table_render_local", None), "active", False)
-                      else self._load_gemini_disk_cache()) if show_ai else {}
-        if disk_cache is None:
-            disk_cache = self._load_gemini_disk_cache()
+        disk_cache = self._render_disk_cache() if show_ai else {}
         depot_value = sum(float(x.get("pos_value") or 0) for x in evaluated_items.values() if x)
         for ticker, cfg in self._get_effective_watchlist().items():
             item = evaluated_items.get(ticker)
@@ -10950,8 +11076,10 @@ class StockMonitor(hass.Hass):
         room = max(0, max_bytes - len(suffix.encode("utf-8")))
         return raw[:room].decode("utf-8", errors="ignore") + suffix
 
-    def refresh_summary_sensor(self):
-        table_payloads = self._table_sensor_payloads(self.last_evaluated_items)
+    def refresh_summary_sensor(self, tables_full: bool = True):
+        table_payloads = (self._table_sensor_payloads(self.last_evaluated_items) if tables_full
+                          else self._table_payloads_incremental(self.last_evaluated_items))
+        self._latest_table_payloads = table_payloads
         depot_md = table_payloads["sensor.stock_monitor_depot"][1]["markdown"]
         watchlist_md = table_payloads["sensor.stock_monitor_watchlist"][1]["markdown"]
         depot_actionable_md = self.build_actionable_depot_markdown(self.last_evaluated_items)
