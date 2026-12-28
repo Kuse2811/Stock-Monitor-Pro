@@ -1,4 +1,4 @@
-# StockMonitor v0.6.0
+# StockMonitor v0.6.1
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.6.0"
+    BUILD_VERSION = "0.6.1"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1122,7 +1122,7 @@ class StockMonitor(hass.Hass):
     STOP_MIN_DISTANCE = 0.10          # mindestens 10 % unter dem Referenzkurs
     TSL_ATR_MULT_CORE = 3.2
     TSL_ATR_MULT_SWING = 2.5
-    STOP_WIDEN_VERSION = "0.6.0-wide-stop-v1"
+    STOP_WIDEN_VERSION = "0.6.1-wide-stop-v2"
     EVENT_GAP_ASSUMPTION = 0.60       # angenommene Kurslücke bei binären Ereignissen
     EVENT_BUY_BLOCK_DAYS = 5
 
@@ -1148,7 +1148,7 @@ class StockMonitor(hass.Hass):
             if cand < old:
                 state['anchored_stop'] = cand
                 state['stop_widen_prev'] = old
-                self.log(f"0.6.0 Stopp-Lockerung {ticker}: {old:.4g} € → {cand:.4g} €")
+                self.log(f"Stopp-Lockerung {ticker}: {self._fmt_eur(old)} → {self._fmt_eur(cand)} (einmalig, 0.6-Stoppmodell)")
                 changed = True
         old_floor = self._finite_number(state.get('tsl_floor'))
         if old_floor is not None:
@@ -1157,11 +1157,14 @@ class StockMonitor(hass.Hass):
             if cand_t < old_floor:
                 state['tsl_floor'] = cand_t
                 state['tsl_widen_prev'] = old_floor
-                self.log(f"0.6.0 Trailing-Lockerung {ticker}: {old_floor:.4g} € → {cand_t:.4g} €")
+                self.log(f"Trailing-Lockerung {ticker}: {self._fmt_eur(old_floor)} → {self._fmt_eur(cand_t)} (einmalig, 0.6-Stoppmodell)")
                 changed = True
-        if changed and state.get('stop_breach_at'):
+        if changed:
             state.pop('stop_breach_at', None)
             state.pop('stop_breach_price', None)
+            state['trailing_stop'] = False  # Push-Sperre freigeben, falls der neue Stopp später bricht
+        else:
+            self.log(f"Stopp-Lockerung {ticker}: keine Änderung nötig (Stopp bereits im 0.6-Modell)", level="DEBUG")
         state['stop_widen_version'] = self.STOP_WIDEN_VERSION
         return True
 
@@ -3261,6 +3264,11 @@ class StockMonitor(hass.Hass):
                 # Bestehende Position vor 0.5.1: einmalige Migrationsprüfung.
                 if 'stop_atr_fix_version' not in saved[t]:
                     state[t]['stop_atr_fix_version'] = None
+                # 0.6.1: Der Default enthält bereits den aktuellen Lockerungs-
+                # Marker. Ohne diese Zeile erbte jede bestehende Position ihn
+                # und die einmalige Lockerung wurde still übersprungen.
+                if saved[t].get('stop_widen_version') != self.STOP_WIDEN_VERSION:
+                    state[t]['stop_widen_version'] = None
                 if state[t].get("fixed_role") in ("Core", "Swing") and not self.watchlist[t].get("strategy"):
                     if t not in self.auto_role_history:
                         self.auto_role_history[t] = {
@@ -6553,27 +6561,31 @@ class StockMonitor(hass.Hass):
 
     REBALANCE_MIN_SCORE_GAP = 15
 
-    def _rebalance_candidate(self, holdings: list, watch: list, depot_val: float, investable: float,
-                             sectors: dict) -> dict | None:
-        """Regelwerk-Vorauswahl einer Umschichtung: schwächste Depotposition → stärkstes Kaufsignal.
+    REBALANCE_MAX_COST_PCT = 3.0   # Gebühren + Steuer max. 3 % des Umschichtungsbetrags
 
-        Nur wenn das freie Kapital für den Kaufplan nicht reicht, der Score-
-        Abstand groß genug ist, beide Orders über dem Mindestbetrag liegen und
-        das Sektor-Limit nicht gerissen wird. Die KI gibt eine Zweitmeinung.
+    def _rebalance_candidate(self, holdings: list, watch: list, depot_val: float, investable: float,
+                             sectors: dict) -> dict:
+        """Regelwerk-Vorauswahl einer Umschichtung (0.6.1).
+
+        Liefert immer ein Ergebnis: entweder einen Vorschlag ('line', 'ai_note')
+        oder eine Begründung, warum keine Umschichtung sinnvoll ist ('line' mit
+        'none'=True). Umschichtung ist auch bei ausreichendem Cash möglich, wenn
+        eine Depotposition klar schwächer ist als ein Watchlist-Kaufsignal.
         """
         cfg = style_config(self.get_investment_style())
+        none = lambda why: {'none': True, 'line': f"- \U0001F504 **Umschichtung:** keine sinnvoll – {why}", 'ai_note': ''}
         sources = []
         for t, it, sh in holdings:
             if it.get('is_etf') or self._is_crypto_symbol(t):
                 continue
             sig = it.get('signal') or {}
             if sig.get('sell_stage') == 4 or sig.get('is_buy'):
-                continue
+                continue  # Stoppverkauf läuft ohnehin bzw. Titel ist selbst Kaufkandidat
             sc = int((it.get('pillars') or {}).get('total') or 0)
             pv = float(it.get('pos_value') or 0.0)
             if pv < self.minimum_order_amount(t):
-                continue
-            if sc < cfg['score_b'] or sig.get('sell_category') == 'review':
+                continue  # Kleinstposition: eigene Regel
+            if sc < cfg['score_b'] or sig.get('sell_category') in ('review', 'reduce', 'strategic'):
                 sources.append((sc, t, it, sh, pv))
         targets = []
         for t, it in watch:
@@ -6583,13 +6595,17 @@ class StockMonitor(hass.Hass):
             sc = int((it.get('pillars') or {}).get('total') or 0)
             if sc >= cfg['score_a']:
                 targets.append((sc, t, it))
-        if not sources or not targets:
-            return None
+        if not sources:
+            return none(f"kein Depotwert unter Klasse B (Score < {cfg['score_b']}) oder mit Prüf-/Reduzieren-Signal.")
+        if not targets:
+            return none(f"kein Watchlist-Titel mit Kaufsignal ab Klasse A (Score ≥ {cfg['score_a']}).")
         sources.sort(key=lambda x: x[0])
         targets.sort(key=lambda x: -x[0])
         s_sc, s_t, s_it, s_sh, s_pv = sources[0]
+        reasons = []
         for t_sc, t_t, t_it in targets:
             if t_sc - s_sc < self.REBALANCE_MIN_SCORE_GAP:
+                reasons.append(f"Score-Abstand {s_t} {s_sc} → {t_t} {t_sc} nur {t_sc - s_sc} Punkte (mind. {self.REBALANCE_MIN_SCORE_GAP})")
                 continue
             zones = t_it.get('zones') or {}
             stop = float(t_it.get('active_stop_loss') or (t_it.get('signal') or {}).get('active_stop_loss') or 0)
@@ -6597,40 +6613,52 @@ class StockMonitor(hass.Hass):
                                                 (t_it.get('signal') or {}).get('tranche_mult') or 1.0, depot_val,
                                                 False, t_t)
             need = float(plan.get('total_amount') or 0.0)
-            if need <= 0 or investable >= need:
-                continue  # genug freies Kapital – keine Umschichtung nötig
-            gap = need - max(0.0, investable)
+            if need <= 0:
+                reasons.append(f"für {t_t} ergibt sich kein ausführbarer Kaufplan")
+                continue
             px = float(s_it.get('price') or 0.0)
             if px <= 0:
                 continue
-            qty = min(float(s_sh), math.ceil(gap / px))
+            # Umschichtungsbetrag = Kaufplan des Ziels (unabhängig vom freien Cash),
+            # höchstens die ganze schwache Position.
+            qty = min(float(s_sh), math.ceil(need / px))
             proceeds = qty * px
             if proceeds < self.minimum_order_amount(s_t):
+                reasons.append(f"Verkaufserlös {s_t} unter dem Mindestbetrag")
                 continue
             rest_val = (float(s_sh) - qty) * px
             if 0 < rest_val < self.minimum_order_amount(s_t):
                 qty, proceeds = float(s_sh), float(s_sh) * px  # Rest unter Mindestbetrag: komplett
             t_sector = self.get_sector(t_t)
-            new_sector_pct = ((sectors.get(t_sector, 0.0) + need) / max(1.0, depot_val)) * 100.0
-            if new_sector_pct > self.sector_limit_pct:
+            s_sector = self.get_sector(s_t)
+            sec_val = sectors.get(t_sector, 0.0) + need - (proceeds if s_sector == t_sector else 0.0)
+            if (sec_val / max(1.0, depot_val)) * 100.0 > self.sector_limit_pct:
+                reasons.append(f"Sektor-Limit {self._fmt_pct(self.sector_limit_pct, signed=False, decimals=0)} bei {t_t} würde überschritten")
                 continue
             bi = float((self.watchlist.get(s_t) or {}).get('buy_in') or 0.0)
             gain = (px - bi) * qty if bi > 0 else 0.0
-            tax = max(0.0, gain) * self.tax_rate
+            tax = max(0.0, gain) * float(getattr(self, 'tax_rate', 0.26375) or 0.0)
             fees = self._fee_for_ticker(s_t) + self._fee_for_ticker(t_t)
+            cost_pct = (tax + fees) / max(1.0, proceeds) * 100.0
+            if cost_pct > self.REBALANCE_MAX_COST_PCT:
+                reasons.append(f"Kosten {s_t} → {t_t} (Gebühren + Steuer) {self._fmt_pct(cost_pct, signed=False, decimals=1)} des Betrags, mehr als {self._fmt_pct(self.REBALANCE_MAX_COST_PCT, signed=False, decimals=0)}")
+                continue
             tax_txt = (f"Steuer ca. {self._fmt_eur(tax, decimals=0)} (vor Freibetrag/Verlusttopf)" if tax > 0
                        else (f"realisiert Verlust ca. {self._fmt_eur(abs(gain), decimals=0)} (mindert Steuer)" if gain < 0 else "keine Steuer"))
+            cash_ok = investable >= need
+            why = ("Cash würde für den Kauf reichen, das Kapital ist in der schwachen Position aber schlechter angelegt"
+                   if cash_ok else
+                   f"freies Kapital {self._fmt_eur(investable, decimals=0)} reicht für den Kaufplan ({self._fmt_eur(need, decimals=0)}) nicht")
             qty_s = self._fmt_de_number(qty, decimals=4, trim=True)
-            line = (f"- 🔄 **Umschichtung prüfen:** {s_it.get('name', s_t)} ({s_t}, Score {s_sc}) → "
+            line = (f"- \U0001F504 **Umschichtung prüfen:** {s_it.get('name', s_t)} ({s_t}, Score {s_sc}) → "
                     f"{t_it.get('name', t_t)} ({t_t}, Score {t_sc}) · {qty_s} Stück {s_t}{self._order_timing_hint(s_t)} verkaufen "
                     f"(≈ {self._fmt_eur(proceeds, decimals=0)}), dann {t_t} laut Kaufplan · Gebühren ca. {self._fmt_eur(fees, decimals=0)} · "
-                    f"{tax_txt}. KI-Einschätzung siehe Abschnitt 6.")
+                    f"{tax_txt} · Grund: {why}. KI-Einschätzung siehe Abschnitt 6.")
             ai_note = (f"{qty_s} Stück {s_it.get('name', s_t)} ({s_t}, DEPOT, Score {s_sc}, Signal: {s_it.get('recommendation', '')}) verkaufen "
                        f"(≈ {self._fmt_eur(proceeds, decimals=0)}, {tax_txt}), um {t_it.get('name', t_t)} ({t_t}, WATCHLIST, Score {t_sc}, Kaufsignal) "
-                       f"zu kaufen; freies Kapital {self._fmt_eur(investable, decimals=0)} reicht für den Kaufplan "
-                       f"({self._fmt_eur(need, decimals=0)}) nicht.")
-            return {'line': line, 'ai_note': ai_note, 'source': s_t, 'target': t_t}
-        return None
+                       f"zu kaufen; {why}.")
+            return {'none': False, 'line': line, 'ai_note': ai_note, 'source': s_t, 'target': t_t}
+        return none((reasons[0] + ".") if reasons else "kein passendes Paar gefunden.")
 
     def build_morning_briefing(self, evaluated_items: dict, scanner_opps: list[dict] | None = None) -> str:
         now=datetime.now(); budget,tranche=self.get_budget_and_tranche(); reserve=self.get_cash_reserve_pct()
@@ -6700,8 +6728,6 @@ class StockMonitor(hass.Hass):
         if len(scanner)==1:scanner.append('- Keine Scanner-Kandidaten.')
         depot_t=[t for t,_,_ in holdings];watch_t=[t for t,_ in watch]
         rebalance=self._rebalance_candidate(holdings,watch,depot_val,investable,sectors)
-        if rebalance:
-            d_actions.append(rebalance['line'])
         review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100,
                                                       rebalance_note=(rebalance or {}).get('ai_note',''))
         disagreements=self._briefing_ai_disagreements(evaluated_items)
@@ -6716,7 +6742,7 @@ class StockMonitor(hass.Hass):
             earnings=' **Quartalszahlen Depotwert (≤7 Tage)**' if t in depot_t and 'earn' in str(c.get('title','')).lower() and (it.get('days_to_earnings') is not None and 0<=it['days_to_earnings']<=7) else ''
             terms.append(f"- {self._fmt_event_date(d)}: **{it.get('name',t)} ({t})** – {c.get('title')}{earnings}")
         if len(terms)==1:terms.append('- Keine festen relevanten Termine erfasst.')
-        dsec=['#### 1. Depot-Aktionen']+(d_actions or ['- ✅ Keine bestätigten Depot-Aktionen.'])
+        dsec=['#### 1. Depot-Aktionen']+(d_actions or ['- ✅ Keine bestätigten Depot-Aktionen.'])+[rebalance['line']]
         wsec=['#### 2. Watchlist-Aktionen']+(w_actions or ['- ✅ Keine kaufbereiten Watchlist-Titel.'])
         risksec=['#### 4. Risiken']+(risks[:8] or ['- ✅ Keine akuten Sperren oder Prüffälle.'])
         self.last_gemini_portfolio_review=review
@@ -8037,10 +8063,28 @@ class StockMonitor(hass.Hass):
     def calculate_rr_ratio(self, entry_price: float, target_price: float, stop_loss: float, order_fee_eur: float | None = None, qty: float | None = None) -> float:
         """CRV inklusive Kauf- und Verkaufsgebühr."""
         fee = 1.0 if order_fee_eur is None else max(0.0, float(order_fee_eur))
+        if stop_loss is None or float(entry_price) <= 0 or float(entry_price) - float(stop_loss) <= 0:
+            return 0.0  # Stopp auf/über dem Einstieg: CRV nicht definiert
         use_qty = float(qty) if qty is not None and qty > 0 else max(1.0, 1000.0 / max(0.01, entry_price))
         risk = max(10 ** -eur_decimals(entry_price), (entry_price - stop_loss) * use_qty + (2.0 * fee))
         reward = max(0.0, (target_price - entry_price) * use_qty - (2.0 * fee))
-        return round(reward / risk, 2)
+        return round(min(self.CRV_DISPLAY_CAP, reward / risk), 2)
+
+    CRV_DISPLAY_CAP = 20.0
+
+    def _fmt_crv(self, rr: float | None, price: float | None = None, stop: float | None = None) -> str:
+        """CRV-Anzeige: kein Fantasiewert bei Stopp am/über dem Kurs."""
+        try:
+            if price is not None and stop is not None and float(stop) >= float(price):
+                return "– (Stopp auf/über Kurs)"
+            v = float(rr)
+        except (TypeError, ValueError):
+            return "–"
+        if v <= 0:
+            return "–"
+        if v >= self.CRV_DISPLAY_CAP:
+            return f"> {self._fmt_de_number(self.CRV_DISPLAY_CAP, decimals=0)}:1"
+        return f"{self._fmt_de_number(v, decimals=2)}:1"
 
     def calculate_swing_stop_and_crv(
         self, price: float, zones: dict, support: float | None, atr: float | None,
@@ -8435,7 +8479,7 @@ class StockMonitor(hass.Hass):
                  f"| Kauf 1 / Stopp | {self._fmt_eur(zones.get('buy_1'))} / **{self._fmt_eur(stop)}** |",
                  f"| Preisalarme | {alert_text} |",
                  f"| Ziele | {self._fmt_eur(zones.get('sell_1'))} · {self._fmt_eur(zones.get('sell_2'))} · {self._fmt_eur(zones.get('sell_3'))} |",
-                 f"| CRV inkl. Gebühren | {self._fmt_de_number(rr_ratio, decimals=2)}:1 |",
+                 f"| CRV inkl. Gebühren | {self._fmt_crv(rr_ratio, price if buy_in > 0 else (zones.get('buy_1') or price), stop)} |",
                  f"| Score Q · B · W · M · R | {pillars.get('total', '–')} ({pillars.get('quality', '–')} · {pillars.get('valuation', '–')} · {pillars.get('growth', '–')} · {pillars.get('momentum', '–')} · {pillars.get('risk', '–')}) |", ""]
         ev_risk = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
         if ev_risk:
