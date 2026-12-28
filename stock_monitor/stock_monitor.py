@@ -1,4 +1,4 @@
-# StockMonitor v0.6.2
+# StockMonitor v0.6.3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.6.2"
+    BUILD_VERSION = "0.6.3"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -435,6 +435,9 @@ class StockMonitor(hass.Hass):
         self._market_lock = threading.Lock()
         self._market_rerun_pending = threading.Event()
         self._scanner_lock = threading.Lock()
+        self._scanner_guard = threading.Lock()
+        self._scanner_run_gen = 0
+        self._scanner_active_gen = None
         self._plot_lock = threading.Lock()
         self._state_guard = threading.RLock()
         # Inkrementelle Tabellen: Zeilen-Cache je Titel und Render-Kontext
@@ -634,7 +637,7 @@ class StockMonitor(hass.Hass):
                         "vol_profile": {
                             "role": _role,
                             "label": "Standard",
-                            "atr_sl_mult": 2.5,
+                            "atr_sl_mult": 3.0,
                             "tsl_activate_pct": 12.0,
                             "tsl_drop_pct": 9.0,
                             "target_pcts": (0.14, 0.25, 0.38),
@@ -1116,10 +1119,26 @@ class StockMonitor(hass.Hass):
 
     STOP_ATR_FIX_VERSION = "0.5.1-atr-gap-fix-v1"
     # 0.6.0: breitere Stopps (vereinbart 28.12.2026)
-    STOP_ATR_MULT_CORE = 3.5
+    # 0.6.3: einheitlich 3 × ATR, Abstand 10 % bis Obergrenze je Rolle
+    STOP_ATR_MULT_CORE = 3.0
     STOP_ATR_MULT_SWING = 3.0
     STOP_ATR_MULT_CRYPTO = 3.0
     STOP_MIN_DISTANCE = 0.10          # mindestens 10 % unter dem Referenzkurs
+    STOP_MAX_DISTANCE_CORE = 0.20     # höchstens 20 % (Core)
+    STOP_MAX_DISTANCE_SWING = 0.25    # höchstens 25 % (Swing)
+    STOP_MAX_DISTANCE_CRYPTO = 0.30   # höchstens 30 % (Krypto)
+    STOP_CAP_VERSION = "0.6.3-capped-stop-v1"
+    SCANNER_MAX_SECONDS = 600         # Scanner-Gesamtlimit (10 Minuten)
+    SCANNER_YF_TIMEOUT = 20           # Zeitlimit je Yahoo-Sammelabfrage (Sekunden)
+
+    def _stop_max_distance(self, vol_prof: dict | None = None, role: str | None = None,
+                           is_crypto: bool | None = None) -> float:
+        vp = vol_prof or {}
+        crypto = bool(vp.get("is_crypto")) if is_crypto is None else bool(is_crypto)
+        if crypto:
+            return self.STOP_MAX_DISTANCE_CRYPTO
+        r = str(role or vp.get("role") or "Core").strip().lower()
+        return self.STOP_MAX_DISTANCE_SWING if r == "swing" else self.STOP_MAX_DISTANCE_CORE
     TSL_ATR_MULT_CORE = 3.2
     TSL_ATR_MULT_SWING = 2.5
     STOP_WIDEN_VERSION = "0.6.1-wide-stop-v2"
@@ -1140,7 +1159,7 @@ class StockMonitor(hass.Hass):
         if a is None or a <= 0 or px is None or px <= 0:
             return False  # erst mit gültiger ATR migrieren
         changed = False
-        ref = min(float(buy_in), px) if buy_in and buy_in > 0 else px
+        ref = px  # 0.6.3: nie vom Kaufkurs (PLTR-Fall), immer vom aktuellen Kurs
         sup = support if (support is not None and float(support) < ref) else None
         old = self._finite_number(state.get('anchored_stop'))
         if old is not None:
@@ -1153,7 +1172,8 @@ class StockMonitor(hass.Hass):
         old_floor = self._finite_number(state.get('tsl_floor'))
         if old_floor is not None:
             peak = max(float(state.get('peak_price') or px), px)
-            cand_t = self.compute_atr_structure_tsl(px, peak, None, a, support, (vol_prof or {}).get('role', 'Core'))
+            cand_t = self.compute_atr_structure_tsl(px, peak, None, a, support, (vol_prof or {}).get('role', 'Core'),
+                                                    is_crypto=bool((vol_prof or {}).get('is_crypto')))
             if cand_t < old_floor:
                 state['tsl_floor'] = cand_t
                 state['tsl_widen_prev'] = old_floor
@@ -1166,6 +1186,69 @@ class StockMonitor(hass.Hass):
         else:
             self.log(f"Stopp-Lockerung {ticker}: keine Änderung nötig (Stopp bereits im 0.6-Modell)", level="DEBUG")
         state['stop_widen_version'] = self.STOP_WIDEN_VERSION
+        return True
+
+    def _recap_stops_once(self, state: dict, ticker: str, price: float,
+                          atr: float | None, support: float | None, vol_prof: dict) -> bool:
+        """0.6.3: einmalige Neuberechnung aller Stopps (3 × ATR, 10 % bis 20/25/30 %).
+
+        Darf Stopps senken UND anheben (vom Nutzer freigegeben). Referenz ist der
+        aktuelle Kurs bzw. beim Trailing-Stopp das Hoch. Ein bereits gültig
+        unterschrittener Stopp wird nicht wegmigriert. STOP_ANCHOR_VERSION bleibt.
+        """
+        if state.get('stop_cap_version') == self.STOP_CAP_VERSION:
+            return False
+        a = self._finite_number(atr)
+        px = self._finite_number(price)
+        if a is None or a <= 0 or px is None or px <= 0:
+            return False  # erst mit gültiger ATR migrieren
+        vp = vol_prof or {}
+        dec = eur_decimals(px)
+        tol = 10 ** -dec
+        changed = False
+        old = self._finite_number(state.get('anchored_stop'))
+        if old is not None:
+            if px <= old:
+                self.log(f"Stopp-Neuberechnung {ticker}: übersprungen – Kurs {self._fmt_eur(px)} liegt bereits unter dem gültigen Stopp {self._fmt_eur(old)}.")
+            else:
+                sup = support if (support is not None and float(support) < px) else None
+                cand = self._cap_new_stop_below_price(self.calculate_smart_sl(px, sup, a, vp), px)
+                if abs(cand - old) >= tol:
+                    state['anchored_stop'] = cand
+                    state['stop_cap_prev'] = old
+                    self.log(f"Stopp-Neuberechnung {ticker}: {self._fmt_eur(old)} → {self._fmt_eur(cand)} "
+                             f"({self._fmt_de_number((px - cand) / px * 100.0, decimals=1)} % unter Kurs; 3 × ATR, 10 % bis "
+                             f"{self._fmt_de_number(self._stop_max_distance(vp) * 100.0, decimals=0)} %)")
+                    changed = True
+        old_floor = self._finite_number(state.get('tsl_floor'))
+        if old_floor is not None:
+            if px <= old_floor:
+                self.log(f"Trailing-Neuberechnung {ticker}: übersprungen – Kurs {self._fmt_eur(px)} liegt bereits unter dem Trailing-Stopp {self._fmt_eur(old_floor)}.")
+            else:
+                # Trailing-Faktoren bleiben; ergänzt wird nur die Obergrenze vom Hoch.
+                peak = max(float(state.get('peak_price') or px), px)
+                max_d = self._stop_max_distance(vp)
+                if peak * (1.0 - max_d) >= px * 0.995:
+                    # Kurs liegt schon weiter als die Obergrenze unter dem Hoch:
+                    # Trailing ab aktuellem Kurs neu starten statt sofort auszulösen.
+                    self.log(f"Trailing-Neuberechnung {ticker}: Kurs {self._fmt_eur(px)} liegt mehr als "
+                             f"{self._fmt_de_number(max_d * 100.0, decimals=0)} % unter dem Hoch {self._fmt_eur(peak)} – Trailing startet ab aktuellem Kurs neu.")
+                    state['peak_price'] = round(px, 2)
+                    state['tsl_peak_prev'] = peak
+                    peak = px
+                    changed = True
+                cand_t = max(old_floor, round(peak * (1.0 - max_d), 2))
+                cand_t = self._cap_new_stop_below_price(cand_t, px)
+                if abs(cand_t - old_floor) >= tol:
+                    state['tsl_floor'] = cand_t
+                    state['tsl_cap_prev'] = old_floor
+                    self.log(f"Trailing-Neuberechnung {ticker}: {self._fmt_eur(old_floor)} → {self._fmt_eur(cand_t)} (Hoch {self._fmt_eur(peak)})")
+                    changed = True
+        if changed:
+            state.pop('stop_breach_at', None)
+            state.pop('stop_breach_price', None)
+            state['trailing_stop'] = False
+        state['stop_cap_version'] = self.STOP_CAP_VERSION
         return True
 
     def _correct_legacy_tight_stops_once(self, state: dict, ticker: str, peak: float,
@@ -2975,6 +3058,7 @@ class StockMonitor(hass.Hass):
         atr: float | None,
         support: float | None,
         role: str,
+        is_crypto: bool = False,
     ) -> float:
         a = atr if (atr is not None and atr > 0) else (current_peak * 0.035)
         if role == "Core":
@@ -2987,6 +3071,10 @@ class StockMonitor(hass.Hass):
             # Struktur darf den volatilen Trailing-Stopp niemals über die
             # ATR-basierte Schutzlinie ziehen (VKTX-Fehler in 0.5.0).
             candidate_sl = round(max(0.01, min(atr_line, struct_line)), 2)
+
+        # 0.6.3: Obergrenze vom Hoch (Core 20 %, Swing 25 %, Krypto 30 %).
+        max_d = self._stop_max_distance(role=role, is_crypto=is_crypto)
+        candidate_sl = round(max(candidate_sl, float(current_peak) * (1.0 - max_d)), 2)
 
         if prev_floor is not None:
             return round(max(float(prev_floor), candidate_sl), 2)
@@ -4920,11 +5008,37 @@ class StockMonitor(hass.Hass):
             self.log("Chancen-Scanner läuft bereits – überspringe doppelten Start.")
             return
         self.log("Starte Chancen-Scanner (Core 20+10+10 & Swing 20+10+10)...")
-        threading.Thread(target=self._execute_opportunity_scanner, daemon=True).start()
+        with self._scanner_guard:
+            self._scanner_run_gen += 1
+            gen = self._scanner_run_gen
+            self._scanner_active_gen = gen
+        threading.Thread(target=self._execute_opportunity_scanner, args=(gen,), daemon=True).start()
+        wd = threading.Timer(self.SCANNER_MAX_SECONDS, self._scanner_watchdog, args=(gen,))
+        wd.daemon = True
+        wd.start()
 
+    def _scanner_watchdog(self, gen: int):
+        """Gibt einen hängenden Scanner nach SCANNER_MAX_SECONDS frei."""
+        with self._scanner_guard:
+            if self._scanner_active_gen != gen:
+                return
+            self._scanner_active_gen = None
+            try:
+                self._scanner_lock.release()
+            except RuntimeError:
+                pass
+        self.log(
+            f"Chancen-Scanner nach {self.SCANNER_MAX_SECONDS // 60} Minuten abgebrochen "
+            "(vermutlich hängende Yahoo-Abfrage). Gespeicherter Scanner-Stand bleibt erhalten; ein neuer Start ist möglich.",
+            level="ERROR",
+        )
 
-    def _execute_opportunity_scanner(self):
+    def _execute_opportunity_scanner(self, gen: int | None = None):
         started_scanner = time.monotonic()
+
+        def _check_abort():
+            if gen is not None and self._scanner_active_gen != gen:
+                raise TimeoutError("Scanner-Zeitlimit überschritten – Ergebnisse werden verworfen")
         try:
             self.log("[PERF] Scanner gestartet", level="DEBUG")
             usd_to_eur = self.get_usd_to_eur()
@@ -4962,7 +5076,9 @@ class StockMonitor(hass.Hass):
                 auto_adjust=True,  # bereits bestehendes Scanner-Kursverhalten (yfinance 0.4.0)
                 progress=False,
                 threads=True,
+                timeout=self.SCANNER_YF_TIMEOUT,
             ) if pre_symbols else pd.DataFrame()
+            _check_abort()
 
             def extract_sub_df(df: pd.DataFrame, sym: str) -> pd.DataFrame:
                 if df is None or df.empty:
@@ -5038,10 +5154,13 @@ class StockMonitor(hass.Hass):
                 auto_adjust=True,  # Score-Kalibrierung nach Neuscan bereits bestätigt
                 progress=False,
                 threads=True,
+                timeout=self.SCANNER_YF_TIMEOUT,
             )
+            _check_abort()
 
             tech_map = {}
             for symbol in unique_symbols:
+                _check_abort()
                 try:
                     sub = extract_sub_df(batch_df, symbol)
                     if sub.empty or len(sub) < 20:
@@ -5101,9 +5220,11 @@ class StockMonitor(hass.Hass):
             fund_bundle = {}
             def fetch_fundamentals(sym):
                 return sym, (self.get_fundamentals_cached(sym), self.get_deep_financials_cached(sym))
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            pool = ThreadPoolExecutor(max_workers=3)
+            try:
                 futures = {pool.submit(fetch_fundamentals, sym): sym for sym in tech_map}
                 for future in as_completed(futures):
+                    _check_abort()
                     sym = futures[future]
                     try:
                         _, bundle = future.result()
@@ -5111,6 +5232,10 @@ class StockMonitor(hass.Hass):
                     except Exception as exc:
                         self.log(f"Scanner-Fundamentaldaten {sym}: {exc}", level="WARNING")
                         fund_bundle[sym] = ({}, {})
+            finally:
+                # Bei Abbruch nicht auf hängende Abfragen warten.
+                pool.shutdown(wait=False, cancel_futures=True)
+            _check_abort()
 
             new_scanner_eval_items = {}
             rankings_by_mode = {"Core": [], "Swing": []}
@@ -5432,6 +5557,7 @@ class StockMonitor(hass.Hass):
                 strict_list.sort(key=lambda x: float(x.get("score") or 0), reverse=True)
                 rankings_by_mode[mode] = strict_list[:40]
 
+            _check_abort()
             self.scanner_evaluated_items = new_scanner_eval_items
             self.scanner_pool = {
                 "core_strategy": {"base": strat_pools["Core"]["base"], "dynamic": strat_pools["Core"]["dynamic"], "gemini": strat_pools["Core"]["gemini"]},
@@ -5465,17 +5591,27 @@ class StockMonitor(hass.Hass):
                 "top_picks": core_top + swing_top,
                 "promotions": promotions_all[:4],
             }
+            _check_abort()
             self._atomic_write_json(self.scanner_file, self.scanner_results)
             self.refresh_summary_sensor()
             self.log(
                 f"Chancen-Scanner abgeschlossen ({quote_mode_lbl}): Core ({len(rankings_by_mode['Core'])}/40) & "
                 f"Swing ({len(rankings_by_mode['Swing'])}/40) bewertet."
             )
+        except TimeoutError as e:
+            self.log(f"Chancen-Scanner: {e}", level="WARNING")
         except Exception as e:
             self.log(f"Scanner-Fehler: {e}", level="ERROR")
         finally:
             self.log(f"[PERF] Scanner gesamt: {time.monotonic()-started_scanner:.2f}s", level="INFO")
-            self._scanner_lock.release()
+            with self._scanner_guard:
+                owns = gen is None or self._scanner_active_gen == gen
+                if owns:
+                    self._scanner_active_gen = None
+                    try:
+                        self._scanner_lock.release()
+                    except RuntimeError:
+                        pass
 
     @staticmethod
     def _short_company_name(raw, limit: int = 36) -> str:
@@ -5536,7 +5672,7 @@ class StockMonitor(hass.Hass):
         s_icon = "🟢" if sc >= 70 else ("🟡" if sc >= 45 else "🔴")
         return (
             f"{idx}. [**{p['name']}**](#info-{sym}) {'[➕](#add-' + sym + ')' if sym not in self.watchlist else ""} ({sym}){st_str}{(' · *' + tier_badge + '*') if tier_badge else ''} · **{self._fmt_eur(p['price'])}** · "
-            f"{s_icon} **{sc}/100** (Q:{p['quality']} B:{p['valuation']} W:{p.get('growth', '–')} M:{p['momentum']} R:{p['risk']}) · RSI {rsi_s}{rr_s}{crv_badge}{fv_str}"
+            f"{s_icon} **{sc}/100** (Q:{p['quality']} B:{p['valuation']} W:{p.get('growth') if p.get('growth') is not None else 'neu scannen'} M:{p['momentum']} R:{p['risk']}) · RSI {rsi_s}{rr_s}{crv_badge}{fv_str}"
             + (f" · **KI:** {p.get('reason')}" if p.get("tier") == "gemini" and p.get("reason") else "")
         )
 
@@ -5620,8 +5756,10 @@ class StockMonitor(hass.Hass):
 
         header_lines = [
             f"*Stand: {upd} Uhr · Datenbasis: **{q_mode}** · Titel antippen für Detailanalyse*\n",
-            "### 🏛️ Core – Neue Chancen",
         ]
+        if any(isinstance(p, dict) and p.get("growth") is None for p in (core_list + swing_list)):
+            header_lines.append("⚠️ **Neuer Scan nötig** – dieser Scanner-Stand stammt aus einer Version ohne Säule W (Wachstum).\n")
+        header_lines.append("### 🏛️ Core – Neue Chancen")
         core_new = self._scanner_new_candidates(core_list)
         for i, p in enumerate(core_new[:3], 1):
             seen = ""
@@ -8133,29 +8271,27 @@ class StockMonitor(hass.Hass):
     def calculate_smart_sl(
         self, price: float, support: float | None, atr: float | None, vol_prof: dict | None = None
     ) -> float:
-        mult = float((vol_prof or {}).get("atr_sl_mult", 2.5))
-        a = atr if (atr is not None and atr > 0) else (price * 0.04)
-        floor_factor = 1.0 - self.STOP_MIN_DISTANCE
-        if (vol_prof or {}).get("is_crypto"):
-            # Krypto: mindestens 3x ATR und 10 % Abstand vom Referenzkurs,
-            # bei belastbarer Struktur ggf. weiter darunter.
+        """0.6.3: Stopp = Kurs − 3 × ATR, Abstand mindestens 10 %, höchstens
+        Core 20 % / Swing 25 % / Krypto 30 %. Eine nahe Unterstützung darf den
+        Stopp nur innerhalb dieser Grenzen tiefer legen."""
+        px = float(price)
+        dec = eur_decimals(px) if px > 0 else 2
+        min_px = 10 ** -dec
+        if px <= 0:
+            return min_px
+        vp = vol_prof or {}
+        mult = float(vp.get("atr_sl_mult", self.STOP_ATR_MULT_CORE))
+        if vp.get("is_crypto"):
             mult = max(self.STOP_ATR_MULT_CRYPTO, mult)
-            raw_stop = min(price - mult * a, price * floor_factor)
-            if support is not None and 0 < support < price * .985:
-                struct_stop = support - .5 * a
-                if struct_stop >= price * .55:
-                    raw_stop = min(raw_stop, struct_stop)
-            return round(max(10 ** -eur_decimals(price), raw_stop), eur_decimals(price))
-        atr_stop = round(max((10 ** -eur_decimals(price)), price - mult * a), eur_decimals(price))
-
-        if support is not None and support < price * 0.985 and a > 0:
-            struct_stop = round(max((10 ** -eur_decimals(price)), support - 0.5 * a), eur_decimals(price))
-            diff_in_atr = abs(struct_stop - atr_stop) / a
-            if diff_in_atr <= 1.25:
-                atr_stop = min(atr_stop, struct_stop)
-        # Mindestabstand 10 % (Core und Swing gleich).
-        atr_stop = min(atr_stop, price * floor_factor)
-        return round(max((10 ** -eur_decimals(price)), atr_stop), eur_decimals(price))
+        a = atr if (atr is not None and atr > 0) else (px * 0.04)
+        stop = px - mult * a
+        if support is not None and 0 < support < px * 0.985:
+            struct_stop = support - 0.5 * a
+            if abs(struct_stop - stop) / a <= 1.25:
+                stop = min(stop, struct_stop)
+        stop = min(stop, px * (1.0 - self.STOP_MIN_DISTANCE))
+        stop = max(stop, px * (1.0 - self._stop_max_distance(vp)))
+        return round(max(min_px, stop), dec)
 
     def calculate_rr_ratio(self, entry_price: float, target_price: float, stop_loss: float, order_fee_eur: float | None = None, qty: float | None = None) -> float:
         """CRV inklusive Kauf- und Verkaufsgebühr."""
@@ -8206,12 +8342,12 @@ class StockMonitor(hass.Hass):
             min_tech_sl = round(max(min_px, entry - 2.2 * a), precision)
             max_tech_sl = round(max(min_px, entry - 1.2 * a), precision)
             # 0.6.0: Auch Breakouts nutzen den einheitlichen Abstand
-            # (3 × ATR, mind. 10 %); ein engerer Technik-Stopp entfällt.
+            # (3 × ATR, 10–25 %); ein engerer Technik-Stopp entfällt.
             active_sl = base_pullback_sl
-            stop_mode_lbl = "Breakout-Stopp (3 ATR / mind. 10 %)"
+            stop_mode_lbl = "Breakout-Stopp (3 ATR / 10–25 %)"
         else:
             active_sl = base_pullback_sl
-            stop_mode_lbl = ("Krypto-Stopp (mind. 3 ATR / 10 %)" if (vol_prof or {}).get("is_crypto")
+            stop_mode_lbl = ("Krypto-Stopp (3 ATR / 10–30 %)" if (vol_prof or {}).get("is_crypto")
                              else "Pullback-Stopp (Support/ATR)")
         raw_t1 = float(zones.get("sell_1") or (entry * 1.14))
         raw_t2 = float(zones.get("sell_2") or (entry * 1.25))
@@ -12024,6 +12160,8 @@ class StockMonitor(hass.Hass):
                             state_changed = True
                         if self._widen_stops_once(t_state, ticker, price, buy_in, atr, support, vol_prof):
                             state_changed = True
+                        if self._recap_stops_once(t_state, ticker, price, atr, support, vol_prof):
+                            state_changed = True
                         anchored_stop, anchored_stop_triggered, stop_reanchored = self._update_anchored_stop_state(
                             t_state, price, buy_in, support, atr, vol_prof
                         )
@@ -12057,7 +12195,8 @@ class StockMonitor(hass.Hass):
                                     and 0 <= peak_f - floor_check < a_check
                                     and not t_state.get("tsl_gap_fix_v2")):
                                 candidate = self.compute_atr_structure_tsl(
-                                    price, peak_f, None, atr, support, vol_prof.get("role", "Core"))
+                                    price, peak_f, None, atr, support, vol_prof.get("role", "Core"),
+                                    is_crypto=bool(vol_prof.get("is_crypto")))
                                 if candidate < floor_check:
                                     t_state["tsl_pre_fix"] = floor_check
                                     t_state["tsl_fix_at"] = datetime.now(timezone.utc).isoformat()
@@ -12074,6 +12213,7 @@ class StockMonitor(hass.Hass):
                                 atr=atr,
                                 support=support,
                                 role=vol_prof.get("role", "Core"),
+                                is_crypto=bool(vol_prof.get("is_crypto")),
                             )
                             if prev_floor is None or abs(new_floor - float(prev_floor)) >= 0.01:
                                 t_state["tsl_floor"] = new_floor
