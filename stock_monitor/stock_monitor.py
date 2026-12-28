@@ -1,4 +1,4 @@
-# StockMonitor v0.6.1
+# StockMonitor v0.6.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.6.1"
+    BUILD_VERSION = "0.6.2"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1606,7 +1606,7 @@ class StockMonitor(hass.Hass):
                 "crv": it_d.get("rr_ratio"),
                 "swing_crv": it_d.get("rr_ratio") if (it_d.get("vol_profile") or {}).get("role") == "Swing" else None,
                 "rolle": (it_d.get("vol_profile") or {}).get("role"),
-                "verwaesserung_1j_pct": deep.get("dilution_yoy_pct"),
+                "verwaesserung_geschaeftsjahr_pct": deep.get("dilution_yoy_pct"),
                 "dcf_fair_value_eur": fv.get("dcf_fair_value_eur") if fv.get("has_intrinsic_fv") else None,
                 "analysten_konsens_eur": fv.get("analyst_consensus_eur"),
                 "regelwerk": it_d.get("recommendation"),
@@ -2188,6 +2188,7 @@ class StockMonitor(hass.Hass):
                     "ts": now_ts,
                     "text": text,
                     "verdict": verdict or "",
+                    "stop_eur": self._finite_number(latest_item.get("active_stop_loss")),
                 }
                 self._save_gemini_disk_cache(disk_c)
                 if self.selected_info_ticker == ticker:
@@ -2266,6 +2267,11 @@ class StockMonitor(hass.Hass):
         entry_thesis = t_state.get("entry_thesis") or {}
         depot_ctx = self._compute_ticker_depot_context(ticker, item)
         smart_sl_eur = float(item.get("active_stop_loss") or self.calculate_smart_sl(item.get("zones", {}).get("buy_1") or item.get("price", 0.0), item.get("support"), item.get("atr"), vol_prof))
+        try:
+            news_7d = [f"{n.get('date') or ''} · {n.get('source') or ''}: {n.get('headline') or ''}".strip(" ·:")
+                       for n in (self._get_feed_news_7d(ticker) or [])[:5]]
+        except Exception:
+            news_7d = []
         eff_gso_earnings = item.get("days_to_earnings")
         if eff_gso_earnings is None:
             for y_ev in self._get_yahoo_calendar_events_30d(ticker):
@@ -2341,10 +2347,15 @@ class StockMonitor(hass.Hass):
             "fundamental_und_liquiditaet": {
                 "forward_kgv": fund.get("forward_pe"),
                 "peg_ratio": fund.get("peg_ratio"),
-                "umsatzwachstum_yoy": fund.get("revenue_growth"),
+                "umsatzwachstum_letztes_quartal_ggue_vorjahresquartal": fund.get("revenue_growth"),
+                "geschaeftsjahr_ende_aktuell": deep.get("fy_period_latest"),
+                "geschaeftsjahr_ende_vorjahr": deep.get("fy_period_prev"),
+                "geschaeftsjahre_vergleichbar": deep.get("fy_comparable"),
+                "geschaeftsjahr_hinweis": deep.get("fy_issue"),
+                "umsatzwachstum_geschaeftsjahr_pct": deep.get("rev_growth_fy_pct"),
                 "umsatz_je_aktie_usd": deep.get("rev_per_share"),
-                "umsatzwachstum_je_aktie_1j_pct": deep.get("rev_per_share_growth_pct"),
-                "umsatzwachstum_je_aktie_3j_pct": deep.get("rev_per_share_3y_pct"),
+                "umsatzwachstum_je_aktie_geschaeftsjahr_pct": deep.get("rev_per_share_growth_pct"),
+                "umsatzwachstum_je_aktie_3_geschaeftsjahre_pct": deep.get("rev_per_share_3y_pct"),
                 "gewinnwachstum_yoy": fund.get("earnings_growth"),
                 "operative_marge": fund.get("operating_margins"),
                 "operativer_cashflow_usd": deep.get("ocf"),
@@ -2366,7 +2377,7 @@ class StockMonitor(hass.Hass):
                 "aktienzahl_aktuell": deep.get("shares_end_latest"),
                 "aktienzahl_vor_1j": deep.get("shares_end_1y_ago"),
                 "aktienzahl_vor_3j": deep.get("shares_end_3y_ago"),
-                "verwaesserung_1j_pct": deep.get("dilution_yoy_pct"),
+                "verwaesserung_geschaeftsjahr_pct": deep.get("dilution_yoy_pct"),
                 "verwaesserung_3j_pct": deep.get("dilution_3y_pct"),
                 "ebitda_wachstum_yoy_pct": deep.get("ebitda_growth_yoy_pct"),
                 "fundamentaldaten_abrufzeit": fund.get("retrieved_at"),
@@ -2403,6 +2414,7 @@ class StockMonitor(hass.Hass):
             },
             "stockmonitor_regelwerk_empfehlung": item.get("recommendation"),
             "alternativen_im_monitor": self._ai_alternatives_context(exclude=ticker),
+            "news_letzte_7_tage": news_7d,
             "bereits_angezeigte_termine": [
                 f"{c.get('date') or ''}: {c.get('title') or ''}".strip(': ')
                 for c in (self._get_active_catalysts_for_ticker(ticker, item.get("days_to_earnings")) or [])[:6]
@@ -2438,8 +2450,12 @@ class StockMonitor(hass.Hass):
             "solange der Widerspruch nicht aufgelöst ist.\n"
             "3. Kapitalproduktivität & Verwässerung: Prüfe bei hohem CapEx oder hoher Aktienzahl-Veränderung (z. B. > 40 %) immer: "
             "OCF, CapEx, FCF/Aktie absolut ($/Aktie aktuell, vor 1J und vor 3J – verwende keine Prozentwerte beim FCF/Aktie, wenn null/Vorzeichenwechsel!), "
-            "Umsatzwachstum/Aktie (1J & 3J) sowie ob Übernahmen (M&A), Kapitalerhöhungen, SBC oder Datenlücken die Aktienzahl beeinflussen. "
-            "Bei Biotech-Unternehmen mit negativem EBITDA sind Cashbestand und Cash-Runway entscheidend.\n"
+            "Umsatzwachstum/Aktie (Geschäftsjahr & 3 Geschäftsjahre) sowie ob Übernahmen (M&A), Kapitalerhöhungen, SBC oder Datenlücken die Aktienzahl beeinflussen. "
+            "Bei Biotech-Unternehmen mit negativem EBITDA sind Cashbestand und Cash-Runway entscheidend. "
+            "ZEITRÄUME: 'umsatzwachstum_letztes_quartal_ggue_vorjahresquartal' ist ein Quartalswert; Umsatzwachstum Geschäftsjahr, "
+            "Umsatz je Aktie und Verwässerung beziehen sich auf das Geschäftsjahr bis 'geschaeftsjahr_ende_aktuell'. Nenne bei jeder "
+            "Wachstumszahl ihren Zeitraum und vergleiche nie einen Quartalswert mit einem Geschäftsjahreswert. "
+            "Fehlt ein Wert (null) und steht ein 'geschaeftsjahr_hinweis' da, nenne dafür keine Zahl, sondern den Hinweis.\n"
             "4. Fair Value bei großen Abweichungen (> 40 % Unterschied zwischen Kurs und Base Fair Value) kritisch prüfen: "
             "Lege die Bewertungsmethode, Bear/Base/Bull-Spanne und Modellannahmen offen und weise auf mögliche Modellverzerrungen hin (weder automatisches Kauf- noch Verkaufssignal).\n"
             "5. Herleitung & Begriffstreue bei Kursmarken: Jede in der Handlung genannte Kursmarke MUSS in EUR (€) mit ihrer exakten Quelle "
@@ -2459,6 +2475,8 @@ class StockMonitor(hass.Hass):
             "10. Score: Nenne als Gesamt-Score ausschließlich 'score_gesamt_0_100' (z. B. 53/100); keine anderen oder geschätzten Score-Werte. "
             "11. 'whats_new' und 'why_relevant' (Katalysatoren) beschreiben nur Ereignisse und Nachrichten (Studiendaten, Zulassungen, Aufträge, "
             "Konferenzen, Zahlen, Analysten-Updates) – keine Kennzahlen wie RSI, Performance oder Score. Gibt es keine, schreibe 'Keine konkreten Katalysatoren bekannt.'. "
+            "'Keine neuen Meldungen' o. Ä. nur, wenn 'news_letzte_7_tage' leer ist und auch die Google-Suche nichts findet; "
+            "sonst die wichtigste Meldung daraus in einem Satz deuten. "
             "12. 'counter_argument' muss ein anderes Thema behandeln als 'main_risk' (kein zweites Mal Cash-Verbrauch o. Ä.).\n"
             "13. Branchengerechte Kennzahlen: Cash-Runway nur erwähnen, wenn der Free Cashflow negativ ist; bei profitablen Unternehmen "
             "stattdessen Marge, Free Cashflow, Auftragslage oder Bewertung heranziehen.\n"
@@ -2901,8 +2919,8 @@ class StockMonitor(hass.Hass):
                 "rolle": (it.get("vol_profile") or {}).get("role"),
                 "crv": it.get("rr_ratio"),
                 "swing_crv": it.get("rr_ratio") if (it.get("vol_profile") or {}).get("role") == "Swing" else None,
-                "verwaesserung_1j_pct": deep.get("dilution_yoy_pct"),
-                "umsatzwachstum_yoy": fund.get("revenue_growth"),
+                "verwaesserung_geschaeftsjahr_pct": deep.get("dilution_yoy_pct"),
+                "umsatzwachstum_letztes_quartal_ggue_vorjahresquartal": fund.get("revenue_growth"),
                 "fcf_je_aktie_aktuell_usd": deep.get("fcf_per_share"),
                 "fcf_je_aktie_vor_1j_usd": deep.get("fcf_per_share_1y_ago"),
                 "fcf_je_aktie_1j_pct": deep.get("fcf_per_share_yoy_pct"),
@@ -4063,6 +4081,11 @@ class StockMonitor(hass.Hass):
             "cash_runway_years": None,
             "dilution_yoy_pct": None,
             "dilution_3y_pct": None,
+            "rev_growth_fy_pct": None,
+            "fy_period_latest": None,
+            "fy_period_prev": None,
+            "fy_comparable": None,
+            "fy_issue": None,
             "equity_growth_yoy_pct": None,
             "ebitda_growth_yoy_pct": None,
             "cashflow_period_latest": None,
@@ -4120,11 +4143,21 @@ class StockMonitor(hass.Hass):
                     if len(shares_by_period) >= 2 and float(shares_by_period.iloc[1]) > 0:
                         prev_s = float(shares_by_period.iloc[1])
                         res["shares_end_1y_ago"] = int(prev_s)
-                        res["dilution_yoy_pct"] = round(((cur_s - prev_s) / prev_s) * 100.0, 1)
+                        gap_ok, gap_days = self._fy_gap_ok(shares_by_period.index[0], shares_by_period.index[1])
+                        res["fy_period_latest"] = self._fy_label(shares_by_period.index[0])
+                        res["fy_period_prev"] = self._fy_label(shares_by_period.index[1])
+                        res["fy_comparable"] = gap_ok
+                        if gap_ok:
+                            res["dilution_yoy_pct"] = round(((cur_s - prev_s) / prev_s) * 100.0, 1)
+                        else:
+                            res["fy_issue"] = self._fy_gap_text(res['fy_period_prev'], res['fy_period_latest'], gap_days)
+                            self.log(f"Finanzdaten {ticker}: Jahresvergleich verworfen – {res['fy_issue']}.", level="INFO")
                     if len(shares_by_period) >= 4 and float(shares_by_period.iloc[3]) > 0:
                         old_s = float(shares_by_period.iloc[3])
                         res["shares_end_3y_ago"] = int(old_s)
-                        res["dilution_3y_pct"] = round(((cur_s - old_s) / old_s) * 100.0, 1)
+                        ok3, _d3 = self._fy_gap_ok(shares_by_period.index[0], shares_by_period.index[3], years=3)
+                        if ok3:
+                            res["dilution_3y_pct"] = round(((cur_s - old_s) / old_s) * 100.0, 1)
 
                 eq_row = next((r for r in ("Stockholders Equity", "Total Equity Gross Minority Interest") if r in bs.index), None)
                 if eq_row:
@@ -4188,22 +4221,48 @@ class StockMonitor(hass.Hass):
                         res["ebitda_growth_yoy_pct"] = round(((cur_eb - prev_eb) / abs(prev_eb)) * 100.0, 1)
 
                 rev_row = next((r for r in ("Total Revenue", "Operating Revenue") if r in inc.index), None)
-                if rev_row and not shares_by_period.empty:
-                    rev_series = inc.loc[rev_row].dropna().astype(float).sort_index(ascending=False)
-                    common_rev_periods = sorted(rev_series.index.intersection(shares_by_period.index), reverse=True)
-                    if common_rev_periods:
-                        rev_ps = []
-                        for period in common_rev_periods:
-                            period_shares = float(shares_by_period.loc[period])
-                            if period_shares > 0:
-                                rev_ps.append(float(rev_series.loc[period]) / period_shares)
-                        if rev_ps:
-                            cur_rps = rev_ps[0]
-                            res["rev_per_share"] = round(cur_rps, 2)
-                            if len(rev_ps) >= 2 and rev_ps[1] > 0:
-                                res["rev_per_share_growth_pct"] = round(((cur_rps - rev_ps[1]) / rev_ps[1]) * 100.0, 1)
-                            if len(rev_ps) >= 4 and rev_ps[3] > 0:
-                                res["rev_per_share_3y_pct"] = round(((cur_rps - rev_ps[3]) / rev_ps[3]) * 100.0, 1)
+                rev_series = (inc.loc[rev_row].dropna().astype(float).sort_index(ascending=False)
+                              if rev_row else pd.Series(dtype=float))
+                # 0.6.2: Jahresumsatzwachstum aus derselben GuV, nur zwischen
+                # direkt aufeinanderfolgenden, vollen Geschäftsjahren.
+                if len(rev_series) >= 2 and float(rev_series.iloc[1]) > 0:
+                    ok_r, days_r = self._fy_gap_ok(rev_series.index[0], rev_series.index[1])
+                    if ok_r and not self._flow_period_full(rev_series.index, 1):
+                        ok_r = False
+                        _pp = rev_series.index[2]
+                        res["fy_issue"] = (f"Vorjahr bis {self._fy_label(rev_series.index[1])} war ein verkürztes Geschäftsjahr "
+                                           f"(ab {self._fy_label(_pp)}) – Umsätze nicht vergleichbar")
+                        self.log(f"Finanzdaten {ticker}: Jahresvergleich verworfen – {res['fy_issue']}.", level="INFO")
+                        days_r = None
+                    if ok_r:
+                        res["rev_growth_fy_pct"] = round((float(rev_series.iloc[0]) / float(rev_series.iloc[1]) - 1.0) * 100.0, 1)
+                    elif days_r is not None and not res.get("fy_issue"):
+                        res["fy_issue"] = self._fy_gap_text(self._fy_label(rev_series.index[1]), self._fy_label(rev_series.index[0]), days_r)
+                        self.log(f"Finanzdaten {ticker}: Jahresvergleich verworfen – {res['fy_issue']}.", level="INFO")
+                if not rev_series.empty and not shares_by_period.empty:
+                    rps_by_period = {}
+                    for period in rev_series.index:
+                        if period in shares_by_period.index and float(shares_by_period.loc[period]) > 0:
+                            rps_by_period[period] = float(rev_series.loc[period]) / float(shares_by_period.loc[period])
+                    periods = sorted(rps_by_period, reverse=True)
+                    if periods:
+                        p0 = periods[0]
+                        cur_rps = rps_by_period[p0]
+                        res["rev_per_share"] = round(cur_rps, 2)
+                        # Nur mit dem direkt vorangehenden Abschluss vergleichen –
+                        # fehlt dort die Aktienzahl, kein Wert (statt Vergleich mit 2 Jahren früher).
+                        rev_periods = list(rev_series.index)
+                        if p0 in rev_periods and rev_periods.index(p0) + 1 < len(rev_periods):
+                            p1 = rev_periods[rev_periods.index(p0) + 1]
+                            ok1, _ = self._fy_gap_ok(p0, p1)
+                            ok1 = ok1 and self._flow_period_full(rev_periods, rev_periods.index(p1)) and self._flow_period_full(rev_periods, rev_periods.index(p0))
+                            if ok1 and p1 in rps_by_period and rps_by_period[p1] > 0:
+                                res["rev_per_share_growth_pct"] = round((cur_rps / rps_by_period[p1] - 1.0) * 100.0, 1)
+                        if p0 in rev_periods and rev_periods.index(p0) + 3 < len(rev_periods):
+                            p3 = rev_periods[rev_periods.index(p0) + 3]
+                            ok3r, _ = self._fy_gap_ok(p0, p3, years=3)
+                            if ok3r and p3 in rps_by_period and rps_by_period[p3] > 0:
+                                res["rev_per_share_3y_pct"] = round((cur_rps / rps_by_period[p3] - 1.0) * 100.0, 1)
 
             has_any = any(res.get(k) is not None for k in ("fcf", "ocf", "shares_end_latest", "rev_per_share"))
             res["retrieval_status"] = "ok" if (has_any and res["periods_aligned"]) else ("partial" if has_any else "empty")
@@ -4213,6 +4272,44 @@ class StockMonitor(hass.Hass):
             res["retrieval_status"] = "error"
             self.log(f"Deep-Financials-Fehler ({ticker}): {e}", level="DEBUG")
         return self.deep_financials_cache.get(ticker, res)
+
+    @staticmethod
+    def _fy_label(period) -> str:
+        try:
+            return pd.Timestamp(period).strftime("%d.%m.%Y")
+        except Exception:
+            return str(period)[:10]
+
+    @staticmethod
+    def _fy_gap_text(older_lbl: str, newer_lbl: str, days: int) -> str:
+        why = "Zwischenabschluss fehlt" if days > 400 else "verkürztes Geschäftsjahr"
+        return f"Abschlüsse {older_lbl} und {newer_lbl} liegen {days} Tage auseinander ({why}) – kein Vorjahresvergleich"
+
+    @classmethod
+    def _flow_period_full(cls, periods, i: int) -> bool:
+        """Umsatz einer Periode deckt ein volles Jahr ab, wenn der Vorgänger-Abschluss ~1 Jahr davor liegt.
+        Ohne bekannten Vorgänger wird ein volles Jahr angenommen."""
+        periods = list(periods)
+        if i + 1 >= len(periods):
+            return True
+        days = int(abs((pd.Timestamp(periods[i]) - pd.Timestamp(periods[i + 1])).days))
+        return days >= 330
+
+    @staticmethod
+    def _fy_gap_ok(newer, older, years: int = 1) -> tuple[bool, int]:
+        """Zwei Jahresabschlüsse sind nur vergleichbar, wenn ein volles Jahr dazwischen liegt.
+
+        1 Jahr: 330–400 Tage; 3 Jahre: 3 × 365 ± 60 Tage. Verkürzte Übergangs-
+        jahre (Geschäftsjahresumstellung) würden das Wachstum sonst verzerren.
+        """
+        try:
+            days = int(abs((pd.Timestamp(newer) - pd.Timestamp(older)).days))
+        except Exception:
+            return False, 0
+        if years == 1:
+            return 330 <= days <= 400, days
+        target = 365 * years
+        return abs(days - target) <= 60, days
 
     def _get_sector_dcf_params(self, ticker: str) -> tuple[float, float]:
         sec = self.get_sector(ticker).lower()
@@ -8556,16 +8653,22 @@ class StockMonitor(hass.Hass):
                          else 'nicht belastbar')
             dcf_value += (f" (WACC {self._fmt_pct(assumptions.get('wacc_pct'), signed=False)}, "
                           f"Wachstum {self._fmt_pct(assumptions.get('prognose_wachstum_jahr1_pct'), signed=False)})")
+            fy_lbl = f" {str((deep_fin or {}).get('fy_period_latest') or '')[-4:]}" if (deep_fin or {}).get('fy_period_latest') else ""
+            fy_bad = (deep_fin or {}).get('fy_comparable') is False
+            def fy_cell(v):
+                return 'Zeiträume nicht vergleichbar' if (v is None and (fy_bad or (deep_fin or {}).get('fy_issue'))) else self._fmt_pct(v)
             runway_label = ('nicht relevant (FCF positiv)' if self._finite_number(fcf) is not None and float(fcf) > 0
                             else (f"{self._fmt_de_number(deep_fin.get('cash_runway_years'), decimals=1)} Jahre"
                                   if self._finite_number(deep_fin.get('cash_runway_years')) is not None else '–'))
             lines += [
             "",
             "### 4. Fundamentaldaten", "| Kennzahl | Wert |", "|---|---:|",
-            f"| Umsatzwachstum | {self._fmt_pct(revenue_growth * 100.0 if revenue_growth is not None else None)} |",
+            f"| Umsatzwachstum letztes Quartal (ggü. Vorjahresquartal) | {self._fmt_pct(revenue_growth * 100.0 if revenue_growth is not None else None)} |",
+            f"| Umsatzwachstum Geschäftsjahr{fy_lbl} | {fy_cell(deep_fin.get('rev_growth_fy_pct'))} |",
+            f"| Umsatz je Aktie Geschäftsjahr | {fy_cell(deep_fin.get('rev_per_share_growth_pct'))} |",
             f"| Marge | {self._fmt_pct(operating_margin * 100.0 if operating_margin is not None else None)} |",
             f"| Free Cashflow | {self._fmt_market_cap(fcf, fundamentals.get('financial_currency')) if fcf is not None else '–'} |",
-            f"| Verwässerung | {self._fmt_pct(dilution)} |",
+            f"| Verwässerung Geschäftsjahr (Aktienzahl) | {fy_cell(dilution)} |",
             f"| Cash-Runway | {runway_label} |",
             f"| Marktkapitalisierung | {self._fmt_market_cap(fundamentals.get('market_cap'), fundamentals.get('financial_currency'))} |",
             "", "### 5. Bewertung", "| Kennzahl | Wert |", "|---|---:|",
@@ -8634,9 +8737,33 @@ class StockMonitor(hass.Hass):
         if not self.license_client.has_active_subscription(): lines.append("🔒 *Abo-Feature.*")
         elif ai_text:
             stamp = datetime.fromtimestamp(ai_ts).strftime('%d.%m., %H:%M Uhr') if ai_ts else 'unbekannt'
-            lines.extend([f"**KI-Stand {stamp}**", "", ai_text])
+            lines.extend([f"**KI-Stand {stamp}**", ""])
+            stop_hint = self._ai_stop_mismatch_hint(ticker, ai_text, stop, disk_cache)
+            if stop_hint:
+                lines.extend([stop_hint, ""])
+            lines.append(ai_text)
         else: lines.append("⏳ *KI-Zweitmeinung wird im Hintergrund erstellt.*")
         return "\n".join(lines)
+
+    def _ai_stop_mismatch_hint(self, ticker: str, ai_text: str, current_stop, disk_cache: dict | None) -> str:
+        """Hinweis, wenn die KI-Analyse mit einem anderen Stopp als dem aktuellen gerechnet hat."""
+        cur = self._finite_number(current_stop)
+        if cur is None or cur <= 0:
+            return ""
+        entry = (disk_cache or {}).get(str(ticker).upper()) if isinstance(disk_cache, dict) else None
+        ki_stop = self._finite_number((entry or {}).get("stop_eur")) if isinstance(entry, dict) else None
+        if ki_stop is None:
+            # Ältere Analysen ohne gespeicherten Stopp: im Text genannten Stopp lesen.
+            m = re.search(r"Stopp[^0-9\n]{0,25}?(\d{1,3}(?:\.\d{3})*,\d{2,4})\s*€", ai_text or "")
+            if m:
+                try:
+                    ki_stop = float(m.group(1).replace(".", "").replace(",", "."))
+                except ValueError:
+                    ki_stop = None
+        if ki_stop is None or ki_stop <= 0 or abs(ki_stop - cur) / cur < 0.005:
+            return ""
+        return (f"⚠️ *Stopp seit der KI-Analyse geändert: KI rechnete mit {self._fmt_eur(ki_stop)}, aktuell gilt "
+                f"{self._fmt_eur(cur)}. Für eine aktuelle Einschätzung „🔄 Neu bewerten“ antippen.*")
 
     def _markdown_to_clean_html(self, md_text: str) -> str:
         def fmt_inline(txt: str) -> str:
