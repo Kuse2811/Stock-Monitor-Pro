@@ -1,4 +1,4 @@
-# StockMonitor v0.6.3
+# StockMonitor v0.6.4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.6.3"
+    BUILD_VERSION = "0.6.4"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1638,7 +1638,7 @@ class StockMonitor(hass.Hass):
         if not allowed_ai:
             self._gemini_qa_lock.release()
             self.last_gemini_qa_question = question
-            self.last_gemini_qa_answer = f"⚠️ *{ai_msg}*"
+            self.last_gemini_qa_answer = self._ai_block_msg(ai_msg)
             self._save_last_qa()
             self.refresh_summary_sensor()
             return
@@ -1910,6 +1910,8 @@ class StockMonitor(hass.Hass):
                 json_mode=False, use_thinking=False, enable_search=False,
             )
         if not txt:
+            if used_model == self.AI_LICENSE_DENIED:
+                return "🔒 *KI-Frage nicht verfügbar – Lizenz/Abo inaktiv.*"
             return f"⚠️ *Keine Antwort von Gemini erhalten ({used_model}).*"
         if search_unavailable:
             # Prevent unverified old information being labeled as confirmed.
@@ -2046,6 +2048,13 @@ class StockMonitor(hass.Hass):
                         if he.code in (503, 504) and retry_idx < 1:
                             time.sleep(2.0)
                             continue
+                        if he.code in (401, 403):
+                            # 0.6.4: Server lehnt die Lizenz ab -> Status sofort neu prüfen,
+                            # nicht bis zur nächsten 15-Minuten-Prüfung warten.
+                            self.log(f"🔒 KI nicht verfügbar – Lizenzserver lehnt die Anfrage ab (HTTP {he.code}); "
+                                     "Lizenzstatus wird sofort neu geprüft.", level="WARNING")
+                            self._license_recheck_async(f"KI-Proxy HTTP {he.code}")
+                            return None, self.AI_LICENSE_DENIED, False
                         self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
                         return None, f"Proxy HTTP {he.code}", False
                     except Exception as e:
@@ -2619,6 +2628,8 @@ class StockMonitor(hass.Hass):
                       f"Daten: {json.dumps(payload_summary, ensure_ascii=False)}")
         raw_txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
         if not raw_txt:
+            if used_model == self.AI_LICENSE_DENIED:
+                return "🔒 *KI-Analyse nicht verfügbar – Lizenz/Abo inaktiv.*", ""
             return f"⚠️ *Gemini-Analyse aktuell nicht erreichbar ({used_model}) – bitte kurz auf **Neu bewerten** klicken.*", ""
 
         ts_str = datetime.now().strftime("%H:%M")
@@ -5741,6 +5752,13 @@ class StockMonitor(hass.Hass):
         swing_list = self.scanner_results.get("swing_ranking", [])
         promotions = self.scanner_results.get("promotions", [])
 
+        if not self.license_client.has_active_subscription():
+            # 0.6.4: gespeicherte Ranglisten ohne Abo ausblenden (bleiben gespeichert).
+            return (
+                "🔒 *Chancen-Scanner ist ein Abo-Feature – Basis-Funktionen (Depot, Watchlist, Kurse, Zonen & Signale) sind aktiv.*",
+                "",
+                "",
+            )
         if not core_list and not swing_list:
             locked_m = str(self.scanner_results.get("locked_message") or "").strip()
             if locked_m:
@@ -5840,7 +5858,9 @@ class StockMonitor(hass.Hass):
                 if self._market_lock.locked():
                     self.log("Fast-Tick übersprungen: Vollbewertung läuft.", level="DEBUG")
                     return
-                symbols = [t for t in self.watchlist if self.is_active_market_window() or self._is_crypto_symbol(t)]
+                # 0.6.4: im Demo-Modus nur die angezeigten Titel abfragen.
+                eff_wl = self._get_effective_watchlist()
+                symbols = [t for t in eff_wl if self.is_active_market_window() or self._is_crypto_symbol(t)]
                 if not symbols:
                     self.log("Fast-Tick: keine derzeit handelbaren Titel; Kursstand unverändert.", level="DEBUG")
                     return
@@ -5882,8 +5902,12 @@ class StockMonitor(hass.Hass):
                         item["pnl_eur"] = (px - buy_in) * shares if shares > 0 and buy_in > 0 else None
                         item["pnl_pct"] = ((px / buy_in) - 1) * 100 if buy_in > 0 and shares > 0 else None
                     total_depot = sum(float(it.get("pos_value") or 0) for it in self.last_evaluated_items.values() if it)
+                    # 0.6.4: Kaufwert nur aus den bewerteten (angezeigten) Titeln –
+                    # sonst im Demo-Modus stark negatives Gesamt-G&V.
                     total_cost = sum(float(cfg.get("buy_in") or 0) * float(cfg.get("shares") or 0)
-                                     for cfg in self.watchlist.values() if float(cfg.get("buy_in") or 0) > 0)
+                                     for t_c, cfg in self.watchlist.items()
+                                     if t_c in self.last_evaluated_items and self.last_evaluated_items.get(t_c)
+                                     and float(cfg.get("buy_in") or 0) > 0 and float(cfg.get("shares") or 0) > 0)
                     if total_depot > 0:
                         total_pnl = total_depot - total_cost
                         percent = 100 * total_pnl / total_cost if total_cost > 0 else 0
@@ -6452,7 +6476,7 @@ class StockMonitor(hass.Hass):
 
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="briefing_portfolio_review")
         if not allowed_ai:
-            return f"⚠️ *{ai_msg}*"
+            return self._ai_block_msg(ai_msg)
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="briefing_portfolio_review", units=1)
 
@@ -6963,10 +6987,16 @@ class StockMonitor(hass.Hass):
         if len(scanner)==1:scanner.append('- Keine Scanner-Kandidaten.')
         depot_t=[t for t,_,_ in holdings];watch_t=[t for t,_ in watch]
         rebalance=self._rebalance_candidate(holdings,watch,depot_val,investable,sectors)
-        review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100,
-                                                      rebalance_note=(rebalance or {}).get('ai_note',''))
-        disagreements=self._briefing_ai_disagreements(evaluated_items)
-        ai=['#### 6. KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen von KI und Regelwerk**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
+        if self.license_client.has_active_subscription():
+            review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100,
+                                                          rebalance_note=(rebalance or {}).get('ai_note',''))
+            disagreements=self._briefing_ai_disagreements(evaluated_items)
+            ai=['#### 6. KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen von KI und Regelwerk**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
+        else:
+            # 0.6.4: ohne Abo nur der Sperrhinweis – kein Abweichungsblock.
+            review=self.ABO_LOCK_MD
+            ai=['#### 6. KI-Zweitmeinung', self.ABO_LOCK_MD]
+            scanner=['#### 5. Scanner-Fokus', self.ABO_LOCK_MD]
         events=[]
         for t,it in [(t,it) for t,it,_ in holdings]+watch:
             for c in self._get_active_catalysts_for_ticker(t,it.get('days_to_earnings')):
@@ -6984,6 +7014,19 @@ class StockMonitor(hass.Hass):
         self.last_briefing_compact_md='### Heute zu tun\n\n'+'\n'.join((d_actions+w_actions)[:3] or ['- ✅ Nichts zu tun.'])
         return self._normalize_briefing_markdown(self._de_display_text('\n\n'.join('\n'.join(c) for c in (
             [f"### 🌅 {now.strftime('%d.%m.%Y · %H:%M Uhr')}"],dsec,wsec,capital,risksec,scanner,ai,terms))))
+
+    def _lock_abo_sections_md(self, md_text) -> str:
+        """0.6.4: Abo-Inhalte eines gespeicherten Briefings nur für die Anzeige
+        sperren (Scanner-Fokus, KI-Zweitmeinung, KI-Konflikthinweise). Die
+        gespeicherte Fassung bleibt unverändert."""
+        text = str(md_text or "")
+        if not text:
+            return text
+        for head in ("#### 5. Scanner-Fokus", "#### 6. KI-Zweitmeinung"):
+            text = re.sub(re.escape(head) + r"\n.*?(?=\n#### \d+\. |\Z)",
+                          head + "\n" + self.ABO_LOCK_MD + "\n", text, flags=re.S)
+        text = text.replace(" ↔️ KI/Regelwerk unterschiedlich – bitte prüfen.", "")
+        return re.sub(r"\n{3,}", "\n\n", text)
 
     @staticmethod
     def _normalize_briefing_markdown(md_text: str) -> str:
@@ -11845,6 +11888,13 @@ class StockMonitor(hass.Hass):
         self._last_summary_attrs = summary_attrs
         self.set_state("sensor.stock_watchlist_summary", state=len(self.watchlist), attributes=summary_attrs)
 
+        pro_ok = self.license_client.has_active_subscription()
+        briefing_md = self.last_morning_briefing_md if pro_ok else self._lock_abo_sections_md(self.last_morning_briefing_md)
+        briefing_compact_md = self.last_briefing_compact_md if pro_ok else self._lock_abo_sections_md(self.last_briefing_compact_md)
+        review_md = self.last_gemini_portfolio_review if pro_ok else (self.ABO_LOCK_MD if self.last_gemini_portfolio_review else "")
+        qa_md = self.last_gemini_qa_answer
+        if not pro_ok and qa_md and not str(qa_md).lstrip().startswith("🔒"):
+            qa_md = "🔒 *KI-Frage ist ein Abo-Feature.*"
         content_sensors = {
             "sensor.stock_monitor_depot_actionable": ("StockMonitor Handlungsbedarf im Depot", "markdown", depot_actionable_md),
             "sensor.stock_monitor_buy_opportunities": ("StockMonitor Kaufgelegenheiten", "markdown", buy_opps_md),
@@ -11854,10 +11904,10 @@ class StockMonitor(hass.Hass):
             "sensor.stock_monitor_scanner_swing": ("StockMonitor Swing-Rangliste", "markdown", scanner_swing_full_md),
             "sensor.stock_monitor_fifo": ("StockMonitor FIFO", "markdown", fifo_tax_md),
             "sensor.stock_monitor_fifo_compact": ("StockMonitor FIFO kompakt", "markdown", fifo_tax_compact_md),
-            "sensor.stock_monitor_briefing": ("StockMonitor Tagesbriefing", "markdown", self.last_morning_briefing_md),
-            "sensor.stock_monitor_briefing_compact": ("StockMonitor Heute zu tun", "markdown", self.last_briefing_compact_md),
-            "sensor.stock_monitor_gemini_review": ("StockMonitor KI-Depotcheck", "markdown", self.last_gemini_portfolio_review),
-            "sensor.stock_monitor_gemini_qa": ("StockMonitor KI-Antwort", "markdown", self.last_gemini_qa_answer),
+            "sensor.stock_monitor_briefing": ("StockMonitor Tagesbriefing", "markdown", briefing_md),
+            "sensor.stock_monitor_briefing_compact": ("StockMonitor Heute zu tun", "markdown", briefing_compact_md),
+            "sensor.stock_monitor_gemini_review": ("StockMonitor KI-Depotcheck", "markdown", review_md),
+            "sensor.stock_monitor_gemini_qa": ("StockMonitor KI-Antwort", "markdown", qa_md),
         }
         for sensor_id, (friendly_name, attrs_tbl) in table_payloads.items():
             self._set_state_if_changed(sensor_id, updated_state, {"friendly_name": friendly_name, **attrs_tbl})
@@ -11890,28 +11940,69 @@ class StockMonitor(hass.Hass):
             if item and item.get("is_actionable"):
                 self.generate_stock_chart(ticker, item, self.get_selected_chart_period())
 
-    def _periodic_license_tick(self, kwargs):
-        prev_pro = bool((self.last_license_status or {}).get("pro_active", (self.last_license_status or {}).get("valid")))
-        prev_base = bool((self.last_license_status or {}).get("base_active"))
-        st = self.license_client.verify_with_server(force=True)
+    AI_LICENSE_DENIED = "Lizenz inaktiv"
+    ABO_LOCK_MD = "🔒 *Abo-Feature.*"
+
+    @staticmethod
+    def _ai_block_msg(msg) -> str:
+        """Sperrhinweis ohne doppeltes Symbol (kein „⚠️ 🔒“)."""
+        txt = str(msg or "").strip()
+        if txt.startswith("🔒"):
+            return f"🔒 *{txt[1:].strip()}*"
+        return f"⚠️ *{txt}*"
+
+    def _apply_license_status(self, st: dict, source: str = "") -> bool:
+        """0.6.4: Status übernehmen; bei Wechsel sofort Übersicht UND Vollbewertung
+        (Demo-Umfang 2+2 bzw. volle Liste ohne Warten auf den nächsten Termin)."""
+        prev = self.last_license_status or {}
+        prev_pro = bool(prev.get("pro_active", prev.get("valid")))
+        prev_base = bool(prev.get("base_active"))
         self.last_license_status = st
         cur_pro = bool(st.get("pro_active", st.get("valid")))
         cur_base = bool(st.get("base_active"))
-        if prev_pro != cur_pro or prev_base != cur_base:
-            self.log(
-                f"Lizenzstatus geändert: Basis={'AKTIV' if cur_base else 'INAKTIV'}, "
-                f"Abo={'AKTIV' if cur_pro else 'INAKTIV'} ({st.get('message')})"
-            )
-            self.refresh_summary_sensor()
+        if prev_pro == cur_pro and prev_base == cur_base:
+            return False
+        self.log(
+            f"Lizenzstatus geändert: Basis={'AKTIV' if cur_base else 'INAKTIV'}, "
+            f"Abo={'AKTIV' if cur_pro else 'INAKTIV'} ({st.get('message')})"
+            + (f" · Auslöser: {source}" if source else "")
+            + " – Vollbewertung wird gestartet."
+        )
+        try:
+            self.save_ui_prefs_cache()
+        except Exception:
+            pass
+        self.refresh_summary_sensor()
+        self.check_market({"reason": "license_change"})
+        return True
+
+    def _license_recheck_async(self, source: str):
+        """Sofortige Lizenzprüfung im Hintergrund (höchstens 1× je 60 s)."""
+        now_ts = time.time()
+        if now_ts - float(getattr(self, "_license_recheck_ts", 0.0) or 0.0) < 60:
+            return
+        self._license_recheck_ts = now_ts
+        def _work():
+            try:
+                self._apply_license_status(self.license_client.verify_with_server(force=True), source)
+            except Exception as e:
+                self.log(f"Sofortige Lizenzprüfung fehlgeschlagen: {e}", level="WARNING")
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _periodic_license_tick(self, kwargs):
+        self._apply_license_status(self.license_client.verify_with_server(force=True), "15-Minuten-Prüfung")
 
     def handle_refresh_license_event(self, event_name, data, kwargs):
         st = self.license_client.verify_with_server(force=True)
-        self.last_license_status = st
-        self.save_ui_prefs_cache()
-        self.refresh_summary_sensor()
+        if not self._apply_license_status(st, "Lizenzstatus neu prüfen"):
+            self.save_ui_prefs_cache()
+            self.refresh_summary_sensor()
+        base_ok = bool(st.get("base_active"))
+        pro_ok = bool(st.get("pro_active", st.get("valid")))
         self.send_ha_push(
             "Lizenzstatus aktualisiert",
-            f"Abo: {'Aktiv (' + str(st.get('plan')) + ')' if st.get('valid') else 'Inaktiv / Basis-Modus'} · {st.get('message')}",
+            f"Basis: {'Aktiv' if base_ok else 'Inaktiv (Demo: 2 Depot / 2 Watchlist)'} · "
+            f"Abo: {'Aktiv' if pro_ok else 'Inaktiv'} · {st.get('message')}",
             category="general",
         )
 
