@@ -23,7 +23,7 @@ def _load_build_version() -> str:
                 return value
         except OSError:
             continue
-    return "0.5.9"
+    return "0.6.0"
 
 
 RUNTIME_VERSION = _load_build_version()

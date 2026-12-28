@@ -188,6 +188,9 @@ views:
 
               - entity: input_button.stock_watchlist_add
                 name: Position speichern
+            - type: markdown
+              content: >-
+                {% set m = state_attr('sensor.stock_monitor_form_status','message') %}{% set t = state_attr('sensor.stock_monitor_form_status','time') %}{{ m if m else 'Ticker wird vor dem Speichern geprüft. Name leer lassen = automatisch.' }}{{ (' · ' ~ t ~ ' Uhr') if (t and m and (m.startswith('✅') or m.startswith('❌'))) else '' }}
             - type: custom:csv-upload-card
               title: Broker-CSV importieren
     - type: conditional
@@ -288,6 +291,9 @@ views:
 
             - entity: input_button.stock_watchlist_add
               name: Position speichern
+          - type: markdown
+            content: >-
+              {% set m = state_attr('sensor.stock_monitor_form_status','message') %}{% set t = state_attr('sensor.stock_monitor_form_status','time') %}{{ m if m else 'Ticker wird vor dem Speichern geprüft. Name leer lassen = automatisch.' }}{{ (' · ' ~ t ~ ' Uhr') if (t and m and (m.startswith('✅') or m.startswith('❌'))) else '' }}
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
     - type: conditional
@@ -388,6 +394,9 @@ views:
 
             - entity: input_button.stock_watchlist_add
               name: Position speichern
+          - type: markdown
+            content: >-
+              {% set m = state_attr('sensor.stock_monitor_form_status','message') %}{% set t = state_attr('sensor.stock_monitor_form_status','time') %}{{ m if m else 'Ticker wird vor dem Speichern geprüft. Name leer lassen = automatisch.' }}{{ (' · ' ~ t ~ ' Uhr') if (t and m and (m.startswith('✅') or m.startswith('❌'))) else '' }}
           - type: custom:csv-upload-card
             title: Broker-CSV importieren
 - title: Analyse
@@ -663,11 +672,11 @@ views:
         icon: mdi:help-circle-outline
       - type: markdown
         content: |
-          <details><summary><strong>📊 Score &amp; 4 Säulen</strong></summary><p><strong>Gesamtbewertung 0–100:</strong> 🟢 ab 70 stark · 🟡 45–69 neutral · 🔴 unter 45 schwach. <strong>Q</strong> Qualität, <strong>B</strong> Bewertung, <strong>M</strong> Momentum und <strong>R</strong> Risiko. Core gewichtet Qualität/Bewertung stärker, Swing Momentum/Risiko. Die Bewertungssäule ist gedeckelt; nicht belastbare DCF-Werte werden nicht als volles Signal verwendet.</p></details>
+          <details><summary><strong>📊 Score &amp; 5 Säulen</strong></summary><p><strong>Gesamtbewertung 0–100:</strong> 🟢 ab 70 stark · 🟡 45–69 neutral · 🔴 unter 45 schwach. <strong>Q Qualität:</strong> Marge, Free Cashflow, EBITDA-Entwicklung, Verwässerung, Eigenkapital. <strong>B Bewertung:</strong> eigener DCF, Forward-KGV, PEG (gedeckelt bei 90). <strong>W Wachstum:</strong> Umsatz- und Gewinnwachstum, Umsatz je Aktie und Analystenprognose (Forward- vs. Vorjahres-Gewinn je Aktie). <strong>M Momentum:</strong> Golden/Death Cross, Kurs über/unter SMA50, MACD, Stärke gegenüber dem S&amp;P 500 (30 Tage) sowie 3- und 6-Monats-Entwicklung; ein überverkaufter RSI wirkt nur im Einstiegssignal. <strong>R Risiko</strong> (hoch = sicher): Verschuldung, Cash-Reichweite, bei Core Beta/Schwankung, bei Swing nur extreme Schwankung. <strong>Gewichtung:</strong> Core Q 30 · B 25 · W 20 · M 15 · R 10 %; Swing Q 10 · B 10 · W 20 · M 35 · R 25 %.</p></details>
 
           <details><summary><strong>🧭 Core, Swing &amp; CRV</strong></summary><p><strong>Core</strong> steht für langfristige Qualitätswerte; das CRV nutzt den Mittelwert aus Ziel 1 und Ziel 2. <strong>Swing</strong> ist trend- und momentumorientiert; das Swing-CRV gewichtet Ziel 1 mit 20 % und Ziel 2 mit 80 %. Bei Watchlist-Titeln startet das CRV an Kauf 1. Kauf- und Verkaufsgebühr fließen ein.</p></details>
 
-          <details><summary><strong>📋 Depot- und Watchlist-Signale</strong></summary><p><strong>Depot:</strong> 🟢 Nachkaufen = weitere Kaufbedingungen erfüllt; ✅ Halten = Position fortführen; 🔍 Prüfen = These, Risiko oder Verkaufskriterium neu bewerten; 🟠 Reduzieren / Teilverkauf = Positionsgröße verkleinern; 🔴 Verkaufen = Verkaufssignal des Regelwerks, auch wenn der letzte Schnellkurs inzwischen wieder über dem Stopp liegt; 🧹 Kleinstposition = wirtschaftlich zu kleine Position. <strong>Watchlist:</strong> 🟢 Kaufen = Kaufsignal bestätigt, Order nur zum angegebenen Limit; 🎯 Kaufbereit = Einstieg vorbereitet, Bestätigung fehlt; 👀 Beobachten = kein Einstieg; ⛔ Gesperrt = Regel verhindert Kauf. KI kann eine abweichende Einschätzung liefern, ausführbare Kaufbeträge bleiben durch das Regelwerk begrenzt.</p></details>
+          <details><summary><strong>📋 Depot- und Watchlist-Signale</strong></summary><p><strong>Depot:</strong> 🟢 Nachkaufen = weitere Kaufbedingungen erfüllt; ✅ Halten = Position fortführen; 🔍 Prüfen = These, Risiko oder Verkaufskriterium neu bewerten; 🟠 Reduzieren / Teilverkauf = Positionsgröße verkleinern; 🔴 Verkaufen = Verkaufssignal des Regelwerks, auch wenn der letzte Schnellkurs inzwischen wieder über dem Stopp liegt; 🧹 Kleinstposition = wirtschaftlich zu kleine Position. <strong>Watchlist:</strong> 🟢 Kaufen = Kaufsignal bestätigt, Order nur zum angegebenen Limit; 🎯 Kaufbereit = Titel qualifiziert und Kaufplan vorbereitet, aber eine Bedingung fehlt noch (z. B. Kurs noch nicht in der Kaufzone, Stabilisierung oder CRV); erst bei 🟢 Kaufen die Order setzen; 👀 Beobachten = kein Einstieg; ⛔ Gesperrt = Regel verhindert Kauf. KI kann eine abweichende Einschätzung liefern, ausführbare Kaufbeträge bleiben durch das Regelwerk begrenzt.</p></details>
 
           <details><summary><strong>🚦 Signale, Marktampel &amp; Sperren</strong></summary><p>Depot: 🟢 Nachkaufen · ✅ Halten · 🔍 Prüfen · 🟠 Teilverkauf · 🔴 Verkaufen · 🧹 Kleinstposition. Watchlist: 🟢 Kaufen · 🎯 Kaufbereit · 👀 Beobachten · ⛔ Gesperrt. <strong>Marktampel Vorsicht</strong> bedeutet: S&amp;P 500 unter SMA200; neue Tranchen werden reduziert. Weniger als 5 Tage vor Quartalszahlen gibt es für neue Titel keinen Kauf. Swing-Positionen ohne ausreichenden Fortschritt werden nach 30 Handelstagen als Zeitstopp zur Prüfung markiert.</p></details>
 
@@ -681,13 +690,19 @@ views:
 
           <details><summary><strong>💶 Ordergebühr &amp; Mindestbetrag je Order</strong></summary><p><strong>Ordergebühr (0 = auto):</strong> zuerst ein Betrag größer 0 im Aktienformular, sonst der Durchschnitt der letzten drei CSV-Käufe/-Verkäufe dieses Titels mit Gebühr über 0 € (Depotüberträge zählen nicht), sonst die Standard-Ordergebühr aus den Einstellungen. Die Gebühr fließt in CRV und Stückzahl ein. <strong>Mindestbetrag je Order</strong> = (Kaufgebühr + Verkaufsgebühr) ÷ „Max. Gebührenanteil (%)“. Beispiel: 1 € je Order und 1 % ergeben mindestens 200 € je Order. Liegt ein Kauf darunter und lassen Tranche, Risikobudget oder Cash keine Erhöhung zu, entsteht kein Kaufsignal. Fiele nach einem Teilverkauf der Rest unter den Mindestbetrag, wird komplett verkauft. Positionen, die insgesamt darunter liegen, gelten als Kleinstposition.</p></details>
 
-          <details><summary><strong>📉 Gestufter Trailing-Stopp</strong></summary><p>Bei ausgelöstem Trailing-Stopp in Gewinnpositionen: unter Klasse B oder bei gebrochener These 100 % verkaufen, Klasse B 50 %, Klasse A 25 % (Grenzen gemäß Anlagestil). Bliebe danach weniger als der Mindestbetrag übrig, wird komplett verkauft. Nach bestätigtem CSV-Teilverkauf beginnt ein neuer Trailing-Stopp ab dem Ausführungskurs. Ein normaler Stopp im Verlust löst weiterhin 100 % Verkauf aus. Stopps steigen regulär nur.</p></details>
+          <details><summary><strong>📉 Gestufter Trailing-Stopp</strong></summary><p>Bei ausgelöstem Trailing-Stopp in Gewinnpositionen: unter Klasse B oder bei gebrochener These 100 % verkaufen, Klasse B 50 %, Klasse A 25 % (Grenzen gemäß Anlagestil). Bliebe danach weniger als der Mindestbetrag übrig, wird komplett verkauft. Nach bestätigtem CSV-Teilverkauf beginnt ein neuer Trailing-Stopp ab dem Ausführungskurs. Ein normaler Stopp im Verlust löst weiterhin 100 % Verkauf aus. Stopps steigen regulär nur (Ausnahme: einmalige Lockerung beim Update auf 0.6.0).</p></details>
 
           <details><summary><strong>📈 Indikatoren</strong></summary><p><strong>RSI 14T</strong> misst Überkauft/Überverkauft. <strong>SMA 50/200</strong> zeigen Trend und Golden/Death Cross. <strong>MACD</strong> misst Trenddynamik. <strong>RS</strong> vergleicht 30 Tage mit dem S&amp;P 500. <strong>ATR</strong> misst Schwankung, <strong>RVOL</strong> ungewöhnliches Volumen. <strong>Beta</strong> beschreibt, wie stark eine Aktie im Vergleich zum Gesamtmarkt schwankt: Beta 1 = etwa wie der Markt; Beta 1,5 = bei 10 % Marktbewegung typischerweise ca. 15 % Aktienbewegung. Einordnung: &lt; 0 gegenläufig; 0 bis &lt; 0,8 ruhiger; 0,8–1,2 ähnlich; &gt; 1,2 stärker als der Markt. Beruht auf historischen Kursen, keine Prognose.</p></details>
 
           <details><summary><strong>💎 Fair Value &amp; Fundamentaldaten</strong></summary><p><strong>DCF</strong> schätzt den inneren Wert aus Cashflows, <strong>WACC</strong> sind Kapitalkosten, <strong>Konsens</strong> ist das durchschnittliche Analystenziel. Ab ±150 % Abweichung gilt der DCF als nicht belastbar. Im Scanner steht z. B. „Kurs 48 % unter DCF“ (günstig) oder „Kurs 107 % über DCF“ (teuer). KGV, Forward-KGV, PEG, KUV, Dividendenrendite, Marktkapitalisierung, 52-Wochen-Abstände und Beta stammen – soweit verfügbar – von Yahoo Finance. Fehlende Werte erscheinen als „–“.</p></details>
 
-          <details><summary><strong>🛡️ Risiko, Stopp &amp; Zonen</strong></summary><p>Der Stopp wird beim Kauf verankert und darf nur steigen. Nach Ziel 1 liegt er mindestens am Einstand. Cash-Reserve, Max. Positionsgewicht, Sektor-Limit und Marktampel begrenzen zusätzliche Käufe. Die maximale Kauftranche bleibt immer Obergrenze.</p></details>
+          <details><summary><strong>🛡️ Risiko, Stopp &amp; Zonen</strong></summary><p><strong>Stoppabstand:</strong> Core 3,5 × ATR, Swing und Krypto 3,0 × ATR, immer mindestens 10 % unter dem Kurs; liegt eine Unterstützung knapp darunter, kann der Stopp etwas tiefer sitzen. Der Anlagestil ändert nicht den Abstand, sondern die Positionsgröße. <strong>Fester Anfangsstopp:</strong> Er wird beim Kauf verankert und zieht nicht mit. Erst ab +15 % (Core) bzw. +12 % (Swing) Gewinn startet der Trailing-Stopp: Core 3,2 × ATR, Swing 2,5 × ATR unter dem Hoch. Nach Ziel 1 liegt der Stopp mindestens am Einstand. Ausgelöst wird sofort bei der ersten Kursabfrage auf oder unter dem Stopp. <strong>Ziele:</strong> jeweils der größere Wert aus Prozentziel und Vielfachem des Stoppabstands R (Core 2 / 3,5 / 6 R, Swing 2 / 3 / 5 R). Liegt Ziel 2 mehr als 10 % über dem 52-Wochen-Hoch bzw. Analystenziel, gibt es kein Kaufsignal. Cash-Reserve, Max. Positionsgewicht, Sektor-Limit und Marktampel begrenzen zusätzliche Käufe.</p></details>
+
+          <details><summary><strong>⚡ Ereignisrisiko (Biotech/Pharma)</strong></summary><p>Bei Studiendaten, FDA-/EMA-Entscheidungen oder Zulassungen kann eine Aktie über Nacht weit unter den Stopp fallen; der Stopp wird dann erst zum nächsten Kurs ausgeführt. Steht ein solcher Termin in den nächsten 30 Tagen an, erscheint der Hinweis „Stopp schützt nicht vor Kurslücke“. Der Kaufplan ist dann so bemessen, dass eine Lücke von −60 % höchstens das Risikobudget kostet, und 5 Tage vor dem Termin gibt es keinen Neukauf.</p></details>
+
+          <details><summary><strong>🔄 Umschichtung</strong></summary><p>Das Briefing schlägt eine Umschichtung nur vor, wenn das freie Kapital für einen Kaufplan nicht reicht, eine Depotposition unter Klasse B liegt oder geprüft werden soll, ein Watchlist-Titel ein Kaufsignal ab Klasse A hat und der Score-Abstand mindestens 15 Punkte beträgt. Beide Orders müssen über dem Mindestbetrag liegen, das Sektor-Limit bleibt eingehalten. Gebühren und eine grobe Steuerschätzung stehen dabei. Die KI-Zweitmeinung bewertet den Vorschlag als „sinnvoll“ oder „nicht sinnvoll“. Opportunitätskosten in der Investmentanalyse sind nur eine Einschätzung, keine Umschichtungsorder.</p></details>
+
+          <details><summary><strong>🔍 Chart-Großansicht</strong></summary><p>Antippen eines Charts öffnet die Großansicht. Zoomen am PC mit dem Mausrad, am Handy mit zwei Fingern; vergrößert lässt sich der Chart verschieben. Doppelklick bzw. Doppeltipp vergrößert oder setzt zurück.</p></details>
 
           <details><summary><strong>🚦 Risikoampel im Cockpit</strong></summary><p>Zeigt je Zeile eine Auffälligkeit: 🛑 Einzeltitel über „Max. Positionsgewicht (%)“ oder Sektor über „Sektor-Limit (%)“, ⚠️ Einzeltitel bis 5 Prozentpunkte unter dem Positionslimit. ETFs zählen nicht als Klumpen. Mehr als drei Hinweise werden gekürzt; alle stehen in der Risikokarte im Portfolio. ✅ bedeutet: alle Limits eingehalten.</p></details>
 

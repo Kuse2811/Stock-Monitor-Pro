@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.6.2-scanner-shadow-observer";
+  const STOCK_MONITOR_UI_VERSION = "0.6.0-chart-zoom";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -125,14 +125,95 @@
         background: "rgba(3, 7, 18, 0.94)",
         boxSizing: "border-box",
         cursor: "zoom-out",
+        overflow: "hidden",
+        touchAction: "none",
       });
       overlay.innerHTML = `
         <button type="button" aria-label="Chart-Vollbild schließen"
           style="position:absolute;top:calc(env(safe-area-inset-top, 0px) + 22px);right:calc(env(safe-area-inset-right, 0px) + 16px);z-index:2;width:48px;height:48px;display:flex;align-items:center;justify-content:center;border:0;border-radius:999px;padding:0;background:#fff;color:#111827;font-size:24px;line-height:1;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.5);touch-action:manipulation">✕</button>
         <img alt="Kurschart in Großansicht"
-          style="display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:default;box-shadow:0 12px 48px rgba(0,0,0,.45);border-radius:10px" />`;
+          draggable="false"
+          style="display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in;box-shadow:0 12px 48px rgba(0,0,0,.45);border-radius:10px;transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-drag:none;touch-action:none" />
+        <div aria-hidden="true" style="position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom, 0px) + 12px);transform:translateX(-50%);color:#cbd5e1;font:12px/1.3 system-ui,sans-serif;opacity:.8;pointer-events:none;text-align:center">Zoomen: Mausrad bzw. zwei Finger · Doppelklick/-tipp: zurücksetzen</div>`;
+      // ---- Zoom & Verschieben (0.6.0): Mausrad am PC, zwei Finger am Handy.
+      const zimg = overlay.querySelector("img");
+      const zs = { scale: 1, x: 0, y: 0, pointers: new Map(), startDist: 0, startScale: 1, startMid: null, startXY: null, moved: false, lastTap: 0 };
+      const MAX_SCALE = 6;
+      const applyZoom = () => {
+        zimg.style.transform = `translate(${zs.x}px, ${zs.y}px) scale(${zs.scale})`;
+        zimg.style.cursor = zs.scale > 1 ? "grab" : "zoom-in";
+      };
+      const resetZoom = () => { zs.scale = 1; zs.x = 0; zs.y = 0; applyZoom(); };
+      // Zoom um einen Bildschirmpunkt (cx, cy) – der Punkt bleibt unter Finger/Maus.
+      const zoomAt = (newScale, cx, cy) => {
+        newScale = Math.max(1, Math.min(MAX_SCALE, newScale));
+        const r = zimg.getBoundingClientRect();
+        const baseLeft = r.left - zs.x, baseTop = r.top - zs.y;
+        const px = (cx - baseLeft - zs.x) / zs.scale;
+        const py = (cy - baseTop - zs.y) / zs.scale;
+        zs.x = cx - baseLeft - px * newScale;
+        zs.y = cy - baseTop - py * newScale;
+        zs.scale = newScale;
+        if (zs.scale <= 1.001) { zs.scale = 1; zs.x = 0; zs.y = 0; }
+        applyZoom();
+      };
+      overlay._smResetZoom = resetZoom;
+      overlay.addEventListener("wheel", (event) => {
+        if (overlay.style.display === "none") return;
+        event.preventDefault();
+        const factor = Math.exp(-event.deltaY * 0.0015);
+        zoomAt(zs.scale * factor, event.clientX, event.clientY);
+      }, { passive: false });
+      zimg.addEventListener("pointerdown", (event) => {
+        zimg.setPointerCapture?.(event.pointerId);
+        zs.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        zs.moved = false;
+        if (zs.pointers.size === 2) {
+          const [a, b] = [...zs.pointers.values()];
+          zs.startDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+          zs.startScale = zs.scale;
+        } else if (zs.pointers.size === 1) {
+          zs.startMid = { x: event.clientX, y: event.clientY };
+          zs.startXY = { x: zs.x, y: zs.y };
+        }
+      });
+      zimg.addEventListener("pointermove", (event) => {
+        if (!zs.pointers.has(event.pointerId)) return;
+        zs.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (zs.pointers.size === 2) {
+          const [a, b] = [...zs.pointers.values()];
+          const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+          zoomAt(zs.startScale * (dist / zs.startDist), (a.x + b.x) / 2, (a.y + b.y) / 2);
+          zs.moved = true;
+        } else if (zs.pointers.size === 1 && zs.scale > 1 && zs.startMid) {
+          const dx = event.clientX - zs.startMid.x, dy = event.clientY - zs.startMid.y;
+          if (Math.abs(dx) + Math.abs(dy) > 3) zs.moved = true;
+          zs.x = zs.startXY.x + dx; zs.y = zs.startXY.y + dy;
+          applyZoom();
+        }
+      });
+      const endPointer = (event) => {
+        zs.pointers.delete(event.pointerId);
+        if (zs.pointers.size === 1) {
+          const [p] = [...zs.pointers.values()];
+          zs.startMid = { x: p.x, y: p.y }; zs.startXY = { x: zs.x, y: zs.y };
+        }
+        if (event.type === "pointerup" && !zs.moved && event.pointerType !== "mouse") {
+          const now = Date.now();
+          if (now - zs.lastTap < 320) { zs.scale > 1 ? resetZoom() : zoomAt(2.5, event.clientX, event.clientY); zs.lastTap = 0; }
+          else zs.lastTap = now;
+        }
+      };
+      zimg.addEventListener("pointerup", endPointer);
+      zimg.addEventListener("pointercancel", endPointer);
+      zimg.addEventListener("dblclick", (event) => {
+        event.preventDefault();
+        zs.scale > 1 ? resetZoom() : zoomAt(2.5, event.clientX, event.clientY);
+      });
+      zimg.addEventListener("click", (event) => event.stopPropagation());
       const close = () => {
         overlay.style.display = "none";
+        resetZoom();
         document.documentElement.style.overflow = overlay.dataset.oldOverflow || "";
       };
       overlay.addEventListener("click", (event) => {
@@ -144,6 +225,7 @@
       document.body.appendChild(overlay);
     }
     const image = overlay.querySelector("img");
+    if (typeof overlay._smResetZoom === "function") overlay._smResetZoom();
     image.src = url;
     const parsed = new URL(url, window.location.href);
     const parts = parsed.pathname.match(/stock_chart_(.+?)_(?:1_Tag|30_Tage|90_Tage|6_Monate|1_Jahr|3_Jahre)\.png$/);
@@ -156,6 +238,7 @@
         const pollFullChart = (attempt) => {
           if (overlay.style.display === "none" || attempt > 10) return;
           const hd = new Image();
+          // HD-Bild hat dieselben Proportionen – Zoomzustand bleibt erhalten.
           hd.onload = () => { if (overlay.style.display !== "none") image.src = hd.src; };
           hd.onerror = () => setTimeout(() => pollFullChart(attempt + 1), 1200);
           hd.src = `${fullPath}?v=${Date.now()}`;
