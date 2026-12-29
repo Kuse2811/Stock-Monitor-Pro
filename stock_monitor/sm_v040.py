@@ -6,9 +6,9 @@ import math
 import re
 
 STYLES = {
-    "Defensiv": {"risk": 1.5, "score_a": 75, "score_b": 65, "crv_core": 2.2, "crv_swing": 1.6, "sell_1": .30, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten.", "ai_rules": "BUY/ADD nur bei Confidence Hoch und intakter These. Bei Verwässerung über 10 % p. a., steigender Nettoverschuldung oder negativem Free Cashflow eher WATCH oder HOLD. Im Zweifel die vorsichtigere Einstufung wählen; Stopps nie ausweiten."},
-    "Ausgewogen": {"risk": 2.0, "score_a": 70, "score_b": 60, "crv_core": 2.0, "crv_swing": 1.4, "sell_1": .25, "prompt": "Chancen und Risiken gleichgewichtig bewerten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Chance und Risiko mindestens ausgeglichen sind. Einzelne Schwächen wie Verwässerung oder negativer Free Cashflow gegen das Wachstum abwägen, nicht isoliert werten."},
-    "Offensiv": {"risk": 2.5, "score_a": 65, "score_b": 55, "crv_core": 1.8, "crv_swing": 1.2, "sell_1": .20, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Wachstum oder Momentum klar überwiegen. Verwässerung oder negativer Free Cashflow sind bei starkem Umsatzwachstum je Aktie allein kein Grund gegen einen Kauf. Stopp-, Positions- und Cash-Grenzen bleiben trotzdem hart."},
+    "Defensiv": {"risk": 1.5, "score_a": 75, "score_b": 65, "crv_core": 2.2, "crv_swing": 1.6, "prompt": "Kapitalerhalt, Liquidität und Risiken vorrangig bewerten.", "ai_rules": "BUY/ADD nur bei Confidence Hoch und intakter These. Bei Verwässerung über 10 % p. a., steigender Nettoverschuldung oder negativem Free Cashflow eher WATCH oder HOLD. Im Zweifel die vorsichtigere Einstufung wählen; Stopps nie ausweiten."},
+    "Ausgewogen": {"risk": 2.0, "score_a": 70, "score_b": 60, "crv_core": 2.0, "crv_swing": 1.4, "prompt": "Chancen und Risiken gleichgewichtig bewerten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Chance und Risiko mindestens ausgeglichen sind. Einzelne Schwächen wie Verwässerung oder negativer Free Cashflow gegen das Wachstum abwägen, nicht isoliert werten."},
+    "Offensiv": {"risk": 2.5, "score_a": 65, "score_b": 55, "crv_core": 1.8, "crv_swing": 1.2, "prompt": "Chancen stärker gewichten, harte Risiko- und Cashgrenzen beibehalten.", "ai_rules": "BUY/ADD ab Confidence Mittel, wenn Wachstum oder Momentum klar überwiegen. Verwässerung oder negativer Free Cashflow sind bei starkem Umsatzwachstum je Aktie allein kein Grund gegen einen Kauf. Stopp-, Positions- und Cash-Grenzen bleiben trotzdem hart."},
 }
 
 def normalize_investment_style(value: str) -> str:
@@ -150,12 +150,6 @@ def tranche_fraction(score: float, crv: float, rsi: float | None, cautious: bool
 def quantity_for_fraction(max_qty: float, fraction: float, crypto: bool = False) -> float:
     val = max(0., float(max_qty) * max(0., min(1., fraction)))
     return round(val, 6) if crypto else float(math.floor(val))
-
-def sell_one_fraction(style: str, score: float) -> float:
-    """Risikoorientierte Variation ±5 Prozentpunkte um den Stil-Basiswert."""
-    base = style_config(style)["sell_1"]
-    adj = .05 if score < 60 else (-.05 if score >= 85 else 0.)
-    return round(max(.10, min(.50, base + adj)), 2)
 
 def normalize_symbol(raw: str) -> str:
     sym = str(raw or '').strip().upper().replace(' ', '')

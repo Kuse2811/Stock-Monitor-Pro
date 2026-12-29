@@ -1,9 +1,9 @@
-# StockMonitor v0.7.0
+# StockMonitor v0.7.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
 from sm_tax_backfill import rebuild_display_sales
-from sm_v040 import STYLES, style_config, normalize_investment_style, eur_decimals, fmt_price, tranche_fraction, sell_one_fraction, normalize_symbol, plausible_quote, rotate_pool, top_base, estimate_tax_years, stock_market_closed, realized_tax_breakdown
+from sm_v040 import STYLES, style_config, normalize_investment_style, eur_decimals, fmt_price, tranche_fraction, normalize_symbol, plausible_quote, rotate_pool, top_base, estimate_tax_years, stock_market_closed, realized_tax_breakdown
 from datetime import datetime, time as dt_time, timedelta, timezone
 import hashlib
 import glob
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.7.0"
+    BUILD_VERSION = "0.7.2"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -316,7 +316,7 @@ class StockMonitor(hass.Hass):
     def initialize(self):
         self.interval_sec = 300  # Volle Bewertung exakt alle fünf Minuten
         self.off_hours_interval_sec = int(self.args.get("off_hours_interval_seconds", 1800))
-        self.gemini_api_key = str(self.args.get("gemini_api_key", "")).strip()
+        self.gemini_api_key = ""  # 0.7.1: KI ausschließlich über den Lizenzserver
         self.gemini_model = str(self.args.get("gemini_model", "gemini-3.8-flash")).strip()
         self.last_market_check_ts = 0.0
         self.briefing_timer_handle = None
@@ -698,12 +698,7 @@ class StockMonitor(hass.Hass):
 
         c_tot = sum(len(self.scanner_pool.get("core_strategy", {}).get(k, {})) for k in ("base", "dynamic", "gemini"))
         s_tot = sum(len(self.scanner_pool.get("swing_strategy", {}).get(k, {})) for k in ("base", "dynamic", "gemini"))
-        proxy_model_lbl = str(self.args.get("gemini_model") or "Server-Standard").strip()
-        ai_mode_status = (
-            f"aktiv ({self.gemini_model})"
-            if self.gemini_api_key
-            else (f"Proxy über Lizenzserver ({proxy_model_lbl})" if (self.license_server_url and self.license_key) else "deaktiviert")
-        )
+        ai_mode_status = "aktiv" if (self.license_server_url and self.license_key) else "deaktiviert"
         self.log(
             f"StockMonitor v{self.BUILD_VERSION} gestartet ({len(self.watchlist)} Titel aktiv, Scanner: Core {c_tot}/40 + Swing {s_tot}/40, "
             f"Reserve: {self.get_cash_reserve_pct()*100:.0f}%, Gemini: {ai_mode_status}, "
@@ -1558,7 +1553,88 @@ class StockMonitor(hass.Hass):
         # Swing +12 %) bzw. über den Einstand nach Ziel 1.
         return float(previous), False, False
 
+    CRV_ANALYST_MIN_COUNT = 3
+    CRV_ANCHOR_MIN_GAP = 0.01   # Anker muss mindestens 1 % über dem Einstieg liegen
+
+    CRV_BREAKOUT_TOL = 0.01      # 0.7.2: Kurs höchstens 1 % unter dem 20-Tage-Hoch = Breakout
+    CRV_NEAR_RES_R = 1.0         # 0.7.2: 20-Tage-Hoch näher als 1,0 R = Widerstand nah
+    CRV_NA_READY_FACTOR = 0.5    # 0.7.2: CRV n/a -> Kaufbereit nur mit halber Tranche
+
+    def _entry_crv_anchor(self, entry: float, fundamentals: dict | None, fx: float | None,
+                          fair_value: dict | None, high_20d: float | None) -> tuple[float | None, str]:
+        """0.7.2: externe Anker (52-Wochen-Hoch, Analystenziel) – niedrigster gültiger Wert.
+
+        Das 20-Tage-Hoch ist kein CRV-Anker mehr, sondern nur Widerstands-Hinweis (Swing-Pullback).
+        """
+        try:
+            e = float(entry)
+        except (TypeError, ValueError):
+            return None, ""
+        if not math.isfinite(e) or e <= 0:
+            return None, ""
+        floor = e * (1.0 + self.CRV_ANCHOR_MIN_GAP)
+        cands = []
+        fund = fundamentals or {}
+        h52 = self._finite_number(fund.get("fifty_two_week_high"))
+        if h52 and h52 > 0:
+            h52_eur = h52 * float(fx or 1.0)
+            if h52_eur > floor:
+                cands.append(("52-Wochen-Hoch", h52_eur))
+        an = self._finite_number((fair_value or {}).get("analyst_consensus_eur"))
+        cnt = self._finite_number(fund.get("analyst_count"))
+        if an and an > floor and (cnt is None or cnt >= self.CRV_ANALYST_MIN_COUNT):
+            cands.append(("Analystenziel", an))
+        if not cands:
+            return None, ""
+        lbl, val = min(cands, key=lambda x: x[1])
+        return round(val, eur_decimals(val)), lbl
+
+    def _attach_crv_anchor(self, zones: dict, entry: float, fundamentals: dict | None, fx: float | None,
+                           fair_value: dict | None, high_20d: float | None) -> dict:
+        z = dict(zones or {})
+        tgt, lbl = self._entry_crv_anchor(entry, fundamentals, fx, fair_value, high_20d)
+        z["crv_anchor_checked"] = True
+        z["crv_target"] = tgt
+        z["crv_anchor_label"] = lbl
+        z["crv_na"] = tgt is None
+        h20 = self._finite_number(high_20d)
+        z["crv_high_20d"] = round(h20, eur_decimals(h20)) if h20 else None
+        z.pop("crv_near_resistance", None)
+        z.pop("crv_setup", None)
+        return z
+
+    def _resolve_swing_resistance(self, zones: dict, entry: float, stop: float | None) -> None:
+        """0.7.2: Swing – Pullback vs. Breakout; 20-Tage-Hoch nur als Hinweis/Sperre.
+
+        Breakout (Einstieg >= 20T-Hoch − 1 %): 20T-Hoch ist kein Ziel, nur höhere Anker zählen.
+        Pullback: liegt das 20T-Hoch weniger als 1,0 R über dem Einstieg -> „Widerstand nah“
+        (Signal höchstens Kaufbereit); sonst nur Hinweis als erstes Teilgewinn-Ziel.
+        """
+        if not isinstance(zones, dict) or not zones.get("crv_anchor_checked"):
+            return
+        zones.pop("crv_near_resistance", None)
+        h20 = self._finite_number(zones.get("crv_high_20d"))
+        try:
+            e = float(entry)
+        except (TypeError, ValueError):
+            return
+        if not h20 or e <= 0:
+            return
+        if e >= h20 * (1.0 - self.CRV_BREAKOUT_TOL):
+            zones["crv_setup"] = "breakout"
+            return
+        zones["crv_setup"] = "pullback"
+        r = (e - float(stop)) if stop is not None else None
+        if r and r > 0 and (h20 - e) < self.CRV_NEAR_RES_R * r:
+            zones["crv_near_resistance"] = h20
+
     def calculate_core_crv(self, entry_price: float, zones: dict, stop_loss: float, ticker: str = "") -> float:
+        if zones.get("crv_anchor_checked"):
+            tgt = zones.get("crv_target")
+            if tgt is None:
+                # CRV n/a: neutral (Mindest-CRV), Signal wird später auf höchstens „Kaufbereit“ begrenzt.
+                return float(style_config(self.get_investment_style())["crv_core"])
+            return self.calculate_rr_ratio(entry_price, float(tgt), stop_loss, self._fee_for_ticker(ticker) if ticker else 1.0)
         target = (float(zones.get("sell_1") or entry_price) + float(zones.get("sell_2") or entry_price)) / 2.0
         return self.calculate_rr_ratio(entry_price, target, stop_loss, self._fee_for_ticker(ticker) if ticker else 1.0)
 
@@ -1861,7 +1937,7 @@ class StockMonitor(hass.Hass):
     def _start_gemini_qa_async(self, question: str):
         if not self._has_ai_access_configured():
             self.last_gemini_qa_question = question
-            self.last_gemini_qa_answer = "⚠️ *Kein `gemini_api_key` und kein aktiver Lizenzserver/Lizenzschlüssel konfiguriert.*"
+            self.last_gemini_qa_answer = "⚠️ *Kein aktiver Lizenzschlüssel konfiguriert – die KI läuft über den Lizenzserver.*"
             self._save_last_qa()
             self.refresh_summary_sensor()
             return
@@ -2119,7 +2195,7 @@ class StockMonitor(hass.Hass):
             "Verwende in der Antwort immer diese echten Kalenderdaten statt 'heute'/'gestern'. "
             + search_instruction
             + "Kombiniere die Treffer mit den uebergebenen Depot-, Watchlist- und Kursdaten. "
-            "Nenne bei Meldungen Datum und Quelle.\n\n"
+            "Nenne bei Meldungen Datum und Quelle als Markdown-Link [Quelle](URL), nie als ausgeschriebene URL.\n\n"
             "Verbindliche Regeln:\n"
             "1. Schreibe Firmennamen und Ticker (z. B. NVIDIA / NVDA) niemals getrennt oder aufgeteilt.\n"
             "2. Trenne klar zwischen DEPOT, WATCHLIST und externen Titeln unter 'zusaetzliche_kurse' (nicht im Depot/Watchlist). "
@@ -2149,13 +2225,14 @@ class StockMonitor(hass.Hass):
         if not txt:
             if used_model == self.AI_LICENSE_DENIED:
                 return "🔒 *KI-Frage nicht verfügbar – Lizenz/Abo inaktiv.*"
-            return f"⚠️ *Keine Antwort von Gemini erhalten ({used_model}).*"
+            return "⚠️ *Keine Antwort von Gemini erhalten.*"
         if search_unavailable:
             # Prevent unverified old information being labeled as confirmed.
             txt = re.sub(r"(?i)\bBESTÄTIGTE(?:\s+|[-_])(?:MEILENSTEINE|TERMINE|EREIGNISSE)\b",
                          "BISHER BEKANNTE INFORMATIONEN (NICHT AKTUELL VERIFIZIERT)", txt)
             txt = re.sub(r"(?i)\bERWARTETE ZEITRÄUME\b",
                          "MÖGLICHE ZEITRÄUME (UNBESTÄTIGT)", txt)
+        txt = self._linkify_sources(txt)
         meta = self._last_gemini_meta()
         if self._looks_truncated(txt, meta.get("finish_reason")):
             self.log("KI-Frage: Antwort abgeschnitten erkannt – Neuversuch mit kürzerer Vorgabe.", level="INFO")
@@ -2170,17 +2247,27 @@ class StockMonitor(hass.Hass):
         if self._looks_truncated(txt, meta.get("finish_reason")):
             truncated_note = "\n\n⚠️ *Antwort wurde vom Modell abgeschnitten – Frage bitte enger stellen.*"
         ts_str = datetime.now().strftime("%H:%M")
-        fb_tag = " · Fallback ohne Web-Suche" if is_fallback else ""
-        search_tag = " · Web-Suche genutzt" if meta.get("grounded") else ""
+        if meta.get("grounded"):
+            self.log("KI-Frage: Gemini · Web-Suche genutzt")
+        else:
+            self.log("KI-Frage: Gemini · ohne Web-Suche")
         research_note = (
             "\n\n⚠️ **Aktuelle Webrecherche nicht verfügbar oder nicht nachgewiesen.** "
             "Die Antwort basiert auf vorhandenen Daten. Es wurde nicht bestätigt, dass keine weiteren Ereignisse existieren."
             if search_question and (search_unavailable or not meta.get("grounded")) else ""
         )
         return (
-            f"{txt}{truncated_note}{research_note}\n\n"
-            f"<small>✨ *{used_model}{fb_tag}{search_tag} · {ts_str} Uhr*</small>"
+            f"{self._linkify_sources(txt)}{truncated_note}{research_note}\n\n"
+            f"<small>✨ *Gemini · {ts_str} Uhr*</small>"
         )
+
+    @staticmethod
+    def _linkify_sources(text: str) -> str:
+        """0.7.1: rohe URLs als kurzen Link „Quelle“ darstellen."""
+        t = str(text or "")
+        t = re.sub(r"(?<!\])\(\s*(https?://[^\s)]+)\s*\)", r"([Quelle](\1))", t)
+        t = re.sub(r"(?<![\(\[])(?<!\]\()\b(https?://[^\s)\]]+)", r"[Quelle](\1)", t)
+        return t
 
     def _last_gemini_meta(self) -> dict:
         loc = getattr(self, "_gemini_meta_local", None)
@@ -2214,38 +2301,6 @@ class StockMonitor(hass.Hass):
             return True
         return last[-1:].isalnum() and len(last) > 25 and not re.search(r"(Uhr|%|€|\d)$", last)
 
-    def _discover_gemini_models(self) -> list[str]:
-        if not self.available_gemini_models and self.gemini_api_key:
-            discovered = []
-            try:
-                list_url = "https://generativelanguage.googleapis.com/v1beta/models"
-                req = urllib.request.Request(list_url, headers={"x-goog-api-key": self.gemini_api_key}, method="GET")
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    for m in data.get("models", []):
-                        methods = m.get("supportedGenerationMethods", [])
-                        raw_name = str(m.get("name", "")).replace("models/", "").strip()
-                        if "generateContent" in methods and raw_name:
-                            discovered.append(raw_name)
-            except Exception as e:
-                self.log(f"Gemini Modell-Liste konnte nicht geladen werden: {e}", level="WARNING")
-
-            if discovered:
-                self.available_gemini_models = discovered
-                self.log(f"Verfügbare Gemini-Modelle erkannt: {discovered}")
-
-        ordered = []
-        if self.gemini_model:
-            ordered.append(self.gemini_model)
-
-        allow_keywords = ("flash", "pro", "hydrogen", "argon", "carbon", "neon", "latest")
-        block_keywords = ("tts", "image", "transcribe", "robotics", "computer-use", "deep-research", "lyria")
-        for m in self.available_gemini_models:
-            if m not in ordered and any(k in m for k in allow_keywords) and not any(b in m for b in block_keywords):
-                ordered.append(m)
-
-        return ordered if ordered else [self.gemini_model]
-
     def _get_proxy_model_override(self) -> str | None:
         val = str(self.args.get("gemini_model") or "").strip()
         return val or None
@@ -2258,175 +2313,59 @@ class StockMonitor(hass.Hass):
         enable_search: bool = False,
     ) -> tuple[str | None, str, bool]:
         self._set_gemini_meta()
-        if not self.gemini_api_key:
-            override_model = self._get_proxy_model_override()
-            if self.license_server_url and self.license_key:
-                for retry_idx in range(3):
-                    try:
-                        proxy_res = self.license_client.generate_ai_via_proxy(
-                            prompt=prompt,
-                            model=override_model,
-                            temperature=0.25,
-                            json_mode=json_mode,
-                            enable_search=enable_search,
-                        )
-                        txt_out = str(proxy_res.get("text") or "").strip()
-                        self._set_gemini_meta(
-                            proxy_res.get("finish_reason") or proxy_res.get("finishReason"),
-                            bool(proxy_res.get("grounded") or proxy_res.get("search_used") or proxy_res.get("grounding_metadata") or proxy_res.get("sources")),
-                        )
-                        mdl_out = str(proxy_res.get("model") or override_model or "server-default")
-                        if txt_out:
-                            return txt_out, mdl_out, False
-                        return None, mdl_out, False
-                    except urllib.error.HTTPError as he:
-                        # 502 wurde bereits im Lizenz-Client einmal wiederholt; der Server
-                        # probiert intern alle Modelle durch. Nur 503/504 noch einmal versuchen.
-                        if he.code in (503, 504) and retry_idx < 1:
-                            time.sleep(2.0)
-                            continue
-                        if he.code in (401, 403):
-                            # 0.6.4: Server lehnt die Lizenz ab -> Status sofort neu prüfen,
-                            # nicht bis zur nächsten 15-Minuten-Prüfung warten.
-                            self.log(f"🔒 KI nicht verfügbar – Lizenzserver lehnt die Anfrage ab (HTTP {he.code}); "
-                                     "Lizenzstatus wird sofort neu geprüft.", level="WARNING")
-                            self._license_recheck_async(f"KI-Proxy HTTP {he.code}")
-                            return None, self.AI_LICENSE_DENIED, False
-                        self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
-                        return None, f"Proxy HTTP {he.code}", False
-                    except Exception as e:
-                        if type(e).__name__ == "AiUpstreamLimited":
-                            # Kein Neuversuch: Google meldet ein erschöpftes Kontingent.
-                            now_ts = time.time()
-                            if now_ts - float(getattr(self, "_ai_upstream_log_ts", 0.0) or 0.0) > 600:
-                                self._ai_upstream_log_ts = now_ts
-                                self.log(f"{e} KI-Aufrufe pausieren bis dahin.", level="WARNING")
-                            return None, "Google-Kontingent erschöpft", False
-                        if type(e).__name__ == "AiLimitReached":
-                            # Kein Neuversuch: Das Tageslimit gilt bis Mitternacht.
-                            self.log("KI-Tageslimit am Lizenzserver erreicht – keine weiteren KI-Aufrufe heute.", level="INFO")
-                            return None, "Tageslimit erreicht", False
-                        if retry_idx < 2:
-                            time.sleep(1.5 * (retry_idx + 1))
-                            continue
-                        self.log(f"Lizenzserver KI-Proxy Fehler: {e}", level="WARNING")
-                        return None, "Proxy-Fehler", False
-            return None, "Kein KI-Zugang", False
-
-        valid_models = self._discover_gemini_models()
-        primary_model = valid_models[0] if valid_models else self.gemini_model
-        fallback_candidates = [
-            m for m in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite")
-            if m in valid_models and m != primary_model
-        ]
-        models_to_try = [primary_model] + fallback_candidates[:3]
-
-        last_code = None
-        for attempt, model_name in enumerate(models_to_try):
-            if attempt > 0 and last_code != 404:
-                time.sleep(0.5)
-
-            gen_cfg: dict = {
-                "temperature": 0.25,
-                "maxOutputTokens": 3500 if use_thinking else 1100,
-            }
-            if json_mode and not enable_search:
-                gen_cfg["responseMimeType"] = "application/json"
-
-            if "lite" not in model_name.lower():
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 512 if use_thinking else 0}
-
-            req_body_dict: dict = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": gen_cfg,
-            }
-            if enable_search:
-                req_body_dict["tools"] = [{"google_search": {}}]
-
-            req_body = json.dumps(req_body_dict).encode("utf-8")
-
-            req_timeout = 35 if use_thinking else 28
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-            req = urllib.request.Request(
-                url,
-                data=req_body,
-                headers={"Content-Type": "application/json", "x-goog-api-key": self.gemini_api_key},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
-                    candidates = raw.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
-                        final_txt = "\n".join(text_parts).strip() if text_parts else (parts[-1].get("text", "").strip() if parts else "")
-                        self._set_gemini_meta(candidates[0].get("finishReason"), bool(candidates[0].get("groundingMetadata")))
-                        if final_txt:
-                            return final_txt, model_name, (model_name != primary_model)
-            except urllib.error.HTTPError as he:
-                last_code = he.code
-                if he.code in (400, 404, 429, 500, 502, 503, 504):
-                    self.log(f"Gemini {model_name} nicht verfügbar (HTTP {he.code}) – Versuch {attempt + 1}/{len(models_to_try)}...", level="INFO")
-                    continue
-                err_msg = he.read().decode("utf-8", errors="ignore")[:180]
-                self.log(f"Gemini HTTP-Fehler: {he.code} - {err_msg}", level="WARNING")
-                return None, f"HTTP {he.code}", False
-            except Exception as e:
-                self.log(f"Gemini Verbindungsfehler ({model_name}): {e}", level="WARNING")
-                continue
-
-        if last_code == 429:
-            self.log("Gemini Kontingent/Rate-Limit erreicht (HTTP 429) – Fallback ohne Web-Suche...", level="INFO")
-            fast_models = [
-                m for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest", primary_model)
-                if m in valid_models
-            ]
-            seen_fm = set()
-            dedup_fm = []
-            for m in fast_models:
-                if m not in seen_fm:
-                    seen_fm.add(m)
-                    dedup_fm.append(m)
-
-            for idx_m, m_name in enumerate(dedup_fm[:4]):
-                if idx_m > 0:
-                    time.sleep(1.0)
-                fb_cfg: dict = {
-                    "temperature": 0.25,
-                    "maxOutputTokens": 1800 if json_mode else 1000,
-                }
-                if json_mode:
-                    fb_cfg["responseMimeType"] = "application/json"
-                fb_body = json.dumps({
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": fb_cfg,
-                }).encode("utf-8")
-                fb_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent"
-                fb_req = urllib.request.Request(
-                    fb_url,
-                    data=fb_body,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": self.gemini_api_key},
-                    method="POST",
-                )
+        override_model = self._get_proxy_model_override()
+        if self.license_server_url and self.license_key:
+            for retry_idx in range(3):
                 try:
-                    with urllib.request.urlopen(fb_req, timeout=22) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
-                        cands = raw.get("candidates", [])
-                        if cands:
-                            parts = cands[0].get("content", {}).get("parts", [])
-                            txt_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
-                            out_txt = "\n".join(txt_parts).strip() if txt_parts else (parts[-1].get("text", "").strip() if parts else "")
-                            if out_txt:
-                                return out_txt, m_name, True
-                except urllib.error.HTTPError as fb_he:
-                    if fb_he.code == 429:
+                    proxy_res = self.license_client.generate_ai_via_proxy(
+                        prompt=prompt,
+                        model=override_model,
+                        temperature=0.25,
+                        json_mode=json_mode,
+                        enable_search=enable_search,
+                    )
+                    txt_out = str(proxy_res.get("text") or "").strip()
+                    self._set_gemini_meta(
+                        proxy_res.get("finish_reason") or proxy_res.get("finishReason"),
+                        bool(proxy_res.get("grounded") or proxy_res.get("search_used") or proxy_res.get("grounding_metadata") or proxy_res.get("sources")),
+                    )
+                    mdl_out = str(proxy_res.get("model") or override_model or "server-default")
+                    if txt_out:
+                        return txt_out, mdl_out, False
+                    return None, mdl_out, False
+                except urllib.error.HTTPError as he:
+                    # 502 wurde bereits im Lizenz-Client einmal wiederholt; der Server
+                    # probiert intern alle Modelle durch. Nur 503/504 noch einmal versuchen.
+                    if he.code in (503, 504) and retry_idx < 1:
+                        time.sleep(2.0)
                         continue
-                    break
-                except Exception:
-                    continue
-
-        return None, (f"HTTP {last_code}" if last_code else "Timeout"), False
+                    if he.code in (401, 403):
+                        # 0.6.4: Server lehnt die Lizenz ab -> Status sofort neu prüfen,
+                        # nicht bis zur nächsten 15-Minuten-Prüfung warten.
+                        self.log(f"🔒 KI nicht verfügbar – Lizenzserver lehnt die Anfrage ab (HTTP {he.code}); "
+                                 "Lizenzstatus wird sofort neu geprüft.", level="WARNING")
+                        self._license_recheck_async(f"KI-Proxy HTTP {he.code}")
+                        return None, self.AI_LICENSE_DENIED, False
+                    self.log(f"Lizenzserver KI-Proxy HTTP-Fehler: {he.code}", level="WARNING")
+                    return None, f"Proxy HTTP {he.code}", False
+                except Exception as e:
+                    if type(e).__name__ == "AiUpstreamLimited":
+                        # Kein Neuversuch: Google meldet ein erschöpftes Kontingent.
+                        now_ts = time.time()
+                        if now_ts - float(getattr(self, "_ai_upstream_log_ts", 0.0) or 0.0) > 600:
+                            self._ai_upstream_log_ts = now_ts
+                            self.log(f"{e} KI-Aufrufe pausieren bis dahin.", level="WARNING")
+                        return None, "Google-Kontingent erschöpft", False
+                    if type(e).__name__ == "AiLimitReached":
+                        # Kein Neuversuch: Das Tageslimit gilt bis Mitternacht.
+                        self.log("KI-Tageslimit am Lizenzserver erreicht – keine weiteren KI-Aufrufe heute.", level="INFO")
+                        return None, "Tageslimit erreicht", False
+                    if retry_idx < 2:
+                        time.sleep(1.5 * (retry_idx + 1))
+                        continue
+                    self.log(f"Lizenzserver KI-Proxy Fehler: {e}", level="WARNING")
+                    return None, "Proxy-Fehler", False
+        return None, "Kein KI-Zugang", False
 
     def _get_gemini_cache_path(self) -> str:
         base_dir = os.path.dirname(self.state_file) if getattr(self, "state_file", "") else sm_paths.SCRIPTS_DIR
@@ -2578,7 +2517,7 @@ class StockMonitor(hass.Hass):
 
     def get_gemini_second_opinion(self, ticker: str, item: dict) -> tuple[str, str]:
         if not self._has_ai_access_configured():
-            return "*(Gemini Investmentanalyst deaktiviert – bitte `gemini_api_key` oder Lizenzschlüssel/Server konfigurieren.)*", ""
+            return "*(Gemini Investmentanalyst deaktiviert – bitte Lizenzschlüssel konfigurieren.)*", ""
 
         cfg = self.watchlist.get(ticker, {})
         buy_in = float(cfg.get("buy_in", 0) or 0)
@@ -2834,7 +2773,7 @@ class StockMonitor(hass.Hass):
             '  "missing_data": "Nur tatsächlich fehlende/veraltete Datenfelder, sonst exakt keine",\n'
             '  "whats_new": "Konkrete aktuelle Meldungen, Zahlen oder Entwicklungen zu dieser Aktie",\n'
             '  "why_relevant": "Auswirkung auf These, Bewertung, Marge, Risiko oder anstehenden Katalysator",\n'
-            '  "final_action": "1 Satz: konkrete Handlung für diese Position inkl. Stückzahl/Kursmarke, kein automatischer Blindverkauf",\n'
+            '  "final_action": "1 Satz: konkrete Handlung für diese Position inkl. Stückzahl/Kursmarke, kein automatischer Blindverkauf. Den Stopp nur mit Betrag nennen, nie begründen (keine Herleitung wie SMA oder Unterstützung)",\n'
             '  "final_execution": "Höchstens 1 Satz zur Umsetzung (sofort oder gestaffelt)",\n'
             '  "final_reevaluation": "1 Satz: anderer Auslöser als der Stopp, bei dem das Urteil neu zu prüfen ist",\n'
             '  "confidence": "Hoch | Mittel | Niedrig",\n'
@@ -2867,13 +2806,10 @@ class StockMonitor(hass.Hass):
         if not raw_txt:
             if used_model == self.AI_LICENSE_DENIED:
                 return "🔒 *KI-Analyse nicht verfügbar – Lizenz/Abo inaktiv.*", ""
-            return f"⚠️ *Gemini-Analyse aktuell nicht erreichbar ({used_model}) – bitte kurz auf **Neu bewerten** klicken.*", ""
+            return "⚠️ *Gemini-Analyse aktuell nicht erreichbar – bitte kurz auf **Neu bewerten** klicken.*", ""
 
         ts_str = datetime.now().strftime("%H:%M")
-        if is_fallback:
-            footer = f"<small>🔄 *Fallback auf **{used_model}** (ohne Web-Suche) um {ts_str} Uhr (Hauptmodell `{self.gemini_model}` überlastet/HTTP 429)*</small>"
-        else:
-            footer = f"<small>✨ {used_model} · {ts_str} Uhr</small>"
+        footer = f"<small>✨ Gemini · {ts_str} Uhr</small>"
 
         required = ("verdict", "summary", "final_action", "final_execution", "final_reevaluation", "opportunity", "main_risk", "counter_argument", "rulebook_audit", "thesis_status", "opportunity_cost", "missing_data", "whats_new", "why_relevant")
         def _complete_ai(raw):
@@ -2933,13 +2869,8 @@ class StockMonitor(hass.Hass):
                 missing_items.append("kein DCF-Wert")
             if item.get("days_to_earnings") is None and not self._is_crypto_symbol(ticker):
                 missing_items.append("Earnings-Termin fehlt")
-            if is_fallback:
-                missing_items.append(f"Fallback-Modell `{used_model}`")
-
             final_conf = raw_conf
-            if is_fallback and "lite" in used_model.lower() and len(missing_items) >= 2:
-                final_conf = "Niedrig"
-            elif (is_fallback or len(missing_items) >= 2) and raw_conf.lower() == "hoch":
+            if len(missing_items) >= 2 and raw_conf.lower() == "hoch":
                 final_conf = "Mittel"
 
             # Sichtbar nur ein Satz; die Herabstufung selbst bleibt wirksam.
@@ -3045,7 +2976,7 @@ class StockMonitor(hass.Hass):
             if stop is None:
                 return {}
             mult = (sig.get("tranche_mult") or 1.0) if sig.get("is_buy") else (
-                self._ready_tranche_mult() if sig.get("watch_status") == "ready" else 0.0)
+                self._ready_tranche_mult() * float(sig.get("ready_factor") or 1.0) if sig.get("watch_status") == "ready" else 0.0)
             if mult <= 0:
                 return {"stages": [], "total_amount": 0.0, "total_qty": 0.0}
             depot = sum(float(x.get("pos_value") or 0) for x in (self.last_evaluated_items or {}).values() if x)
@@ -3290,9 +3221,8 @@ class StockMonitor(hass.Hass):
         txt, used_model, is_fallback = self._call_gemini_api(prompt, json_mode=False)
         if not txt:
             return ""
-        fb_note = f" · ⚠️ Fallback-Modell `{used_model}`" if is_fallback else f" · `{used_model}`"
-        self.last_gemini_portfolio_review = f"{txt}\n\n<small>✨ *Gemini Investment Review{fb_note}*</small>"
-        return f"{txt}\n<small>*(Modell: {used_model}{' – Fallback' if is_fallback else ''})*</small>"
+        self.last_gemini_portfolio_review = f"{txt}\n\n<small>✨ *Gemini*</small>"
+        return f"{txt}\n<small>*✨ Gemini*</small>"
 
     # ==========================================
     # VOLATILITÄTS-PROFIL, ZIELSTUFEN & ATR/STRUKTUR-TSL
@@ -3312,16 +3242,10 @@ class StockMonitor(hass.Hass):
         # 0.7.0: unplausibel kleine ATR (z. B. bei Yahoo-Störung) nicht verwenden.
         if a < float(current_peak) * 0.003:
             a = float(current_peak) * 0.035
-        if role == "Core":
-            atr_line = current_peak - (self.TSL_ATR_MULT_CORE * a)
-            struct_line = (support - 0.8 * a) if (support is not None and support < current_peak * 0.96) else atr_line
-            candidate_sl = round(max(0.01, min(atr_line, struct_line)), 2)
-        else:
-            atr_line = current_peak - (self.TSL_ATR_MULT_SWING * a)
-            struct_line = (support - 0.4 * a) if (support is not None and support < current_peak * 0.98) else atr_line
-            # Struktur darf den volatilen Trailing-Stopp niemals über die
-            # ATR-basierte Schutzlinie ziehen (VKTX-Fehler in 0.5.0).
-            candidate_sl = round(max(0.01, min(atr_line, struct_line)), 2)
+        # 0.7.1: rein 3 × ATR unter dem bestätigten Hoch – keine Unterstützungs-Linie mehr
+        # (die Unterstützung gilt nur noch für den festen Anfangsstopp).
+        mult = self.TSL_ATR_MULT_CORE if role == "Core" else self.TSL_ATR_MULT_SWING
+        candidate_sl = round(max(0.01, current_peak - mult * a), 2)
 
         # 0.6.3: Obergrenze vom Hoch (Core 20 %, Swing 25 %, Krypto 30 %).
         max_d = self._stop_max_distance(role=role, is_crypto=is_crypto)
@@ -5185,7 +5109,7 @@ class StockMonitor(hass.Hass):
                         break
 
             if validated:
-                self.log(f"Gemini Scanner ({strategy_mode}, {used_model}, {len(validated)}/{needed} validiert): {list(validated.keys())}")
+                self.log(f"Gemini Scanner ({strategy_mode}, {len(validated)}/{needed} validiert): {list(validated.keys())}")
         except Exception as e:
             self.log(f"Fehler beim Parsen/Validieren der Gemini-Vorschläge ({strategy_mode}): {e}", level="WARNING")
 
@@ -5438,7 +5362,7 @@ class StockMonitor(hass.Hass):
                     perf_90d = self.calculate_nd_return(closes, 64)
                     perf_180d = self.calculate_nd_return(closes, 126)
                     atr_raw = self.calculate_atr(sub)
-                    rvol = self.calculate_rvol(sub)
+                    rvol = self.calculate_rvol(sub, symbol)
                     rs_30d = round(perf_30d - sp500_30d, 1) if (perf_30d is not None and sp500_30d is not None) else None
 
                     sma50_eur = sma50 * fx if sma50 is not None else None
@@ -5530,6 +5454,19 @@ class StockMonitor(hass.Hass):
                 )
                 fv = self.calculate_fair_value_scenarios(t_item["price"], t_item["fx"], fund, deep, sym)
                 wl_cfg_sc = self.watchlist.get(sym)
+                # 0.7.1: Depot-/Watchlist-Titel behalten exakt die Rolle aus der Depotbewertung
+                # (manuelle Strategie > feste Rolle > aktuelle Fit-Rolle); der Scanner
+                # überschreibt die Rollen-Historie dieser Titel nicht.
+                _tracked_role = None
+                if sym in (self.watchlist or {}):
+                    _st = (self.alert_state.get(sym) or {})
+                    if _st.get("fixed_role") in ("Core", "Swing"):
+                        _tracked_role = _st.get("fixed_role")
+                    else:
+                        _ev = (self.last_evaluated_items or {}).get(sym) or {}
+                        _r = (_ev.get("vol_profile") or {}).get("role")
+                        if _r in ("Core", "Swing"):
+                            _tracked_role = _r
                 fitted_role = self._resolve_strategy_by_fit(
                     ticker=sym,
                     price=t_item["price"],
@@ -5541,7 +5478,7 @@ class StockMonitor(hass.Hass):
                     fundamentals=fund,
                     deep_fin=deep,
                     cfg=wl_cfg_sc,
-                    fixed_role=None,
+                    fixed_role=_tracked_role,
                     min_gap=8.0,
                 )
                 vol_prof = self.get_volatility_profile(
@@ -5563,8 +5500,11 @@ class StockMonitor(hass.Hass):
                 dil = deep.get("dilution_yoy_pct")
                 resolved_name = clean_name
                 if fund.get("short_name") and resolved_name == sym:
-                    resolved_name = self._short_company_name(fund["short_name"])
+                    resolved_name = fund["short_name"]
+                # 0.7.1: Firmennamen immer bereinigen („Clear Secure,“ / „… Resources L“).
+                resolved_name = self._short_company_name(resolved_name) or sym
 
+                zones = self._attach_crv_anchor(zones, zones["buy_1"], fund, t_item.get("fx"), fv, t_item.get("high_20d"))
                 if fitted_role == "Swing":
                     sw_info = self.calculate_swing_stop_and_crv(
                         price=t_item["price"],
@@ -5595,6 +5535,8 @@ class StockMonitor(hass.Hass):
                 self._apply_buy_gates_060(sym, sig, zones, fund, t_item.get("fx"), fv, None, is_holding=False)
                 if sig.get("swing_eval"):
                     rr_ratio = sig["swing_eval"]["eval_crv"]
+                if zones.get("crv_na"):
+                    rr_ratio = 0.0
                 sig["active_stop_loss"] = smart_sl
 
                 action_guide = self.build_action_guide(
@@ -5628,6 +5570,7 @@ class StockMonitor(hass.Hass):
                     "dilution": dil,
                     "in_watchlist": holding_status != "NEU",
                     "rr_ratio": rr_ratio,
+                    "crv_na": bool(zones.get("crv_na")),
                 }
                 eval_item_full = {
                     "name": resolved_name, "price": t_item["price"], "day_chg_pct": t_item["day_chg_pct"],
@@ -5702,7 +5645,7 @@ class StockMonitor(hass.Hass):
                             macd_b = self.calculate_macd_bullish(closes)
                             perf_30d = self.calculate_nd_return(closes, 22)
                             atr_raw = self.calculate_atr(extra_hist)
-                            rvol = self.calculate_rvol(extra_hist)
+                            rvol = self.calculate_rvol(extra_hist, t_sym)
                             rs_30d = round(perf_30d - sp500_30d, 1) if (perf_30d is not None and sp500_30d is not None) else None
                             sma50_eur = sma50 * fx if sma50 is not None else None
                             sma200_eur = sma200 * fx if sma200 is not None else None
@@ -5896,9 +5839,10 @@ class StockMonitor(hass.Hass):
         st_str = f" {status_badges[status]}" if (show_status_badge and status in status_badges) else ""
 
         tier = p.get("tier")
-        if tier == "gemini" and p.get("reason") != "Screener-Ersatz":
-            rsn = f": {p['reason']}" if p.get("reason") else ""
-            tier_badge = f"✨ Gemini{rsn}"
+        _rsn_raw = str(p.get("reason") or "").strip()
+        _generic = _rsn_raw.lower() in ("", "screener", "screener-ersatz", "fit-zuordnung", "ki", "gemini")
+        if tier == "gemini" and _rsn_raw.lower() != "screener-ersatz":
+            tier_badge = "✨ Gemini" + ("" if _generic else f": {_rsn_raw}")
         elif tier == "base":
             tier_badge = ""  # Stammpool ist der Normalfall und wird nicht markiert
         else:
@@ -5922,12 +5866,14 @@ class StockMonitor(hass.Hass):
             rr_s = ""
         sc = p["score"]
         min_rr = style_config(self.get_investment_style())["crv_swing" if fit_role == "Swing" else "crv_core"]
-        crv_badge = " · Kein Einstieg (CRV)" if float(p.get("rr_ratio") or 0.0) < min_rr else ""
+        if p.get("crv_na"):
+            rr_s, crv_badge = "", " · CRV n/a – externe Anker prüfen"
+        else:
+            crv_badge = " · Kein Einstieg (CRV)" if float(p.get("rr_ratio") or 0.0) < min_rr else ""
         s_icon = "🟢" if sc >= 70 else ("🟡" if sc >= 45 else "🔴")
         return (
-            f"{idx}. [**{p['name']}**](#info-{sym}) {'[➕](#add-' + sym + ')' if sym not in self.watchlist else ""} ({sym}){st_str}{(' · *' + tier_badge + '*') if tier_badge else ''} · **{self._fmt_eur(p['price'])}** · "
+            f"{idx}. [**{self._short_company_name(p.get('name') or sym) or sym}**](#info-{sym}) {'[➕](#add-' + sym + ')' if sym not in self.watchlist else ""} ({sym}){st_str}{(' · *' + tier_badge + '*') if tier_badge else ''} · **{self._fmt_eur(p['price'])}** · "
             f"{s_icon} **{sc}/100** (Q:{p['quality']} B:{p['valuation']} W:{p.get('growth') if p.get('growth') is not None else 'neu scannen'} M:{p['momentum']} R:{p['risk']}) · RSI {rsi_s}{rr_s}{crv_badge}{fv_str}"
-            + (f" · **KI:** {p.get('reason')}" if p.get("tier") == "gemini" and p.get("reason") else "")
         )
 
     SCANNER_NEW_DAYS = 7
@@ -6132,6 +6078,7 @@ class StockMonitor(hass.Hass):
                 if self._market_lock.locked():
                     self.log("Fast-Tick: Vollbewertung übernahm während Yahoo-Abruf; verwerfe Zwischenstand.", level="DEBUG")
                     return
+                peak_changed = False
                 with self._state_guard:
                     for t, px in quotes.items():
                         item = self.last_evaluated_items.get(t)
@@ -6146,7 +6093,8 @@ class StockMonitor(hass.Hass):
                         item["pnl_pct"] = ((px / buy_in) - 1) * 100 if buy_in > 0 and shares > 0 else None
                         # 0.7.0: Fast-Tick zählt zur Bestätigung eines neuen Hochs (5 Kurse in Folge).
                         if shares > 0 and buy_in > 0 and isinstance(self.alert_state.get(t), dict):
-                            self._register_peak_tick(self.alert_state[t], px)
+                            if self._register_peak_tick(self.alert_state[t], px):
+                                peak_changed = True
                     total_depot = sum(float(it.get("pos_value") or 0) for it in self.last_evaluated_items.values() if it)
                     # 0.6.4: Kaufwert nur aus den bewerteten (angezeigten) Titeln –
                     # sonst im Demo-Modus stark negatives Gesamt-G&V.
@@ -6170,6 +6118,12 @@ class StockMonitor(hass.Hass):
                     self.last_quote_ok_ratio = len(quotes) / len(symbols)
                     stand, stale = self._quote_freshness()
                     self._publish_quote_freshness_only()
+                if peak_changed:
+                    # 0.7.1: Zähler für bestätigte Hochs sofort sichern (Neustart-fest).
+                    try:
+                        self.save_state()
+                    except Exception as exc:
+                        self.log(f"Hoch-Bestätigung konnte nicht gespeichert werden: {exc}", level="DEBUG")
                 self._publish_table_sensors(self.last_evaluated_items)
                 self.log(f"Fast-Tick erfolgreich um {datetime.now():%H:%M:%S}: "
                          f"{len(quotes)}/{len(symbols)} Kurse; Cockpit-Stand: {stand}.")
@@ -6730,7 +6684,7 @@ class StockMonitor(hass.Hass):
         rebalance_note: str = "",
     ) -> str:
         if not self._has_ai_access_configured():
-            return "*KI-Zweitmeinung deaktiviert (`gemini_api_key` oder Lizenzschlüssel/Server fehlt).*"
+            return "*KI-Zweitmeinung deaktiviert (Lizenzschlüssel fehlt).*"
 
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="briefing_portfolio_review")
         if not allowed_ai:
@@ -6881,7 +6835,7 @@ class StockMonitor(hass.Hass):
                     stop_a = it_a.get("active_stop_loss") or sig_a.get("active_stop_loss")
                     if kind == "chance":
                         z = self._display_buy_zone(it_a) if it_a else None
-                        action = (f"Auf Watchlist lassen; Einstieg erst bei Kauf 1 {self._fmt_eur(z)} mit bestätigtem Setup." if z
+                        action = (f"Auf Watchlist lassen; Einstieg erst bei Kauf {self._fmt_eur(z)} mit bestätigtem Setup." if z
                                   else "Beobachten; Einstieg erst mit Kaufzone und ausreichendem CRV.")
                     else:
                         action = (f"Keine Nachkäufe; Stopp bei {self._fmt_eur(stop_a)} konsequent halten." if stop_a
@@ -6956,10 +6910,6 @@ class StockMonitor(hass.Hass):
         return f"**{label}:** {text}"
 
     def _briefing_ai_disagreements(self, evaluated_items):
-        def _compact_reason_070(txt: str) -> str:
-            t = re.sub(r"\s+", " ", str(txt or "")).strip(" .–-")
-            return (t[:117] + "…") if len(t) > 120 else t
-
         """KI und Regelwerk vergleichen, ohne KI-Texte erneut zu generieren.
 
         Eine gemeinsame Liste: echte Gegensätze (Kauf gegen Verkauf) stehen oben
@@ -6967,6 +6917,10 @@ class StockMonitor(hass.Hass):
         KI-Urteile, die höchstens 3 Tage alt sind (Gegensätze immer).
         Kleinstpositionen stehen im eigenen Block der KI-Zweitmeinung.
         """
+        def _compact_reason_070(txt: str) -> str:
+            t = re.sub(r"\s+", " ", str(txt or "")).strip(" .–-")
+            return (t[:117] + "…") if len(t) > 120 else t
+
         disk = self._load_gemini_disk_cache() if self.license_client.has_active_subscription() else {}
         hard, soft = [], []
         for t, it in evaluated_items.items():
@@ -6989,19 +6943,17 @@ class StockMonitor(hass.Hass):
 
             def head(conflict: bool = False) -> str:
                 mark = " ↔️" if conflict else ""
-                return f"{name}{mark}  \nRegelwerk {rule_lbl} · KI {ki_lbl}{self._ai_age_suffix(t, disk)}  \n"
+                return f"{name}{mark} · Regelwerk {rule_lbl} · KI {ki_lbl}{self._ai_age_suffix(t, disk)}  \n"
 
             if holding and sig.get("micro_position"):
                 # Kleinstpositionen stehen gesammelt im Block „Kleinstpositionen“ der KI-Zweitmeinung.
                 continue
             if self._ai_rule_conflict(verdict, sig):
                 if sig.get("is_buy") and ki_sell:
-                    action = ("Kauf vorerst aussetzen und die KI-Begründung in der Investmentanalyse prüfen"
-                              + (f"; bei Kauf nur mit Stopp{stop_txt}." if stop_v else "."))
+                    action = "Kauf aussetzen" + (f", sonst nur mit Stopp{stop_txt}." if stop_v else ".")
                 else:
-                    action = ("Verkaufssignal des Regelwerks umsetzen" + (f" bzw. Stopp{stop_txt} halten" if stop_v else "")
-                              + "; keine Nachkäufe allein auf Basis der KI-Einschätzung.")
-                hard.append(head(True) + f"→ **Handlung:** {action}")
+                    action = "Verkaufssignal umsetzen" + (f" bzw. Stopp{stop_txt} halten." if stop_v else ".")
+                hard.append(head(True) + f"→ {action}")
                 continue
             if not fresh:
                 continue
@@ -7014,29 +6966,24 @@ class StockMonitor(hass.Hass):
                 actual_plan = self._executable_plan(t)
                 actual_amount = float(actual_plan.get("total_amount") or 0)
                 half = f" (ca. {self._fmt_eur(actual_amount / 2.0, decimals=0)})" if actual_amount > 0 else ""
-                action = (f"KI zurückhaltender: Kauf höchstens mit halbem Regelwerk-Kaufplan{half}"
-                          + (f", Stopp{stop_txt} sofort setzen." if stop_v else "."))
+                action = (f"Höchstens halber Kaufplan{half}" + (f", Stopp{stop_txt}." if stop_v else "."))
             elif rule_review and ki_sell:
-                action = (f"KI vorsichtiger: Prüffall entscheiden – Teilverkauf erwägen"
-                          + (f", spätestens bei Stopp{stop_txt} reduzieren." if stop_v else "."))
+                action = ("Teilverkauf erwägen" + (f", spätestens bei Stopp{stop_txt} reduzieren." if stop_v else "."))
             elif not rule_buy and not rule_sell and not rule_review and ki_sell and holding:
-                action = (f"KI vorsichtiger: keine Nachkäufe"
-                          + (f", Stopp{stop_txt} eng beobachten" if stop_v else "") + " und KI-Begründung prüfen.")
+                action = ("Keine Nachkäufe" + (f", Stopp{stop_txt} eng beobachten." if stop_v else "."))
             elif rule_review and ki_neutral and holding:
                 # 0.7.0: Regelwerk „Prüfen“ gegen KI „Halten“ – Regelwerk bleibt maßgeblich.
                 why = _compact_reason_070(sig.get("veto_reason") or "")
-                action = ("KI weniger streng: Regelwerk bleibt maßgeblich – kein Nachkauf"
-                          + (f"; Prüfgrund ({why}) beobachten" if why else "")
-                          + (f", bei Stopp{stop_txt} reduzieren bzw. aussteigen." if stop_v else ".")
-                          + " KI-Begründung als Zweitmeinung in der Investmentanalyse prüfen.")
+                action = ("Regelwerk maßgeblich: kein Nachkauf"
+                          + (f", Stopp{stop_txt}" if stop_v else "")
+                          + (f" – Prüfgrund: {why}." if why else "."))
             elif rule_sell and ki_neutral:
-                action = "KI weniger streng: Regelwerk hat Vorrang – Verkauf laut Signal; KI-Einwand in der Analyse prüfen."
+                action = "Regelwerk hat Vorrang: Verkauf laut Signal."
             elif not rule_buy and not rule_sell and ki_buy and (not holding or not rule_review):
                 zone = self._display_buy_zone(it)
-                action = ("KI sieht eine Kaufchance, das Regelwerk noch nicht: Kauf erst mit Regelwerk-Signal"
-                          + (f" bzw. bei Kauf 1 {self._fmt_eur(zone)}." if zone else "."))
+                action = ("Kauf erst mit Regelwerk-Signal" + (f" bzw. bei Kauf {self._fmt_eur(zone)}." if zone else "."))
             if action:
-                soft.append(head() + f"→ **Handlung:** {action}")
+                soft.append(head() + f"→ {action}")
         rows = []
         for entry in hard + soft:
             rows += [entry, ""]
@@ -8045,6 +7992,26 @@ class StockMonitor(hass.Hass):
                     self.last_evaluated_items[ticker] = dict(scan_item, pos_value=0.0, pnl_eur=None, pnl_pct=None)
             else:
                 self._mark_pending_evaluation(ticker)
+        # 0.7.1: geänderte Strategie sofort in der Zeile zeigen (nicht erst nach der Vollbewertung).
+        try:
+            new_role = None
+            if raw_strat in ("core", "swing"):
+                new_role = "Core" if raw_strat == "core" else "Swing"
+            elif raw_strat == "auto":
+                hist_r = (self.auto_role_history or {}).get(ticker) or {}
+                new_role = hist_r.get("last_auto_role") if hist_r.get("last_auto_role") in ("Core", "Swing") else None
+            cur_item = (self.last_evaluated_items or {}).get(ticker)
+            if new_role and isinstance(cur_item, dict) and not self._is_crypto_symbol(ticker):
+                old_role_i = (cur_item.get("vol_profile") or {}).get("role")
+                if old_role_i != new_role:
+                    with self._state_guard:
+                        upd = dict(cur_item)
+                        upd["vol_profile"] = dict(cur_item.get("vol_profile") or {}, role=new_role)
+                        self.last_evaluated_items[ticker] = upd
+                    self._force_rerun = True  # 0.7.2: Neubewertung nicht zusammenfassen
+                    self.log(f"Strategie {ticker}: {old_role_i} → {new_role} sofort übernommen; Stopp, Ziele und Kaufplan folgen in Kürze.")
+        except Exception as exc:
+            self.log(f"Strategie-Sofortanzeige {ticker}: {exc}", level="DEBUG")
         # Nur Tabellen/Listen neu aufbauen – kein kompletter Cockpit-Refresh.
         self._publish_fast_after_change(f"Speichern {ticker}", changed={ticker})
         self.send_ha_push("Watchlist aktualisiert", f"{name} ({ticker}) gespeichert ({shares:g} Stk. @ {buy_in:.2f} € · {strat_log.upper()}).", category="general")
@@ -8157,6 +8124,7 @@ class StockMonitor(hass.Hass):
             perf_90d=mdata.get("perf_90d_pct"), perf_180d=mdata.get("perf_180d_pct"), atr=mdata.get("atr"),
             rvol=mdata.get("rvol")
         )
+        zones = self._attach_crv_anchor(zones, zones["buy_1"], fund, mdata.get("fx"), fv, mdata.get("high_20d"))
         if vol_prof["role"] == "Swing":
             sw_info = self.calculate_swing_stop_and_crv(
                 price=price, zones=zones, support=mdata["support"], atr=mdata["atr"],
@@ -8491,7 +8459,7 @@ class StockMonitor(hass.Hass):
                     if sma200 is not None and sma200.notna().any(): ax.plot(x, sma200.values, color="#a855f7", lw=1.3, label="SMA 200")
                 zones = item.get("zones") or {}
                 if show_levels:
-                    for key, color, label in (("buy_1", "#22c55e", "Kauf 1"), ("buy_2", "#16a34a", "Kauf 2"), ("sell_1", "#ef4444", "Ziel 1"), ("sell_2", "#f97316", "Ziel 2")):
+                    for key, color, label in (("buy_1", "#22c55e", "Kauf"), ("buy_2", "#16a34a", "Kauf 2"), ("sell_1", "#ef4444", "Ziel 1"), ("sell_2", "#f97316", "Ziel 2")):
                         if zones.get(key): ax.axhline(float(zones[key]), color=color, ls="--", lw=1.0, label=f"{label} {float(zones[key]):.2f} €")
                 if show_stop and item.get("active_stop_loss"):
                     ax.axhline(float(item["active_stop_loss"]), color="#dc2626", ls="-.", lw=1.4, label=f"Stopp {float(item['active_stop_loss']):.2f} €")
@@ -8674,6 +8642,14 @@ class StockMonitor(hass.Hass):
         crv_3 = self.calculate_rr_ratio(entry, raw_t3, active_sl, order_fee)
         weighted_crv = round(0.20 * crv_1 + 0.80 * crv_2, precision)
         eval_crv = round(min(crv_2, weighted_crv) if crv_2 > 0 else weighted_crv, precision)
+        if zones.get("crv_anchor_checked"):
+            # 0.7.2: Pullback/Breakout bestimmen, 20-Tage-Hoch nur als Widerstands-Hinweis.
+            self._resolve_swing_resistance(zones, entry, active_sl)
+            tgt = zones.get("crv_target")
+            if tgt is None:
+                eval_crv = weighted_crv = float(style_config(self.get_investment_style())["crv_swing"])
+            else:
+                eval_crv = weighted_crv = self.calculate_rr_ratio(entry, float(tgt), active_sl, order_fee)
         return {"entry_price": entry, "stop_loss": active_sl, "stop_mode": stop_mode_lbl, "setup_type": setup_type,
                 "target_1": raw_t1, "target_2": eff_t2, "target_3": raw_t3,
                 "crv_1": crv_1, "crv_2": crv_2, "crv_3": crv_3, "weighted_crv": weighted_crv, "eval_crv": eval_crv}
@@ -9028,10 +9004,13 @@ class StockMonitor(hass.Hass):
                  "", "### 2. Auf einen Blick", "| Kennzahl | Wert |", "|---|---|",
                  f"| Kurs / Position | {self._fmt_eur(price)} · {pos_txt} |",
                  f"| Kaufkurs (Buy-In) | {self._fmt_eur(buy_in) if buy_in > 0 else '–'} |", f"| Strategie | {role} · Anlagestil {self.get_investment_style()} |",
-                 f"| Kauf 1 / Stopp | {self._fmt_eur(zones.get('buy_1'))} / **{self._fmt_eur(stop)}** |",
+                 f"| Kauf / Stopp | {self._fmt_eur(zones.get('buy_1'))} / **{self._fmt_eur(stop)}** |",
                  f"| Preisalarme | {alert_text} |",
                  f"| Ziele | {self._fmt_eur(zones.get('sell_1'))} · {self._fmt_eur(zones.get('sell_2'))} · {self._fmt_eur(zones.get('sell_3'))} |",
-                 f"| CRV inkl. Gebühren | {self._fmt_crv(rr_ratio, price if buy_in > 0 else (zones.get('buy_1') or price), stop)} |",
+                 (f"| CRV inkl. Gebühren | n/a – externe Anker prüfen |" if (zones.get("crv_na") or sig.get("crv_na")) else
+                  f"| CRV inkl. Gebühren | {self._fmt_crv(rr_ratio, price if buy_in > 0 else (zones.get('buy_1') or price), stop)}"
+                  + (f" · Ziel {zones.get('crv_anchor_label')} {self._fmt_eur(zones.get('crv_target'))}" if zones.get("crv_target") else "")
+                  + (f" · Widerstand 20-Tage-Hoch {self._fmt_eur(zones.get('crv_high_20d'))}" if zones.get("crv_setup") == "pullback" and zones.get("crv_high_20d") else "") + " |"),
                  f"| Score Q · B · W · M · R | {pillars.get('total', '–')} ({pillars.get('quality', '–')} · {pillars.get('valuation', '–')} · {pillars.get('growth', '–')} · {pillars.get('momentum', '–')} · {pillars.get('risk', '–')}) |", ""]
         ev_risk = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
         if ev_risk:
@@ -9039,7 +9018,7 @@ class StockMonitor(hass.Hass):
                       f"Die Positionsgröße ist auf eine Lücke von −{self.EVENT_GAP_ASSUMPTION * 100:.0f} % ausgelegt; "
                       f"kein Neukauf in den {self.EVENT_BUY_BLOCK_DAYS} Tagen davor.", ""]
         if not is_holding:
-            plan_mult = (sig.get("tranche_mult") or 1.0) if sig.get("is_buy") else (self._ready_tranche_mult() if sig.get("watch_status") == "ready" else 0.0)
+            plan_mult = (sig.get("tranche_mult") or 1.0) if sig.get("is_buy") else (self._ready_tranche_mult() * float(sig.get("ready_factor") or 1.0) if sig.get("watch_status") == "ready" else 0.0)
             plan = self.calculate_position_plan([zones.get("buy_1"), zones.get("buy_2"), zones.get("buy_3")], stop, plan_mult, total_depot_value, self._is_crypto_symbol(ticker), ticker)
             if plan["stages"]:
                 lines += ["", "#### Konkreter Kaufplan", "| Stufe | Limit | Stück | Betrag |", "|---|---:|---:|---:|"]
@@ -9074,7 +9053,7 @@ class StockMonitor(hass.Hass):
                   f"| MACD | {'bullisch' if macd_bullish is True else ('bärisch' if macd_bullish is False else '–')} |",
                   f"| Relative Stärke (30 Tage) | {self._fmt_pct(rel_strength_30d)} |",
                   f"| ATR | {self._fmt_eur(atr)} |",
-                  f"| Relatives Volumen | {self._fmt_de_number(rvol,decimals=2)} |"]
+                  f"| Relatives Volumen (letzter Schluss) | {self._fmt_de_number(rvol,decimals=2)} |"]
         if self._is_crypto_symbol(ticker):
             lines.append(f"| 30-Tage-Performance | {self._fmt_pct(perf_30d_pct)} |")
         else:
@@ -9603,8 +9582,50 @@ class StockMonitor(hass.Hass):
         atr = tr.ewm(alpha=1 / self.atr_period, min_periods=self.atr_period, adjust=False).mean().iloc[-1]
         return float(atr) if pd.notna(atr) else None
 
-    def calculate_rvol(self, hist: pd.DataFrame) -> float | None:
-        if "Volume" not in hist.columns or len(hist) < self.rvol_period + 1:
+    _RVOL_TZ_SUFFIX = {".DE": ("Europe/Berlin", 17, 50), ".F": ("Europe/Berlin", 17, 50), ".PA": ("Europe/Paris", 17, 50),
+                       ".AS": ("Europe/Amsterdam", 17, 50), ".MI": ("Europe/Rome", 17, 50), ".MC": ("Europe/Madrid", 17, 50),
+                       ".OL": ("Europe/Oslo", 16, 40), ".ST": ("Europe/Stockholm", 17, 50), ".CO": ("Europe/Copenhagen", 17, 20),
+                       ".SW": ("Europe/Zurich", 17, 50), ".L": ("Europe/London", 16, 50), ".VI": ("Europe/Vienna", 17, 50)}
+
+    def _drop_running_day(self, hist: pd.DataFrame, ticker: str | None = None) -> pd.DataFrame:
+        """0.7.1: laufenden (unvollständigen) Handelstag abschneiden.
+
+        Krypto: Yahoo-Tageskerze endet 00:00 UTC – die heutige UTC-Zeile ist immer
+        unvollständig. Aktien: heutige Zeile nur bis kurz nach Börsenschluss abschneiden.
+        """
+        try:
+            if hist is None or hist.empty:
+                return hist
+            sym = str(ticker or "").upper()
+            last_ts = pd.Timestamp(hist.index[-1])
+            crypto = bool(sym) and self._is_crypto_symbol(sym)
+            if crypto:
+                tz_name, ch, cm = "UTC", 0, 0
+            else:
+                tz_name, ch, cm = "America/New_York", 16, 20
+                for suf, spec in self._RVOL_TZ_SUFFIX.items():
+                    if sym.endswith(suf):
+                        tz_name, ch, cm = spec
+                        break
+            if last_ts.tzinfo is not None and not crypto:
+                tz_name = str(last_ts.tzinfo)
+            tz = ZoneInfo(tz_name) if tz_name not in ("UTC",) else timezone.utc
+            now_loc = datetime.now(tz)
+            last_date = (last_ts.tz_convert(tz) if last_ts.tzinfo is not None else last_ts).date()
+            if last_date != now_loc.date():
+                return hist
+            if crypto or now_loc.time() < dt_time(ch, cm):
+                return hist.iloc[:-1]
+        except Exception:
+            pass
+        return hist
+
+    def calculate_rvol(self, hist: pd.DataFrame, ticker: str | None = None) -> float | None:
+        """RVOL des letzten abgeschlossenen Handelstags (0.7.1, kein Live-Teilvolumen)."""
+        if hist is None or "Volume" not in hist.columns:
+            return None
+        hist = self._drop_running_day(hist, ticker)
+        if len(hist) < self.rvol_period + 1:
             return None
         vols = hist["Volume"].dropna()
         if len(vols) < self.rvol_period + 1:
@@ -9901,7 +9922,7 @@ class StockMonitor(hass.Hass):
                     perf_90d = self.calculate_nd_return(closes, 64)
                     perf_180d = self.calculate_nd_return(closes, 126)
                     atr = self.calculate_atr(hist)
-                    rvol = self.calculate_rvol(hist)
+                    rvol = self.calculate_rvol(hist, symbol)
                     lower_hl = self.detect_lower_highs_lows(hist)
                 if "High" in hist.columns and len(hist) >= 21:
                     prev_20_highs = hist["High"].dropna().iloc[-21:-1]
@@ -10066,7 +10087,7 @@ class StockMonitor(hass.Hass):
             z["trend_regime"] = cur_regime
             z["days_anchored"] = 0
             self.alert_state[ticker]["zones_anchor"] = z
-            self.log(f"0.7-Migration {ticker}: Kauf 1 {self._fmt_eur(saved.get('buy_1'))} → {self._fmt_eur(z['buy_1'])}")
+            self.log(f"0.7-Migration {ticker}: Kauf {self._fmt_eur(saved.get('buy_1'))} → {self._fmt_eur(z['buy_1'])}")
             return z, True
         if not saved or "buy_1" not in saved or "sell_3" not in saved or "r_entry" not in saved:
             z = self.compute_zones_dict(price, buy_in, sma50, sma200, sma200_slope, atr, support, vol_prof, "Initial")
@@ -10104,7 +10125,7 @@ class StockMonitor(hass.Hass):
                     reason_lbl = "Tagesabschluss (gedämpft +)"
                 elif cand_buy_1 < old_buy_1:
                     adj_buy_1 = round(old_buy_1, eur_decimals(old_buy_1))
-                    reason_lbl = "Tagesabschluss (Kauf 1 gehalten)"
+                    reason_lbl = "Tagesabschluss (Kauf gehalten)"
                 else:
                     adj_buy_1 = round(old_buy_1, eur_decimals(old_buy_1))
                     reason_lbl = "Tagesabschluss"
@@ -10181,32 +10202,36 @@ class StockMonitor(hass.Hass):
         memo[sym] = (time.time(), best)
         return best
 
-    def _target2_plausibility(self, zones: dict | None, fundamentals: dict | None, fx: float | None,
-                              fair_value: dict | None) -> tuple[bool, float | None, str]:
-        """Ziel 2 darf höchstens 10 % über max(52-Wochen-Hoch, Analystenziel) liegen."""
-        t2 = self._finite_number((zones or {}).get("sell_2"))
-        caps = []
-        h52 = self._finite_number((fundamentals or {}).get("fifty_two_week_high"))
-        if h52 and h52 > 0:
-            caps.append(("52-Wochen-Hoch", h52 * float(fx or 1.0)))
-        an = self._finite_number((fair_value or {}).get("analyst_consensus_eur"))
-        if an and an > 0:
-            caps.append(("Analystenziel", an))
-        if t2 is None or not caps:
-            return True, None, ""
-        lbl, cap = max(caps, key=lambda x: x[1])
-        if t2 <= cap * 1.10:
-            return True, cap, ""
-        return False, cap, f"Ziel 2 {self._fmt_eur(t2)} liegt deutlich über {lbl} {self._fmt_eur(cap)}"
-
     def _apply_buy_gates_060(self, ticker: str, sig: dict, zones: dict, fundamentals: dict | None,
                              fx: float | None, fair_value: dict | None, days_to_earnings=None,
                              is_holding: bool = False) -> dict:
-        """Kaufsignal nur bei realistischem Ziel 2 und nicht kurz vor binären Ereignissen."""
+        """Kaufsignal nur mit externem CRV-Anker und nicht kurz vor binären Ereignissen."""
+        if (zones or {}).get("crv_na"):
+            sig["crv_na"] = True
         if not (sig or {}).get("is_buy"):
             return sig
-        ok, _cap, why = self._target2_plausibility(zones, fundamentals, fx, fair_value)
-        reason = None if ok else f"{why} – Kursziel unrealistisch"
+        reason = None
+        if (zones or {}).get("crv_na"):
+            # 0.7.1: kein externer Anker über dem Einstieg -> höchstens Kaufbereit.
+            sig.update(is_buy=False, is_actionable=False, tranche_mult=0.0, buy_reason=None,
+                       gate_reason="CRV n/a – externe Anker prüfen")
+            if is_holding:
+                sig.update(watch_status="watch", text="✅ Halten – kein Nachkauf – Grund: CRV n/a – externe Anker prüfen")
+            else:
+                # 0.7.2: neues Hoch ohne Ziel -> halbe Tranche, Trailing-Stopp sichert ab.
+                sig.update(watch_status="ready", ready_factor=self.CRV_NA_READY_FACTOR,
+                           text="🎯 Kaufbereit (halbe Tranche) – CRV n/a – externe Anker prüfen; Trailing-Stopp sichert ab")
+            return sig
+        near = (zones or {}).get("crv_near_resistance")
+        if near:
+            # 0.7.2: Swing-Pullback mit Widerstand unter 1,0 R -> höchstens Kaufbereit.
+            nr = f"Widerstand nah ({self._fmt_eur(near)})"
+            sig.update(is_buy=False, is_actionable=False, tranche_mult=0.0, buy_reason=None, gate_reason=nr)
+            if is_holding:
+                sig.update(watch_status="watch", text=f"✅ Halten – kein Nachkauf – Grund: {nr}")
+            else:
+                sig.update(watch_status="ready", text=f"🎯 Kaufbereit – {nr}")
+            return sig
         if reason is None:
             ev = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
             if ev and ev.get("days") is not None and 0 <= ev["days"] <= self.EVENT_BUY_BLOCK_DAYS:
@@ -10397,9 +10422,9 @@ class StockMonitor(hass.Hass):
         has_fund_warning = bool(hard_block_reasons or review_reasons or warning_reasons)
         if deep_drop_below_buy1 and has_fund_warning:
             if is_swing and not hard_block_reasons:
-                warning_reasons.append("Starker Rückgang unter Kauf 1")
+                warning_reasons.append("Starker Rückgang unter Kauf")
             else:
-                review_reasons.append("Starker Rückgang unter Kauf 1 bei fundamentalem Warnsignal")
+                review_reasons.append("Starker Rückgang unter Kauf bei fundamentalem Warnsignal")
 
         intrinsic_fv = self._has_intrinsic_fair_value(fair_value)
         fv_diff_for_rules = float(fair_value["diff_pct"]) if intrinsic_fv else None
@@ -11303,7 +11328,7 @@ class StockMonitor(hass.Hass):
             price_text=self._fmt_eur(item.get("price")); buy_text=self._fmt_eur(self._display_buy_zone(item)); stop_text=self._fmt_eur(stop)
             day_text=self._fmt_pct(day)
             trade_parts=[]
-            if buy_text != "–": trade_parts.append(f"Kauf 1 {buy_text}")
+            if buy_text != "–": trade_parts.append(f"Kauf {buy_text}")
             if stop_text != "–": trade_parts.append(f"SL {stop_text}")
             alert_text = self._price_alert_text(ticker, cfg, item)
             if alert_text: trade_parts.append(alert_text)
@@ -11322,7 +11347,7 @@ class StockMonitor(hass.Hass):
                 pos=f"{pos_value_text}<br><small>{shares_text} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'} · Gesamt {pnl_text} ({pnl_eur_text})</small>"
             else:
                 sig_w = item.get('signal') or {}
-                plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (self._ready_tranche_mult() if sig_w.get('watch_status') == 'ready' else 0.0)
+                plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (self._ready_tranche_mult() * float(sig_w.get('ready_factor') or 1.0) if sig_w.get('watch_status') == 'ready' else 0.0)
                 buy_zone=self._display_buy_zone(item)
                 if buy_zone is not None and stop is not None:
                     plan=self.calculate_position_plan([buy_zone], stop, plan_mult, sum(float(x.get('pos_value') or 0) for x in evaluated_items.values() if x), self._is_crypto_symbol(ticker), ticker)
@@ -11330,8 +11355,8 @@ class StockMonitor(hass.Hass):
                 else:
                     q=0.0
                 q_text=self._fmt_de_number(q, decimals=4, trim=True)
-                pos=(f"Kauf 1 {buy_text}<br><small>{q_text} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'}</small>" if q > 0
-                     else f"Kauf 1 {buy_text}")
+                pos=(f"Kauf {buy_text}<br><small>{q_text} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'}</small>" if q > 0
+                     else f"Kauf {buy_text}")
             sig_label=self._compact_signal_label(item,holding)
             ai_cell=""
             if show_ai:
@@ -11404,7 +11429,7 @@ class StockMonitor(hass.Hass):
                     f"Gesamt {self._fmt_pct(it.get('pnl_pct'))} ({self._fmt_signed_eur(it.get('pnl_eur'), decimals=0)})"
                 )
                 trade_parts=[]
-                if buy_zone is not None: trade_parts.append(f"Kauf 1 {self._fmt_eur(buy_zone)}")
+                if buy_zone is not None: trade_parts.append(f"Kauf {self._fmt_eur(buy_zone)}")
                 if stop is not None: trade_parts.append(f"SL {self._fmt_eur(stop)}")
                 if alert_text: trade_parts.append(alert_text)
                 line4=" · ".join(trade_parts) if trade_parts else role
@@ -11415,7 +11440,7 @@ class StockMonitor(hass.Hass):
                 if buy_zone is not None and stop is not None:
                     plan=self.calculate_position_plan([buy_zone], stop, mult, depot_value, self._is_crypto_symbol(ticker), ticker)
                     qty=self._finite_number(plan.get('total_qty'), 0.0)
-                plan_parts=[f"Kauf 1 {self._fmt_eur(buy_zone)}"] if buy_zone is not None else ["Kauf 1 –"]
+                plan_parts=[f"Kauf {self._fmt_eur(buy_zone)}"] if buy_zone is not None else ["Kauf –"]
                 if qty > 0: plan_parts.append(f"{self._fmt_de_number(qty, decimals=4, trim=True)} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'}")
                 if stop is not None: plan_parts.append(f"SL {self._fmt_eur(stop)}")
                 line3="Kaufplan: " + " · ".join(plan_parts)
@@ -11887,7 +11912,7 @@ class StockMonitor(hass.Hass):
                 if not self._ai_filter_signal(ticker, False, disk_cache):
                     continue
                 buy_zone = self._display_buy_zone(item)
-                zone_txt = f" · Kauf 1 bei {self._fmt_eur(buy_zone)}" if buy_zone is not None else ""
+                zone_txt = f" · Kauf bei {self._fmt_eur(buy_zone)}" if buy_zone is not None else ""
                 parts = [f"**[{cfg.get('name', ticker)}](#info-{ticker})** · \U0001F916 KI-Kaufchance",
                          f"<small>Regelwerk noch ohne Signal{zone_txt}</small>"]
                 ai_line = self._ai_line(ticker, item, disk_cache)
@@ -12347,7 +12372,9 @@ class StockMonitor(hass.Hass):
                 elapsed = time.time() - float(getattr(self, "last_market_check_ts", 0.0) or 0.0)
                 # Neu hinzugefügte, noch unbewertete Titel nicht bis zum
                 # nächsten regulären Termin als Platzhalter stehen lassen.
-                if csv_pending or elapsed >= 90 or self._has_unevaluated_pending():
+                force = bool(getattr(self, "_force_rerun", False))
+                self._force_rerun = False
+                if force or csv_pending or elapsed >= 90 or self._has_unevaluated_pending():
                     self.check_market({"reason": "pending_rerun"})
                 else:
                     self.log("[TRACE] Doppelter Marktcheck zusammengefasst; nächster regulärer Termin bleibt bestehen.", level="DEBUG")
@@ -12555,8 +12582,9 @@ class StockMonitor(hass.Hass):
                             self.log(
                                 f"Stopp für {ticker} einmalig vom aktuellen Kurs {price:.2f} € neu verankert: {anchored_stop:.2f} €"
                             )
-                        # 0.7.0: neues Hoch erst nach 5 Kursen in Folge darüber (Fast-Ticks + Vollbewertung).
-                        if self._register_peak_tick(t_state, price):
+                        # 0.7.1: neues Hoch nur über Fast-Ticks (5 × 2 Minuten); hier nur Erstbelegung.
+                        if t_state.get("peak_price") is None:
+                            t_state["peak_price"] = round(price, eur_decimals(price))
                             state_changed = True
                         peak = t_state.get("peak_price") or round(price, 2)
 
@@ -12629,6 +12657,7 @@ class StockMonitor(hass.Hass):
                     # nur ein tatsächlich verletzter ATR-Trailing-Stopp wird gestuft.
 
                     entry_for_crv = zones["buy_1"] if buy_in <= 0 else price
+                    zones = self._attach_crv_anchor(zones, entry_for_crv, fundamentals, mdata.get("fx"), fair_value, high_20d)
                     if vol_prof.get("role") == "Swing":
                         sw_info = self.calculate_swing_stop_and_crv(
                             price=price, zones=zones, support=support, atr=atr,
@@ -12674,6 +12703,8 @@ class StockMonitor(hass.Hass):
                                               days_to_earnings, is_holding=(buy_in > 0 and shares > 0))
                     if sig.get("swing_eval"):
                         rr_ratio = sig["swing_eval"]["eval_crv"]
+                    if zones.get("crv_na"):
+                        rr_ratio = 0.0
                     sig["active_stop_loss"] = active_stop_loss or smart_sl
                     display_zones = self._buy_zones_above_stop(zones, sig["active_stop_loss"])
                     if sig.get("is_buy") and not any(display_zones.get(k) is not None for k in ("buy_1", "buy_2", "buy_3")):
