@@ -1,4 +1,4 @@
-# StockMonitor v0.7.2
+# StockMonitor v0.7.4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.7.2"
+    BUILD_VERSION = "0.7.4"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -7034,34 +7034,101 @@ class StockMonitor(hass.Hass):
         wd = ("Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So.")[nxt.weekday()]
         return f" zum nächsten Handelstag ({wd}, {nxt.strftime('%d.%m.')})"
 
-    REBALANCE_MIN_SCORE_GAP = 15
+    REBALANCE_MIN_SCORE_GAP = 15          # global immer mindestens
+    REBALANCE_STRICT_SCORE_GAP = 20       # 0.7.3: Cash reicht bzw. hohe Steuer
+    REBALANCE_MAX_FEE_PCT = 1.0           # 0.7.3: hartes K.o. nur noch für Gebühren
+    REBALANCE_TAX_HINT_PCT = 3.0          # 0.7.3: darüber strengere Hürde statt K.o.
+    REBALANCE_MAX_SOURCES = 3
 
-    REBALANCE_MAX_COST_PCT = 3.0   # Gebühren + Steuer max. 3 % des Umschichtungsbetrags
+    def _rebalance_fifo_gain(self, ticker: str, qty: float, px: float) -> tuple[float, str]:
+        """Gewinn eines Teilverkaufs nach FIFO – nur auf einer Kopie der Lots (kein Schreiben)."""
+        lots = [dict(l) for l in ((self.trade_history or {}).get("fifo_lots", {}) or {}).get(ticker, []) or []
+                if isinstance(l, dict)]
+        sell_fee = float(self._fee_for_ticker(ticker) or 0.0)
+        if lots:
+            rem, cost = float(qty), 0.0
+            for lot in lots:
+                if rem <= 1e-6:
+                    break
+                sh = float(lot.get("shares") or 0.0)
+                if sh <= 0:
+                    continue
+                take = min(rem, sh)
+                unit = float(lot.get("price") or 0.0) + (float(lot.get("fee") or 0.0) / sh)
+                cost += take * unit
+                rem -= take
+            if rem <= 1e-4:
+                return px * qty - cost - sell_fee, "FIFO"
+        bi = float((self.watchlist.get(ticker) or {}).get("buy_in") or 0.0)
+        return ((px - bi) * qty - sell_fee if bi > 0 else 0.0), "Ø-Kaufkurs"
+
+    def _rebalance_tax_estimate(self, gain: float) -> float:
+        """Steuer eines hypothetischen Verkaufs: Verlusttöpfe + Rest-Pauschbetrag, alles auf Kopien."""
+        if gain <= 0:
+            return 0.0
+        from sm_tax import loss_pots_after_sale
+        th = self.trade_history or {}
+        a = float(th.get("loss_carry_stock_eur") or 0.0)
+        b = float(th.get("loss_carry_other_eur") or 0.0)
+        _, _, taxable = loss_pots_after_sale(a, b, "stock", float(gain), self.etf_partial_exemption)
+        allowance = float(getattr(self, "tax_allowance_eur", 1000.0) or 0.0)
+        if float(th.get("taxes_eur") or 0.0) > 0.005:
+            left = 0.0
+        else:
+            year = str(datetime.now().year)
+            used = (float((th.get("realized_stock_by_year") or {}).get(year, 0) or 0)
+                    + float((th.get("realized_etf_by_year") or {}).get(year, 0) or 0) * (1 - self.etf_partial_exemption))
+            if b > 0:
+                used = 0.0          # Sonstige-Topf übrig -> alle Gewinne bereits verrechnet
+            left = max(0.0, allowance - max(0.0, used))
+        return max(0.0, taxable - left) * float(getattr(self, "tax_rate", 0.26375) or 0.0)
+
+    def _swing_beyond_1r(self, ticker: str, it: dict, sh: float) -> bool:
+        """0.7.3: Swing-Position ab +1 R – dort läuft der Zielplan, keine Umschichtung."""
+        if str((it.get("vol_profile") or {}).get("role") or "") != "Swing":
+            return False
+        px = float(it.get("price") or 0.0)
+        bi = float((self.watchlist.get(ticker) or {}).get("buy_in") or 0.0)
+        if px <= 0 or bi <= 0:
+            return False
+        st = (self.alert_state or {}).get(ticker) or {}
+        plan = st.get("tp_plan") if isinstance(st.get("tp_plan"), dict) else {}
+        einstand = self._einstand_per_share(ticker, bi, sh)
+        r = self._finite_number(plan.get("r"))
+        if not r:
+            stop = self._finite_number(st.get("anchored_stop"))
+            r = (einstand - stop) if stop is not None else None
+        return bool(r and r > 0 and px >= einstand + r)
 
     def _rebalance_candidate(self, holdings: list, watch: list, depot_val: float, investable: float,
                              sectors: dict) -> dict:
-        """Regelwerk-Vorauswahl einer Umschichtung (0.6.1).
+        """Regelwerk-Vorauswahl einer Umschichtung (0.7.3).
 
-        Liefert immer ein Ergebnis: entweder einen Vorschlag ('line', 'ai_note')
-        oder eine Begründung, warum keine Umschichtung sinnvoll ist ('line' mit
-        'none'=True). Umschichtung ist auch bei ausreichendem Cash möglich, wenn
-        eine Depotposition klar schwächer ist als ein Watchlist-Kaufsignal.
+        Verkaufskandidaten: Prüf-/Reduzieren-Signal zuerst, dann niedrigster Score; bis zu 3 werden geprüft.
+        Hürden: Score-Abstand immer ≥ 15; ≥ 20, wenn Cash für den Kaufplan reicht (außer Prüf-/Reduzieren-
+        Signal) oder die geschätzte Steuer > 3 % des Erlöses ist. Hartes K.o. nur bei Gebühren > 1 %.
+        Steuerschätzung nach FIFO, Verlusttöpfen und Rest-Pauschbetrag – ausschließlich auf Kopien.
         """
         cfg = style_config(self.get_investment_style())
         none = lambda why: {'none': True, 'line': f"- \U0001F504 **Umschichtung:** keine sinnvoll – {why}", 'ai_note': ''}
         sources = []
+        skipped_swing = []
         for t, it, sh in holdings:
             if it.get('is_etf') or self._is_crypto_symbol(t):
                 continue
             sig = it.get('signal') or {}
             if sig.get('sell_stage') == 4 or sig.get('is_buy'):
-                continue  # Stoppverkauf läuft ohnehin bzw. Titel ist selbst Kaufkandidat
+                continue
             sc = int((it.get('pillars') or {}).get('total') or 0)
             pv = float(it.get('pos_value') or 0.0)
             if pv < self.minimum_order_amount(t):
-                continue  # Kleinstposition: eigene Regel
-            if sc < cfg['score_b'] or sig.get('sell_category') in ('review', 'reduce', 'strategic'):
-                sources.append((sc, t, it, sh, pv))
+                continue
+            flagged = sig.get('sell_category') in ('review', 'reduce', 'strategic')
+            if sc < cfg['score_b'] or flagged:
+                if self._swing_beyond_1r(t, it, sh):
+                    skipped_swing.append(t)
+                    continue
+                sources.append((0 if flagged else 1, sc, t, it, sh, pv, flagged))
         targets = []
         for t, it in watch:
             sig = it.get('signal') or {}
@@ -7071,68 +7138,84 @@ class StockMonitor(hass.Hass):
             if sc >= cfg['score_a']:
                 targets.append((sc, t, it))
         if not sources:
-            return none(f"kein Depotwert unter Klasse B (Score < {cfg['score_b']}) oder mit Prüf-/Reduzieren-Signal.")
+            extra = f" ({', '.join(skipped_swing)}: Swing ab +1 R, Zielplan läuft)" if skipped_swing else ""
+            return none(f"kein Depotwert unter Klasse B (Score < {cfg['score_b']}) oder mit Prüf-/Reduzieren-Signal{extra}.")
         if not targets:
             return none(f"kein Watchlist-Titel mit Kaufsignal ab Klasse A (Score ≥ {cfg['score_a']}).")
-        sources.sort(key=lambda x: x[0])
+        sources.sort(key=lambda x: (x[0], x[1]))
         targets.sort(key=lambda x: -x[0])
-        s_sc, s_t, s_it, s_sh, s_pv = sources[0]
         reasons = []
-        for t_sc, t_t, t_it in targets:
-            if t_sc - s_sc < self.REBALANCE_MIN_SCORE_GAP:
-                reasons.append(f"Score-Abstand {s_t} {s_sc} → {t_t} {t_sc} nur {t_sc - s_sc} Punkte (mind. {self.REBALANCE_MIN_SCORE_GAP})")
-                continue
-            zones = t_it.get('zones') or {}
-            stop = float(t_it.get('active_stop_loss') or (t_it.get('signal') or {}).get('active_stop_loss') or 0)
-            plan = self.calculate_position_plan([zones.get('buy_1'), zones.get('buy_2'), zones.get('buy_3')], stop,
-                                                (t_it.get('signal') or {}).get('tranche_mult') or 1.0, depot_val,
-                                                False, t_t)
-            need = float(plan.get('total_amount') or 0.0)
-            if need <= 0:
-                reasons.append(f"für {t_t} ergibt sich kein ausführbarer Kaufplan")
-                continue
+        for _, s_sc, s_t, s_it, s_sh, s_pv, flagged in sources[:self.REBALANCE_MAX_SOURCES]:
             px = float(s_it.get('price') or 0.0)
             if px <= 0:
                 continue
-            # Umschichtungsbetrag = Kaufplan des Ziels (unabhängig vom freien Cash),
-            # höchstens die ganze schwache Position.
-            qty = min(float(s_sh), math.ceil(need / px))
-            proceeds = qty * px
-            if proceeds < self.minimum_order_amount(s_t):
-                reasons.append(f"Verkaufserlös {s_t} unter dem Mindestbetrag")
-                continue
-            rest_val = (float(s_sh) - qty) * px
-            if 0 < rest_val < self.minimum_order_amount(s_t):
-                qty, proceeds = float(s_sh), float(s_sh) * px  # Rest unter Mindestbetrag: komplett
-            t_sector = self.get_sector(t_t)
-            s_sector = self.get_sector(s_t)
-            sec_val = sectors.get(t_sector, 0.0) + need - (proceeds if s_sector == t_sector else 0.0)
-            if (sec_val / max(1.0, depot_val)) * 100.0 > self.sector_limit_pct:
-                reasons.append(f"Sektor-Limit {self._fmt_pct(self.sector_limit_pct, signed=False, decimals=0)} bei {t_t} würde überschritten")
-                continue
-            bi = float((self.watchlist.get(s_t) or {}).get('buy_in') or 0.0)
-            gain = (px - bi) * qty if bi > 0 else 0.0
-            tax = max(0.0, gain) * float(getattr(self, 'tax_rate', 0.26375) or 0.0)
-            fees = self._fee_for_ticker(s_t) + self._fee_for_ticker(t_t)
-            cost_pct = (tax + fees) / max(1.0, proceeds) * 100.0
-            if cost_pct > self.REBALANCE_MAX_COST_PCT:
-                reasons.append(f"Kosten {s_t} → {t_t} (Gebühren + Steuer) {self._fmt_pct(cost_pct, signed=False, decimals=1)} des Betrags, mehr als {self._fmt_pct(self.REBALANCE_MAX_COST_PCT, signed=False, decimals=0)}")
-                continue
-            tax_txt = (f"Steuer ca. {self._fmt_eur(tax, decimals=0)} (vor Freibetrag/Verlusttopf)" if tax > 0
-                       else (f"realisiert Verlust ca. {self._fmt_eur(abs(gain), decimals=0)} (mindert Steuer)" if gain < 0 else "keine Steuer"))
-            cash_ok = investable >= need
-            why = ("Cash würde für den Kauf reichen, das Kapital ist in der schwachen Position aber schlechter angelegt"
-                   if cash_ok else
-                   f"freies Kapital {self._fmt_eur(investable, decimals=0)} reicht für den Kaufplan ({self._fmt_eur(need, decimals=0)}) nicht")
-            qty_s = self._fmt_de_number(qty, decimals=4, trim=True)
-            line = (f"- \U0001F504 **Umschichtung prüfen:** {s_it.get('name', s_t)} ({s_t}, Score {s_sc}) → "
-                    f"{t_it.get('name', t_t)} ({t_t}, Score {t_sc}) · {qty_s} Stück {s_t}{self._order_timing_hint(s_t)} verkaufen "
-                    f"(≈ {self._fmt_eur(proceeds, decimals=0)}), dann {t_t} laut Kaufplan · Gebühren ca. {self._fmt_eur(fees, decimals=0)} · "
-                    f"{tax_txt} · Grund: {why}. KI-Einschätzung siehe Abschnitt 6.")
-            ai_note = (f"{qty_s} Stück {s_it.get('name', s_t)} ({s_t}, DEPOT, Score {s_sc}, Signal: {s_it.get('recommendation', '')}) verkaufen "
-                       f"(≈ {self._fmt_eur(proceeds, decimals=0)}, {tax_txt}), um {t_it.get('name', t_t)} ({t_t}, WATCHLIST, Score {t_sc}, Kaufsignal) "
-                       f"zu kaufen; {why}.")
-            return {'none': False, 'line': line, 'ai_note': ai_note, 'source': s_t, 'target': t_t}
+            for t_sc, t_t, t_it in targets:
+                gap = t_sc - s_sc
+                if gap < self.REBALANCE_MIN_SCORE_GAP:
+                    reasons.append(f"Score-Abstand {s_t} {s_sc} → {t_t} {t_sc} nur {gap} Punkte (mind. {self.REBALANCE_MIN_SCORE_GAP})")
+                    continue
+                zones = t_it.get('zones') or {}
+                stop = float(t_it.get('active_stop_loss') or (t_it.get('signal') or {}).get('active_stop_loss') or 0)
+                plan = self.calculate_position_plan([zones.get('buy_1'), zones.get('buy_2'), zones.get('buy_3')], stop,
+                                                    (t_it.get('signal') or {}).get('tranche_mult') or 1.0, depot_val,
+                                                    False, t_t)
+                need = float(plan.get('total_amount') or 0.0)
+                if need <= 0:
+                    reasons.append(f"für {t_t} ergibt sich kein ausführbarer Kaufplan")
+                    continue
+                qty = min(float(s_sh), math.ceil(need / px))
+                proceeds = qty * px
+                if proceeds < self.minimum_order_amount(s_t):
+                    reasons.append(f"Verkaufserlös {s_t} unter dem Mindestbetrag")
+                    continue
+                rest_val = (float(s_sh) - qty) * px
+                if 0 < rest_val < self.minimum_order_amount(s_t):
+                    qty, proceeds = float(s_sh), float(s_sh) * px
+                t_sector = self.get_sector(t_t)
+                s_sector = self.get_sector(s_t)
+                sec_val = sectors.get(t_sector, 0.0) + need - (proceeds if s_sector == t_sector else 0.0)
+                if (sec_val / max(1.0, depot_val)) * 100.0 > self.sector_limit_pct:
+                    reasons.append(f"Sektor-Limit {self._fmt_pct(self.sector_limit_pct, signed=False, decimals=0)} bei {t_t} würde überschritten")
+                    continue
+                fees = self._fee_for_ticker(s_t) + self._fee_for_ticker(t_t)
+                fee_pct = fees / max(1.0, proceeds) * 100.0
+                if fee_pct > self.REBALANCE_MAX_FEE_PCT:
+                    reasons.append(f"Gebühren {s_t} → {t_t} {self._fmt_pct(fee_pct, signed=False, decimals=1)} des Erlöses (max. {self._fmt_pct(self.REBALANCE_MAX_FEE_PCT, signed=False, decimals=0)})")
+                    continue
+                gain, basis = self._rebalance_fifo_gain(s_t, qty, px)
+                tax = self._rebalance_tax_estimate(gain)
+                tax_pct = tax / max(1.0, proceeds) * 100.0
+                cash_ok = investable >= need
+                need_gap = self.REBALANCE_MIN_SCORE_GAP
+                gap_why = ""
+                if tax_pct > self.REBALANCE_TAX_HINT_PCT:
+                    need_gap, gap_why = self.REBALANCE_STRICT_SCORE_GAP, f"Steuer {self._fmt_pct(tax_pct, signed=False, decimals=1)} des Erlöses"
+                if cash_ok and not flagged:
+                    need_gap, gap_why = self.REBALANCE_STRICT_SCORE_GAP, (gap_why + " und " if gap_why else "") + "Cash reicht"
+                if gap < need_gap:
+                    reasons.append(f"Score-Abstand {s_t} → {t_t} {gap} Punkte, nötig {need_gap} ({gap_why})")
+                    continue
+                if tax > 0:
+                    tax_txt = f"Steuer ca. {self._fmt_eur(tax, decimals=0)} (Schätzung nach {basis}, Verlusttöpfe und Pauschbetrag verrechnet)"
+                elif gain > 0:
+                    tax_txt = "voraussichtlich keine Steuer (Verlusttopf/Pauschbetrag)"
+                elif gain < 0:
+                    tax_txt = f"realisiert Verlust ca. {self._fmt_eur(abs(gain), decimals=0)} (mindert Steuer)"
+                else:
+                    tax_txt = "keine Steuer"
+                if cash_ok:
+                    why = "Qualitätsbereinigung – Cash würde reichen, das Kapital ist in der schwachen Position aber schlechter angelegt"
+                else:
+                    why = f"Kapital fehlt – freies Kapital {self._fmt_eur(investable, decimals=0)} reicht für den Kaufplan ({self._fmt_eur(need, decimals=0)}) nicht"
+                qty_s = self._fmt_de_number(qty, decimals=4, trim=True)
+                line = (f"- \U0001F504 **Umschichtung prüfen:** {s_it.get('name', s_t)} ({s_t}, Score {s_sc}) → "
+                        f"{t_it.get('name', t_t)} ({t_t}, Score {t_sc}) · {qty_s} Stück {s_t}{self._order_timing_hint(s_t)} verkaufen "
+                        f"(≈ {self._fmt_eur(proceeds, decimals=0)}), dann {t_t} laut Kaufplan · Gebühren ca. {self._fmt_eur(fees, decimals=0)} · "
+                        f"{tax_txt} · Grund: {why}. KI-Einschätzung siehe Abschnitt 6.")
+                ai_note = (f"{qty_s} Stück {s_it.get('name', s_t)} ({s_t}, DEPOT, Score {s_sc}, Signal: {s_it.get('recommendation', '')}) verkaufen "
+                           f"(≈ {self._fmt_eur(proceeds, decimals=0)}, {tax_txt}), um {t_it.get('name', t_t)} ({t_t}, WATCHLIST, Score {t_sc}, Kaufsignal) "
+                           f"zu kaufen; {why}.")
+                return {'none': False, 'line': line, 'ai_note': ai_note, 'source': s_t, 'target': t_t}
         return none((reasons[0] + ".") if reasons else "kein passendes Paar gefunden.")
 
     def build_morning_briefing(self, evaluated_items: dict, scanner_opps: list[dict] | None = None) -> str:
@@ -9009,7 +9092,7 @@ class StockMonitor(hass.Hass):
                  f"| Ziele | {self._fmt_eur(zones.get('sell_1'))} · {self._fmt_eur(zones.get('sell_2'))} · {self._fmt_eur(zones.get('sell_3'))} |",
                  (f"| CRV inkl. Gebühren | n/a – externe Anker prüfen |" if (zones.get("crv_na") or sig.get("crv_na")) else
                   f"| CRV inkl. Gebühren | {self._fmt_crv(rr_ratio, price if buy_in > 0 else (zones.get('buy_1') or price), stop)}"
-                  + (f" · Ziel {zones.get('crv_anchor_label')} {self._fmt_eur(zones.get('crv_target'))}" if zones.get("crv_target") else "")
+                  + (f" · {zones.get('crv_anchor_label') or 'Ziel'} {self._fmt_eur(zones.get('crv_target'))}" if zones.get("crv_target") else "")
                   + (f" · Widerstand 20-Tage-Hoch {self._fmt_eur(zones.get('crv_high_20d'))}" if zones.get("crv_setup") == "pullback" and zones.get("crv_high_20d") else "") + " |"),
                  f"| Score Q · B · W · M · R | {pillars.get('total', '–')} ({pillars.get('quality', '–')} · {pillars.get('valuation', '–')} · {pillars.get('growth', '–')} · {pillars.get('momentum', '–')} · {pillars.get('risk', '–')}) |", ""]
         ev_risk = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
@@ -9099,8 +9182,8 @@ class StockMonitor(hass.Hass):
             "### 4. Fundamentaldaten", "| Kennzahl | Wert |", "|---|---:|",
             f"| Umsatzwachstum letztes Quartal (ggü. Vorjahresquartal) | {self._fmt_pct(revenue_growth * 100.0 if revenue_growth is not None else None)} |",
             f"| Umsatzwachstum Geschäftsjahr{fy_lbl} | {fy_cell(deep_fin.get('rev_growth_fy_pct'))} |",
-            f"| Umsatz je Aktie Geschäftsjahr | {fy_cell(deep_fin.get('rev_per_share_growth_pct'))} |",
-            f"| Marge | {self._fmt_pct(operating_margin * 100.0 if operating_margin is not None else None)} |",
+            f"| Umsatzwachstum je Aktie Geschäftsjahr{fy_lbl} | {fy_cell(deep_fin.get('rev_per_share_growth_pct'))} |",
+            f"| Operative Marge | {self._fmt_pct(operating_margin * 100.0 if operating_margin is not None else None, signed=False)} |",
             f"| Free Cashflow | {self._fmt_market_cap(fcf, fundamentals.get('financial_currency')) if fcf is not None else '–'} |",
             f"| Verwässerung Geschäftsjahr (Aktienzahl) | {fy_cell(dilution)} |",
             f"| Cash-Runway | {runway_label} |",
