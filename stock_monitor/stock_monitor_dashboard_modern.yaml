@@ -44,20 +44,51 @@ views:
       card:
         type: markdown
         content: '{{ state_attr(''sensor.stock_monitor_fifo_compact'', ''markdown'') or ''*Noch keine Steuerdaten.*'' }}'
-    - type: markdown
-      title: ⏳ Verarbeitung
-      content: >-
-        {% for job, label in [('analysis','KI-Investmentanalyse'),('scanner','Chancen-Scanner'),('briefing','Tagesbriefing')] %}
-        {% set s = 'sensor.stock_monitor_job_' ~ job %}
-        {% set phase = states(s) %}
-        {% if phase == 'running' %}<span style="display:inline-block;animation:pulse 1.2s ease-in-out infinite">⏳</span> **{{ label }}:** {{ state_attr(s,'message') or 'läuft …' }}
+    - type: conditional
+      conditions:
+      - condition: or
+        conditions:
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: error
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: error
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: error
+      card:
+        type: markdown
+        title: ⏳ Arbeitsstatus
+        content: >-
+          {% for job, label in [('analysis','KI-Investmentanalyse'),('scanner','Chancen-Scanner'),('briefing','Tagesbriefing')] %}
+          {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
+          {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
 
-        {% elif phase == 'error' %}⚠️ **{{ label }}:** {{ state_attr(s,'message') or 'Fehler' }}
+          {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen.' }}
 
-        {% elif phase == 'done' %}✅ **{{ label }}:** abgeschlossen.
+          {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
 
-        {% endif %}
-        {% endfor %}
+          {% endif %}
+          {% endfor %}
     - type: entities
       title: Schnellsteuerung
       show_header_toggle: false
@@ -446,24 +477,58 @@ views:
       heading: Tagesbriefing
       icon: mdi:newspaper-variant-multiple
     - type: markdown
+      content: '[🔄 Neu bewerten](#refresh-BRIEFING)'
+    - type: markdown
       title: Vollständiges Tagesbriefing
       content: "{{ state_attr('sensor.stock_monitor_briefing', 'markdown')\n   or '*Noch kein vollständiges Briefing. Über\
         \ „Tagesbriefing erstellen“ im Cockpit kann es jetzt erzeugt werden.*' }}"
   - type: grid
     cards:
-    - type: markdown
-      title: ⏳ Arbeitsstatus
-      content: >-
-        {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
-        {% set s = 'sensor.stock_monitor_job_' ~ job %}
-        {% if is_state(s,'running') %}⏳ **{{ label }}:** {{ state_attr(s,'message') or 'läuft …' }}
+    - type: conditional
+      conditions:
+      - condition: or
+        conditions:
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: running
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: done
+        - condition: state
+          entity: sensor.stock_monitor_job_analysis
+          state: error
+        - condition: state
+          entity: sensor.stock_monitor_job_scanner
+          state: error
+        - condition: state
+          entity: sensor.stock_monitor_job_briefing
+          state: error
+      card:
+        type: markdown
+        title: ⏳ Arbeitsstatus
+        content: >-
+          {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
+          {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
+          {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
 
-        {% elif is_state(s,'error') %}⚠️ **{{ label }}:** {{ state_attr(s,'message') or 'fehlgeschlagen' }}
+          {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen' }}
 
-        {% elif is_state(s,'done') %}✅ **{{ label }}:** abgeschlossen.
+          {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
 
-        {% endif %}
-        {% endfor %}
+          {% endif %}
+          {% endfor %}
     - type: heading
       heading: Investmentanalyse
       icon: mdi:chart-line
@@ -505,6 +570,8 @@ views:
     - type: heading
       heading: Chancen-Scanner
       icon: mdi:radar
+    - type: markdown
+      content: '[🔄 Neu bewerten](#refresh-SCANNER)'
     - type: markdown
       content: '{{ state_attr(''sensor.stock_monitor_scanner'', ''markdown'') or ''*Noch kein Scanner-Lauf vorhanden.*'' }}'
     - type: markdown
@@ -750,9 +817,9 @@ views:
 
           <details><summary><strong>🧾 Steuern</strong></summary><p>Verkäufe werden nach <strong>FIFO</strong> (First In, First Out) den ältesten Käufen zugeordnet. Angezeigt werden realisierte G&amp;V, Gebühren, geschätzte Steuer und die <strong>Verlusttöpfe</strong> (Aktienverluste dürfen nur mit Aktiengewinnen verrechnet werden, sonstige Verluste mit allen Erträgen). Berücksichtigt werden Sparerpauschbetrag, Kirchensteuer, <strong>Teilfreistellung</strong> bei Aktien-ETFs (30 % steuerfrei) und die einjährige Krypto-Haltefrist. Unverbindliche Schätzung, keine Steuerberatung.</p></details>
 
-          <details><summary><strong>💶 Steuerliche Möglichkeit / Steuerliche Optimierung prüfen</strong></summary><p>Nur bei aktivierter Anzeige „Steuern anzeigen“ und belastbaren Steuerwerten. <strong>Steuerliche Möglichkeit</strong> bedeutet: Gewinne könnten durch Verlusttöpfe oder Sparerpauschbetrag ganz oder teilweise steuerfrei sein – eine starke Position bleibt dennoch grundsätzlich eine Halte-Position. <strong>Steuerliche Optimierung prüfen</strong> setzt zusätzlich einen Investmentgrund voraus, etwa ein überschrittenes Positionslimit; eine Teilverkaufsmenge wird nur bei wirtschaftlich sinnvoller Order angezeigt. Berechnet wird unverbindlich nach FIFO, Verlusttöpfen, Pauschbetrag und Gebühren. Keine Steuerberatung.</p></details>
+          <details><summary><strong>💶 Steuerliche Möglichkeit / Steuerliche Optimierung prüfen</strong></summary><p>Nur bei aktivierter Anzeige „Steuern anzeigen“ und belastbaren Steuerwerten. <strong>Steuerliche Möglichkeit</strong> allein begründet keinen Verkauf. Ohne eigenständigen Investmentgrund und wirtschaftliche Teilverkaufsgröße erscheint kein Steuervorschlag. <strong>Steuerliche Optimierung prüfen</strong> setzt zusätzlich einen Investmentgrund voraus, etwa ein überschrittenes Positionslimit; eine Teilverkaufsmenge wird nur bei wirtschaftlich sinnvoller Order angezeigt. Berechnet wird unverbindlich nach FIFO, Verlusttöpfen, Pauschbetrag und Gebühren. Keine Steuerberatung.</p></details>
 
-          <details><summary><strong>🚀 Positive Entwicklungen</strong></summary><p>Das Briefing zeigt nach den Risiken bis zu drei belegbare Verbesserungen gegenüber einem früheren Bewertungsstand: zum Beispiel mindestens acht Score-Punkte mehr, positives Momentum, deutlich verbesserte relative Stärke oder besseres CRV. Die Hinweise kommen allein aus dem Regelwerk, benötigen kein KI-Abo und wiederholen keine Kaufsignale. Ohne echten früheren Datenstand entfällt der Bereich.</p></details>
+          <details><summary><strong>🚀 Positive Entwicklungen</strong></summary><p>Das Briefing zeigt nach den Risiken bis zu drei belegbare Verbesserungen gegenüber einem früheren Bewertungsstand: zum Beispiel mindestens acht Score-Punkte mehr, positives Momentum, deutlich verbesserte relative Stärke oder besseres CRV. Die Hinweise kommen allein aus dem Regelwerk, benötigen kein KI-Abo und wiederholen keine Kaufsignale. Ohne echten früheren Datenstand zeigt der Bereich einen erklärenden Platzhalter.</p></details>
 
           <details><summary><strong>🤖 KI-Zweitmeinung</strong></summary><p><strong>⚠️ Größtes aktuelles Verlustrisiko:</strong> die Depotposition, deren plausibler Rückgang das Gesamtdepot am stärksten treffen könnte; Gewichtung, Risiken, Termine und aktuelle Nachrichten werden berücksichtigt. <strong>🚀 Größtes realistisches Kurspotenzial:</strong> der interessanteste belegbare Titel für 6–12 Monate aus Depot, Watchlist oder Scanner. Potenzial und heutige Kaufbarkeit sind getrennt: Ohne bestätigtes Kaufsignal und erfüllte Limits kein Kauf. Die KI darf dem Regelwerk widersprechen, hebt harte Sperren oder Stopps aber nicht auf.</p></details>
 
@@ -762,7 +829,7 @@ views:
 
           <details><summary><strong>🔍 Filter „Nur … mit Signal“</strong></summary><p>Zeigt im Depot nur Titel mit Handlungsbedarf (Nachkaufen, Prüfen, Teilverkauf, Verkaufen oder abweichendes KI-Urteil), in der Watchlist nur Titel mit Kaufen, Kaufbereit oder KI-Kaufurteil. Der Schalter wirkt sofort.</p></details>
 
-          <details><summary><strong>🌅 Tagesbriefing</strong></summary><p>Erscheint täglich zur eingestellten Uhrzeit und auf Knopfdruck: Depot-Aktionen, Watchlist-Aktionen, Depot &amp; Markt, Risiken, Positive Entwicklungen (falls belegt), Portfoliooptimierung, Scanner-Fokus, KI-Zweitmeinung und Termine. <strong>Handlungsbedarf</strong> bedeutet eine begründete Maßnahme, <strong>Beobachten</strong> eine Entwicklung ohne freigegebene Order und <strong>keine Gelegenheit</strong> das Fehlen sinnvoller Aktionen. Im Briefing ist die Depot-Tagesveränderung der letzte abgeschlossene Handelstag; im Cockpit läuft der Vergleich gegen den letzten Schlusskurs. Käufe und Verkäufe selbst sind kein Gewinn oder Verlust. Fehlende historische Werte werden nicht geschätzt. An Wochenenden und Börsenfeiertagen gelten Aktien-Hinweise für den nächsten Handelstag.</p></details>
+          <details><summary><strong>🌅 Tagesbriefing</strong></summary><p>Erscheint täglich zur eingestellten Uhrzeit und auf Knopfdruck: Depot &amp; Markt, Depot-Aktionen, Watchlist-Aktionen, Risiken, Positive Entwicklungen, Portfoliooptimierung, Scanner-Fokus, KI-Zweitmeinung und Termine &amp; Katalysatoren. <strong>Handlungsbedarf</strong> bedeutet eine begründete Maßnahme, <strong>Beobachten</strong> eine Entwicklung ohne freigegebene Order und <strong>keine Gelegenheit</strong> das Fehlen sinnvoller Aktionen. Im Briefing ist die Depot-Tagesveränderung der letzte abgeschlossene Handelstag; im Cockpit läuft der Vergleich gegen den letzten Schlusskurs. Käufe und Verkäufe selbst sind kein Gewinn oder Verlust. Fehlende historische Werte werden nicht geschätzt. An Wochenenden und Börsenfeiertagen gelten Aktien-Hinweise für den nächsten Handelstag.</p></details>
 
           <details><summary><strong>🔭 Chancen-Scanner</strong></summary><p>Der Scanner sucht täglich nachts und auf Knopfdruck je Strategie bis zu 40 interessante Aktien. Titel ohne Markierung gehören zum festen Stamm, ⚡ Dynamisch kommt aus einem Aktien-Screener, ✨ Gemini wurde von der KI vorgeschlagen. Depot- und Watchlist-Titel sind gekennzeichnet und haben dieselbe Rolle wie im Depot. Mit ➕ landet ein Titel auf der Watchlist.</p></details>
 

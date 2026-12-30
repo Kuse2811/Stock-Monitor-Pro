@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.6.0-chart-zoom";
+  const STOCK_MONITOR_UI_VERSION = "0.8.1-refresh-jobs";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -32,6 +32,8 @@
       key === "scanner-core-CLOSE" ||
       key === "scanner-swing-CLOSE" ||
       key === "scanner-CLOSE" ||
+      key === "refresh-BRIEFING" ||
+      key === "refresh-SCANNER" ||
       key.startsWith("refresh-GEMINI_REFRESH_") ||
       key.startsWith("info-") ||
       key.startsWith("add-") ||
@@ -664,12 +666,26 @@
       schedulePortfolioRiskScroll();
       return true;
     }
+    if (key === "refresh-BRIEFING" || key === "refresh-SCANNER") {
+      clearHashIfMatches(key);
+      // Use existing native HA input buttons. Their timestamps are observed
+      // by the runtime even when custom event/script forwarding is unavailable.
+      hass.callService("input_button", "press", {
+        entity_id: key === "refresh-BRIEFING"
+          ? "input_button.stock_send_briefing_now"
+          : "input_button.stock_opportunity_scan",
+      });
+      return true;
+    }
     // Eine erneute KI-Bewertung darf weder die Ansicht wechseln noch
     // die Scrollposition des Nutzers auf dem Smartphone veraendern.
     if (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) {
       const ticker = key.replace(/^(refresh-|info-)/, "");
       clearHashIfMatches(key);
-      hass.callService("script", "stock_watchlist_info", { ticker });
+      hass.callService("input_text", "set_value", {
+        entity_id: "input_text.stock_ui_action",
+        value: `info-${ticker}|${Date.now()}`,
+      });
       return true;
     }
 

@@ -1,4 +1,4 @@
-# StockMonitor v0.8.0
+# StockMonitor v0.8.1
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.0"
+    BUILD_VERSION = "0.8.1"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -86,8 +86,8 @@ class StockMonitor(hass.Hass):
     STOP_ANCHOR_VERSION = "0.2.4-current-price-v1"
     AI_VERDICT_DE = {
         "HOLD": "Halten",
-        "ADD": "Aufstocken",
-        "REDUCE": "Reduzieren",
+        "ADD": "Nachkaufen",
+        "REDUCE": "Teilverkauf",
         "WATCH": "Beobachten",
         "BUY": "Kaufen",
         "SELL": "Verkaufen",
@@ -2395,6 +2395,21 @@ class StockMonitor(hass.Hass):
         record = {"phase": phase, "message": str(message)[:220],
                   "ticker": ticker, "updated": datetime.now().strftime("%H:%M:%S")}
         self._task_status[task] = record
+        if phase == "done":
+            # Let completion be visible briefly; don't leave permanent green
+            # checkmarks that conceal a later failing operation.
+            def clear_if_current():
+                if (getattr(self, '_task_status', {}).get(task) or {}) is record:
+                    self._task_status.pop(task, None)
+                    self.set_state(f"sensor.stock_monitor_job_{task}", state="idle",
+                                   attributes={"phase": "idle", "message": "", "updated": record['updated']})
+            timer = threading.Timer(45, clear_if_current)
+            timer.daemon = True
+            timer.start()
+        if phase == "error":
+            self.log(f"Arbeitsstatus {task}: {record['message']}", level="ERROR")
+        elif phase == "running":
+            self.log(f"Arbeitsstatus {task}: {record['message']}", level="INFO")
         try:
             self.set_state(f"sensor.stock_monitor_job_{task}", state=phase,
                            attributes={"friendly_name": f"StockMonitor {task}", **record})
@@ -2472,7 +2487,7 @@ class StockMonitor(hass.Hass):
             # Bewertungsstand bilden; kein zweiter KI-Aufruf nötig.
             latest_item = self.last_evaluated_items.get(ticker) or self.scanner_evaluated_items.get(ticker) or item
             text, verdict = self.get_gemini_second_opinion(ticker, latest_item)
-            if text and not text.startswith("⚠️") and "KI-Antwort unvollständig" not in text:
+            if text and not text.lstrip().startswith(("⚠️", "🔒")) and "KI-Antwort unvollständig" not in text:
                 now_ts = time.time()
                 today_str = datetime.now().strftime("%Y-%m-%d")
                 self.gemini_cache[ticker] = text
@@ -2492,6 +2507,7 @@ class StockMonitor(hass.Hass):
                 if self.selected_info_ticker == ticker:
                     self._refresh_analysis_only()
             else:
+                self.log(f"KI-Investmentanalyse {ticker}: Keine verwertbare Antwort; bisherige Analyse bleibt erhalten. Antwort: {str(text)[:150]}", level="ERROR")
                 self._publish_task_status("analysis", "error", f"KI-Analyse {ticker} fehlgeschlagen – vorheriges Ergebnis bleibt erhalten.", ticker)
         except Exception as e:
             self.log(f"Gemini-Worker-Fehler ({ticker}): {e}", level="WARNING")
@@ -2841,7 +2857,8 @@ class StockMonitor(hass.Hass):
         if not raw_txt:
             if used_model == self.AI_LICENSE_DENIED:
                 return "🔒 *KI-Analyse nicht verfügbar – Lizenz/Abo inaktiv.*", ""
-            return "⚠️ *Gemini-Analyse aktuell nicht erreichbar – bitte kurz auf **Neu bewerten** klicken.*", ""
+            self.log(f"KI-Investmentanalyse {ticker} ohne Antwort: {used_model}", level="ERROR")
+            return f"⚠️ *Gemini-Analyse nicht erreichbar ({used_model}). Noch einmal auf **Neu bewerten** klicken.*", ""
 
         ts_str = datetime.now().strftime("%H:%M")
         footer = f"<small>✨ Gemini · {ts_str} Uhr</small>"
@@ -2897,10 +2914,10 @@ class StockMonitor(hass.Hass):
                 parsed[_k] = self._clamp_ai_amounts(parsed.get(_k), ticker)
             v_icons = {
                 "BUY": "🟢 Kaufen",
-                "ADD": "🟢 Aufstocken",
+                "ADD": "🟢 Nachkaufen",
                 "HOLD": "✅ Halten",
                 "WATCH": "👀 Beobachten",
-                "REDUCE": "🟠 Reduzieren",
+                "REDUCE": "🟠 Teilverkauf",
                 "SELL": "🚨 Verkaufen", "READY": "🎯 Kaufbereit", "BLOCKED": "⛔ Gesperrt",
                 "REVIEW": "🔍 Prüfen", "MICRO": "🧹 Kleinstposition",
             }
@@ -5372,8 +5389,10 @@ class StockMonitor(hass.Hass):
                 } | wl_non_crypto)
             )
             if not unique_symbols:
+                self._publish_task_status("scanner", "error", "Keine auswertbaren Scanner-Ticker gefunden.")
                 return
 
+            self._publish_task_status("scanner", "running", f"Scanner: lade Tageskurse für {len(unique_symbols)} Titel …")
             batch_df = yf.download(
                 tickers=unique_symbols,
                 period="1y",
@@ -5443,6 +5462,7 @@ class StockMonitor(hass.Hass):
                 except Exception:
                     continue
 
+            self._publish_task_status("scanner", "running", f"Scanner: {len(tech_map)} Kurshistorien geprüft, lade Kennzahlen …")
             # Independent fundamentals can be loaded concurrently; bounded to
             # three workers to avoid flooding Yahoo. Preserve all candidates.
             fund_bundle = {}
@@ -5464,6 +5484,7 @@ class StockMonitor(hass.Hass):
                 # Bei Abbruch nicht auf hängende Abfragen warten.
                 pool.shutdown(wait=False, cancel_futures=True)
             _check_abort()
+            self._publish_task_status("scanner", "running", "Scanner: bewerte Kandidaten und Kaufkriterien …")
 
             new_scanner_eval_items = {}
             rankings_by_mode = {"Core": [], "Swing": []}
@@ -6751,10 +6772,12 @@ class StockMonitor(hass.Hass):
         rebalance_note: str = "",
     ) -> str:
         if not self._has_ai_access_configured():
-            return "*KI-Zweitmeinung deaktiviert (Lizenzschlüssel fehlt).*"
+            self._briefing_ai_error = "Kein konfigurierter KI-Zugang"
+            return "*KI-Zweitmeinung deaktiviert (KI-Zugang fehlt).*"
 
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="briefing_portfolio_review")
         if not allowed_ai:
+            self._briefing_ai_error = str(ai_msg or "KI-Kontingent/Lizenz nicht verfügbar")[:110]
             return self._ai_block_msg(ai_msg)
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="briefing_portfolio_review", units=1)
@@ -6833,6 +6856,11 @@ class StockMonitor(hass.Hass):
         # Depotbriefing als redundanten Prompt-Kontext.
         prior_ai = previous_notes.split('KI-Zweitmeinung',1)[-1].split('#### ',1)[0][:2000] if 'KI-Zweitmeinung' in previous_notes else ''
 
+        # Long prompts with search + forced JSON can exhaust the proxy's response
+        # deadline while per-ticker AI continues to work. Limit only auxiliary
+        # context, not the rules, and retry once without grounding if necessary.
+        lines_ctx = [line[:480] for line in lines_ctx[:65]]
+        news_ctx = [line[:230] for line in news_ctx[:12]]
         prompt = (
             "Du bist ein eigenständiger, kritischer Portfoliomanager für StockMonitor.\n"
             "DEINE AUFGABE: Wiederhole NICHT bloß die StockMonitor-Daten! Bewerte eigenständig, decke blinde Flecken auf und widersprich dem Regelwerk ausdrücklich, wenn es zu starr oder einseitig urteilt.\n\n"
@@ -6845,7 +6873,7 @@ class StockMonitor(hass.Hass):
             "Handlungen nennen nur, was der Anleger konkret tun soll (Limit, Stopp, Stückzahl, Bedingung) – niemals Aufforderungen zum Recherchieren, Googeln oder News-/Analysten-Prüfen.\n"
             "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
             f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen und sprich nur dann von Klumpenrisiko, wenn eine Position oder ein Sektor das Limit überschreitet. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
-            "6. Pflicht-Live-News-Check vor Kauf-/Aktionspunkten: Nutze die Google-Suche aktiv, um für alle Kandidaten mit Regelwerk-Kaufsignal (z. B. Watchlist-Setups wie DIS) sowie für kritische Depotpositionen selbst nach aktuellen Nachrichten, Quartalszahlen, Guidance, Analysten-Updates oder Risiken der letzten Tage zu suchen. Bestätige einen Kauf-Aktionspunkt nur, wenn auch die aktuelle Nachrichtenlage das Setup stützt – und benenne relevante News-Fakten oder Gegenwind direkt im Aktionspunkt.\n"
+            "6. News-Check: Nutze ausschließlich die bereitgestellten NEWS (mit Datum/Quelle). Ohne frische belegte News keine Bestätigung eines aktuellen Kaufsignals aus der Nachrichtenlage behaupten. Fehlen News, weise ausdrücklich auf diese Datenlücke hin.\n"
             "7. Risikowahl und Chancenwahl auf den aktuellen Datenstand stützen. Format pro Punkt: fette Titelzeile, eine Textzeile, danach → Handlung. Keine künstlichen 'Unverändert seit'-Datumsangaben. "
             "Die Handlung muss konkret sein (was, wie viel, bei welchem Kurs oder welcher Bedingung); allgemeine Formeln wie 'Kursmarken und Risiko prüfen' sind verboten. "
             "Der Titel nennt genau den Titel, um den es im Text geht; betrifft der Punkt mehrere Titel, nenne das Thema (z. B. 'Klumpenrisiko Defense').\n\n"
@@ -6854,7 +6882,7 @@ class StockMonitor(hass.Hass):
             "(z. B. IREN) sind Aktien und zählen NICHT zur Krypto-Quote. Die Krypto-Quote steht im KONTEXT; nenne keine andere.\n"
             "10. Eine Handlung je Titel: Steht bei einem Titel 'KI-Einzelanalyse', darf deine Handlung dieser Einstufung nicht widersprechen "
             "(z. B. bei 'Beobachten' kein fester Kaufauftrag, sondern Trigger/Bedingung). Stückzahlen nur passend zum Bestand oder zur Kauftranche.\n"
-            "11. Zahlen (Prozent, Kurse, Stückzahlen, Verwässerung) nur nennen, wenn sie in POSITIONEN/KONTEXT stehen oder per Google-Suche belegt sind; nichts schätzen.\n"
+            "11. Zahlen (Prozent, Kurse, Stückzahlen, Verwässerung) nur nennen, wenn sie in POSITIONEN/KONTEXT stehen oder den bereitgestellten NEWS eindeutig zugeordnet sind; nichts schätzen.\n"
             "12. Titel ohne interne Begriffe wie 'News-Filter', 'Regelwerk-Filter', 'Score-Filter' oder JSON-Feldnamen.\n"
             "13. Titel mit KLEINSTPOSITION sind für das Depot unerheblich: erwähne sie weder als Risiko, Chance noch Abweichung.\n"
             f"14. {self._style_ai_instruction()}\n\n"
@@ -6868,7 +6896,7 @@ class StockMonitor(hass.Hass):
                "Beurteile diesen Vorschlag eigenständig. Der ERSTE Eintrag in 'actions' muss mit 'Umschichtung:' beginnen und klar "
                "'sinnvoll' oder 'nicht sinnvoll' sagen, mit 1 Satz Begründung (Steuern, Gebühren, These, Timing).\n\n" if rebalance_note else "")
             + f"VORHERIGES BRIEFING ({previous_day}):\n{prior_ai or 'Kein Vorbericht.'}\n\n"
-            "VORAB GESAMMELTE NEWS:\n" + ("\n".join(news_ctx) if news_ctx else "- Keine vorab gesammelten Meldungen – bitte per Google-Suche prüfen -") + "\n\n"
+            "VORAB GESAMMELTE NEWS:\n" + ("\n".join(news_ctx) if news_ctx else "- Keine verifizierten neuen Nachrichten vorliegend -") + "\n\n"
             "Antworte AUSSCHLIESSLICH als gültiges JSON-Objekt (ohne Nummerierung in den Strings von 'actions'):\n"
             "{\n"
             '  "overlooked_risk": {"ticker": "DEPOT-TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die das Risiko benennt", "text": "Eigenständiges zusätzliches Risiko (1-2 Sätze, inkl. Positionsgröße bei Konzentration)", "action": "Konkrete Handlung in 1 Satz mit Stückzahl, Kursmarke oder Bedingung"},\n'
@@ -6882,10 +6910,17 @@ class StockMonitor(hass.Hass):
         )
 
         try:
-            raw_txt, _, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=True)
+            # Json + Google grounding is not reliable on every proxy/model.
+            # Already loaded headline evidence stays in the prompt; use an
+            # independent non-grounded JSON request first to avoid gateway 504s.
+            raw_txt, api_status, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
             data = self._extract_json_object(raw_txt) if raw_txt else None
             if not data:
-                return "*KI-Zweitmeinung aktuell nicht verfügbar (API-Zeitüberschreitung).*"
+                reason = str(api_status or 'Leere oder ungültige JSON-Antwort')[:110]
+                self.log(f"KI-Zweitmeinung fehlgeschlagen: {reason}; Antwort vorhanden: {bool(raw_txt)}", level='ERROR')
+                self._briefing_ai_error = reason
+                return f"*KI-Zweitmeinung nicht verfügbar ({reason}); bitte später erneut bewerten.*"
+            self._briefing_ai_error = ''
 
             def _fmt_single(obj_val, fallback_txt: str, kind: str = "risk") -> str:
                 if not isinstance(obj_val, dict):
@@ -6981,8 +7016,9 @@ class StockMonitor(hass.Hass):
             ]
             return "\n\n".join(blocks)
         except Exception as e:
-            self.log(f"Gemini Portfolio Review Fehler: {e}", level="WARNING")
-            return "*KI-Zweitmeinung aktuell nicht verfügbar (API-Fehler).*"
+            self._briefing_ai_error = str(e)[:110]
+            self.log(f"Gemini Portfolio Review Fehler: {e}", level="ERROR")
+            return "*KI-Zweitmeinung nicht verfügbar (Verarbeitungsfehler); bestehende Regelwerk-Signale gelten.*"
 
     @staticmethod
     def _labelled_review_block(label: str, body: str) -> str:
@@ -7191,7 +7227,7 @@ class StockMonitor(hass.Hass):
             return False
 
     def _tax_opportunities(self, holdings: list, depot_val: float) -> list[str]:
-        """Read-only, conservative variant B: taxation alone never creates a sell instruction."""
+        """Variante B: only independently justified reductions, never tax-led sales."""
         if str(self.get_state("input_boolean.stock_show_fifo") or "").lower() != "on":
             return []
         out = []
@@ -7200,41 +7236,36 @@ class StockMonitor(hass.Hass):
             if self._is_crypto_symbol(t) or it.get('is_etf') or not self._tax_data_reliable(t, sh):
                 continue
             px = self._finite_number(it.get('price'), 0.0)
-            pv = px * sh
-            if px <= 0 or pv <= 0:
+            if not px or px <= 0 or sh <= 0 or depot_val <= 0:
                 continue
             sig = it.get('signal') or {}
             if sig.get('sell_stage') == 4 or sig.get('micro_position'):
+                continue  # These are already normal depot actions, not tax opportunities.
+            pv = px * sh
+            excess = max(0.0, pv - depot_val * limit / 100.0)
+            investment_reason = excess > 0
+            if not investment_reason:
+                continue  # BASF, NTLA etc. must not appear just for tax-free FIFO gains.
+            qty = min(sh, max(0.0, math.floor(excess / px * 10000) / 10000)) if excess else 0.0
+            if not qty or qty >= sh:
+                continue  # Preserve remainder; existing sell signal already appears in Depot-Aktionen.
+            proceeds = qty * px
+            fees = self._fee_for_ticker(t)
+            if (proceeds < self.minimum_order_amount(t) or
+                    (sh - qty) * px < self.minimum_order_amount(t) or
+                    fees / proceeds > .01 or not self._tax_data_reliable(t, qty)):
                 continue
-            gap = max(0., pv - depot_val * limit / 100.) if depot_val > 0 else 0.
-            # Maximal die Menge über Limit; keine Steuer-getriebene Komplettliquidation.
-            qty = min(sh, max(0., math.floor(gap / px * 10000) / 10000)) if gap else 0.
-            sell_qty = qty if qty * px >= self.minimum_order_amount(t) else min(sh, max(1.,self.minimum_order_amount(t) / px))
-            if not self._tax_data_reliable(t, sell_qty):
-                continue
-            gain, basis = self._rebalance_fifo_gain(t, sell_qty, px)
-            if gain <= 0:
+            gain, method = self._rebalance_fifo_gain(t, qty, px)
+            if method != 'FIFO':
                 continue
             tax = self._rebalance_tax_estimate(gain)
-            fees = self._fee_for_ticker(t)
-            if fees / max(1., sell_qty * px) > .01:
-                continue
-            # Eine Steuerchance setzt eine tatsächliche Entlastung voraus.
-            full_tax = gain * float(getattr(self, 'tax_rate', .26375) or .26375)
-            tax_advantage = max(0., full_tax - tax)
-            protected = not (sig.get('sell_category') in ('strategic','reduce','review') or gap > 0)
-            if protected and tax_advantage <= max(1., fees):
-                continue
-            if protected:
-                out.append(f"- 💶 **Steuerliche Möglichkeit · {t}: Beobachten** – FIFO-Gewinn ca. {self._fmt_eur(gain)}, "
-                           f"geschätzte Steuer ca. {self._fmt_eur(tax)} bei {self._fmt_eur(fees)} Gebühr. "
-                           "Investmentthese bleibt maßgeblich: kein Verkauf allein wegen des Steuervorteils.")
-            elif qty > 0 and qty < sh and qty * px >= self.minimum_order_amount(t) and (sh - qty) * px >= self.minimum_order_amount(t):
-                out.append(f"- 💶 **Steuerliche Optimierung prüfen · {t}: Handlungsbedarf** – Übergewicht von "
-                           f"{self._fmt_eur(gap)}: optional {self._fmt_de_number(qty,decimals=4,trim=True)} Stück "
-                           f"reduzieren, FIFO-Gewinn ca. {self._fmt_eur(gain)}, "
-                           f"Steuer ca. {self._fmt_eur(tax)}, Gebühr ca. {self._fmt_eur(fees)}. "
-                           "Nur bei intakter Umschichtungs-/Risikothese, keine automatische Order.")
+            out.append(f"- 💶 **Steuerliche Optimierung prüfen · {t}** – Positionslimit "
+                       f"{self._fmt_pct(limit, signed=False, decimals=0)} überschritten; optional "
+                       f"{self._fmt_de_number(qty, decimals=4, trim=True)} Stück reduzieren "
+                       f"({self._fmt_eur(proceeds)} Erlös), geschätztes FIFO-Ergebnis "
+                       f"{self._fmt_signed_eur(gain)}, Steuer {self._fmt_eur(tax)}, "
+                       f"Gebühr {self._fmt_eur(fees)}. Nur bei intakter Investmententscheidung; "
+                       "keine Order allein wegen eines Steuervorteils.")
         return out[:3]
 
     def _snapshot_path_080(self) -> str:
@@ -7255,6 +7286,8 @@ class StockMonitor(hass.Hass):
 
     def _positive_developments(self, evaluated_items: dict) -> list[str]:
         baseline = self._load_typed_json(self._snapshot_path_080(), dict, {}) or {}
+        if str(baseline.get('date') or '') >= datetime.now().strftime('%Y-%m-%d'):
+            baseline = baseline.get('previous') or {}
         previous = baseline.get('items') if isinstance(baseline.get('items'), dict) else {}
         previous_date = str(baseline.get('date') or '')
         if not previous or not previous_date or previous_date >= datetime.now().strftime('%Y-%m-%d'):
@@ -7306,69 +7339,90 @@ class StockMonitor(hass.Hass):
         return net
 
     def _portfolio_day_change(self, evaluated_items: dict, *, last_completed: bool) -> str:
-        """Unlevered price effect, excluding trade cash flows. No synthetic history."""
-        cache = getattr(self,'_day_change_cache_080',{}) or {}
-        key = (last_completed,tuple(sorted((t,round(float((it or {}).get('price') or 0),2),
-                       float((self.watchlist.get(t) or {}).get('shares') or 0)) for t,it in evaluated_items.items())))
-        if key in cache and time.monotonic()-cache[key][0] < (600 if last_completed else 110):
+        """Price-only portfolio movement from actual completed local-market sessions.
+
+        Values each position in EUR at its current FX rate (not historical FX P&L).
+        Excludes any purchase/sale cash flow; never invents missing historical closes.
+        Different venues have different valid days; that alone is not an error.
+        """
+        cache = getattr(self, '_day_change_cache_080', {}) or {}
+        key = (last_completed, tuple(sorted((t, round(float((it or {}).get('price') or 0), 4),
+                        float((self.watchlist.get(t) or {}).get('shares') or 0))
+                        for t, it in evaluated_items.items())))
+        if key in cache and time.monotonic() - cache[key][0] < (600 if last_completed else 110):
             return cache[key][1]
-        values = []
+        old_total = new_total = 0.0
         dates = set()
         unavailable = []
+        included = 0
         for t, it in evaluated_items.items():
             cfg = (self.watchlist or {}).get(t) or {}
-            sh = self._finite_number(cfg.get('shares'), 0.)
-            if sh <= 0 or self._finite_number(cfg.get('buy_in'), 0.) <= 0 or not it:
+            sh = self._finite_number(cfg.get('shares'), 0.0)
+            if sh <= 0 or self._finite_number(cfg.get('buy_in'), 0.0) <= 0:
                 continue
+            if not it:
+                unavailable.append(t); continue
             try:
-                hist_cache = getattr(self,'_briefing_hist_cache_080',{}) or {}
-                cached_hist = hist_cache.get(t)
-                if cached_hist and time.monotonic()-cached_hist[0] < 600:
-                    close = cached_hist[1]
+                hist_cache = getattr(self, '_briefing_hist_cache_080', {}) or {}
+                cached = hist_cache.get(t)
+                if cached and time.monotonic() - cached[0] < 600:
+                    close = cached[1]
                 else:
-                    daily = yf.Ticker(t).history(period='7d',interval='1d',auto_adjust=True)
-                    close = daily['Close'].dropna() if daily is not None and 'Close' in daily else []
-                    hist_cache[t] = (time.monotonic(),close)
+                    frame = yf.Ticker(t).history(period='14d', interval='1d', auto_adjust=True)
+                    close = frame['Close'].dropna() if frame is not None and 'Close' in frame else []
+                    hist_cache[t] = (time.monotonic(), close)
                     self._briefing_hist_cache_080 = hist_cache
                 if len(close) < 2:
                     unavailable.append(t); continue
-                rows = [(idx.date(),float(px)) for idx,px in close.items() if idx.date() < datetime.now(idx.tzinfo or timezone.utc).date()
-                        and math.isfinite(float(px)) and float(px)>0]
+                # Yahoo daily timestamps are exchange-local; drop the current row
+                # until that market's daily bar is complete, including 24/7 crypto.
+                recent = self._drop_running_day(close.to_frame(name='Close'), t)['Close'].dropna()
+                rows = [(idx.date(), float(px)) for idx, px in recent.items()
+                        if math.isfinite(float(px)) and float(px) > 0]
                 if len(rows) < (2 if last_completed else 1):
                     unavailable.append(t); continue
                 if last_completed:
-                    d0,prev = rows[-2]; d1,cur = rows[-1]
+                    d0, prev = rows[-2]; d1, cur = rows[-1]
                 else:
-                    d0,prev = rows[-1]; d1,cur = d0,self._finite_number(it.get('price'),0.)/float(it.get('fx') or 1.)
-                if not cur or cur<=0:
-                    unavailable.append(t);continue
-                traded = self._daily_share_transactions(t,d1 if last_completed else datetime.now().date())
+                    d1, prev = rows[-1]
+                    d0 = d1
+                    cur = self._finite_number(it.get('price'), 0.0) / float(it.get('fx') or 1.0)
+                if cur <= 0:
+                    unavailable.append(t); continue
+                traded = self._daily_share_transactions(t, d1 if last_completed else datetime.now().date())
                 if traded is None:
                     unavailable.append(t); continue
-                sh_before = sh - traded
-                if sh_before < -1e-6:
+                before = sh - traded
+                if before < -1e-6:
                     unavailable.append(t); continue
-                if sh_before <= 0:
+                if before <= 0:
                     continue
                 fx = self._finite_number(it.get('fx'))
                 if not fx or fx <= 0:
                     unavailable.append(t); continue
-                values.append((prev*sh_before*fx,cur*sh_before*fx))
-                dates.add((d0,d1))
-            except Exception:
+                old_total += prev * before * fx
+                new_total += cur * before * fx
+                dates.add((d0, d1))
+                included += 1
+            except Exception as exc:
                 unavailable.append(t)
-        if not values or len(dates)>1 or unavailable:
-            missing = ', '.join(unavailable[:5]) or 'uneinheitliche Börsentage'
-            result = f"nicht belastbar berechenbar ({missing}); kein historischer Depotwert erfunden"
-            self._day_change_cache_080 = {key:(time.monotonic(),result)}
-            return result
-        old = sum(x for x,_ in values); new = sum(y for _,y in values)
-        diff = new-old
-        label = 'Letzter abgeschlossener Handelstag' if last_completed else 'Laufender Tag gegen letzten Schlusskurs'
-        window = ', '.join(sorted(f"{a:%d.%m.}–{b:%d.%m.}" for a,b in dates))
-        result = (f"{label} ({window}): {self._fmt_signed_eur(diff)} ({self._fmt_pct(diff/old*100)}) "
-                  "· nur Kursbewegung, Transaktionen neutralisiert; Fremdwährungen zu aktuellem FX-Kurs (Schätzung)")
-        self._day_change_cache_080 = {key:(time.monotonic(),result)}
+                self.log(f'Tagesvergleich: Historie {t} nicht nutzbar ({str(exc)[:100]})', level='DEBUG')
+        if included == 0 or old_total <= 0:
+            result = 'historische Schlusskurse fehlen – keine belastbare Berechnung möglich'
+        else:
+            diff = new_total - old_total
+            pct = 100.0 * diff / old_total
+            amount = f'{self._fmt_signed_eur(diff)} ({self._fmt_pct(pct)})'
+            if last_completed:
+                windows = ', '.join(sorted(f'{a:%d.%m.}–{b:%d.%m.}' for a, b in dates))
+                result = f'{amount} · abgeschlossene Handelstage ({windows})'
+            else:
+                result = amount
+            if unavailable:
+                result += f' · nur {included} Position(en), ohne historische Daten: {", ".join(unavailable[:8])}'
+            elif last_completed:
+                result += ' · nur Kursveränderung, Transaktionen neutralisiert; FX zum aktuellen Kurs (Schätzung)'
+        self._day_change_cache_080 = {key: (time.monotonic(), result)}
         return result
 
     def _swing_beyond_1r(self, ticker: str, it: dict, sh: float) -> bool:
@@ -7398,7 +7452,7 @@ class StockMonitor(hass.Hass):
         Steuerschätzung nach FIFO, Verlusttöpfen und Rest-Pauschbetrag – ausschließlich auf Kopien.
         """
         cfg = style_config(self.get_investment_style())
-        none = lambda why: {'none': True, 'line': f"- \U0001F504 **Umschichtung:** keine sinnvoll – {why}", 'ai_note': ''}
+        none = lambda why: {'none': True, 'line': f"- 🔄 **Umschichtung: Keine Gelegenheit.** {why}", 'ai_note': ''}
         sources = []
         skipped_swing = []
         for t, it, sh in holdings:
@@ -7589,13 +7643,13 @@ class StockMonitor(hass.Hass):
         for sector,val in sectors.items():
             pct=val/depot_val*100 if depot_val else 0
             if pct>=self.sector_limit_pct:clusters.append(f"Sektor {sector} {self._fmt_pct(pct,signed=False)}")
-        capital=["#### 3. Depot, Kapital & Markt",
+        capital=["#### 1. 📊 Depot & Markt",
                  f"- {self._market_indices_briefing()} · Marktampel {'⚠️ Vorsicht' if self.market_cautious else '✅ Normal'}",
                  f"- Depot {self._fmt_eur(depot_val)} · G&V {self._fmt_signed_eur(depot_val-cost)} · Cash {self._fmt_eur(budget)} · Reserve {self._fmt_pct(reserve*100,signed=False)}",
                  f"- Investierbar {self._fmt_eur(investable)} · Max. Kauftranche {self._fmt_eur(tranche) if tranche > 0 else 'nicht gesetzt (Investierbar gilt)'} · Anlagestil {self.get_investment_style()}",
                  '- Klumpen- und Sektor-Check: '+ ('; '.join(clusters) if clusters else 'Keine Warnschwelle überschritten.'),
                  '- **Depot-Tagesveränderung:** '+self._portfolio_day_change(evaluated_items,last_completed=True)]
-        scanner=['#### 7. Scanner-Fokus']
+        scanner=['#### 7. 🔭 Scanner-Fokus']
         for o in (scanner_opps or [])[:3]:
             t=o.get('ticker'); link=f" [➕](#add-{t})" if t not in self.watchlist else ''
             scanner.append(f"- **{o.get('name',t)} ({t})** · Score {o.get('score','–')} · CRV {self._fmt_de_number(o.get('rr_ratio'),decimals=1)}:1{link}")
@@ -7606,36 +7660,36 @@ class StockMonitor(hass.Hass):
             review=self._generate_gemini_portfolio_review(evaluated_items,depot_t,watch_t,[],depot_val,budget,investable,budget-investable,reserve*100,
                                                           rebalance_note=(rebalance or {}).get('ai_note',''))
             disagreements=self._briefing_ai_disagreements(evaluated_items)
-            ai=['#### 8. KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen von KI und Regelwerk**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
+            ai=['#### 8. 🤖 KI-Zweitmeinung', review, '', '**Abweichende Einschätzungen von KI und Regelwerk**', ''] + (disagreements or ['Keine Abweichungen zwischen KI und Regelwerk.'])
         else:
             # 0.6.4: ohne Abo nur der Sperrhinweis – kein Abweichungsblock.
             review=self.ABO_LOCK_MD
-            ai=['#### 8. KI-Zweitmeinung', self.ABO_LOCK_MD]
-            scanner=['#### 7. Scanner-Fokus', self.ABO_LOCK_MD]
+            ai=['#### 8. 🤖 KI-Zweitmeinung', self.ABO_LOCK_MD]
+            scanner=['#### 7. 🔭 Scanner-Fokus', self.ABO_LOCK_MD]
         events=[]
         for t,it in [(t,it) for t,it,_ in holdings]+watch:
             for c in self._get_active_catalysts_for_ticker(t,it.get('days_to_earnings')):
                 date=str(c.get('date') or '')
                 if date:events.append((date,t,it,c))
-        events.sort(key=lambda e:self._event_sort_key(e[0]));terms=['#### 9. Termine']
+        events.sort(key=lambda e:self._event_sort_key(e[0]));terms=['#### 9. 📅 Termine & Katalysatoren']
         for d,t,it,c in events[:8]:
             earnings=' **Quartalszahlen Depotwert (≤7 Tage)**' if t in depot_t and 'earn' in str(c.get('title','')).lower() and (it.get('days_to_earnings') is not None and 0<=it['days_to_earnings']<=7) else ''
             terms.append(f"- {self._fmt_event_date(d)}: **{it.get('name',t)} ({t})** – {c.get('title')}{earnings}")
         if len(terms)==1:terms.append('- Keine festen relevanten Termine erfasst.')
-        dsec=['#### 1. Depot-Aktionen']+(d_actions or ['- ✅ Keine bestätigten Depot-Aktionen.'])
-        wsec=['#### 2. Watchlist-Aktionen']+(w_actions or ['- ✅ Keine kaufbereiten Watchlist-Titel.'])
-        risksec=['#### 4. Risiken']+(risks[:8] or ['- ✅ Keine akuten Sperren oder Prüffälle.'])
+        dsec=['#### 2. 🎯 Depot-Aktionen']+(d_actions or ['- ✅ Keine bestätigten Depot-Aktionen.'])
+        wsec=['#### 3. 🛒 Watchlist-Aktionen']+(w_actions or ['- ✅ Keine kaufbereiten Watchlist-Titel.'])
+        risksec=['#### 4. ⚠️ Risiken']+(risks[:8] or ['- ✅ Keine akuten Sperren oder Prüffälle.'])
         improvements = self._positive_developments({**evaluated_items, **{t:it for t,it in self.scanner_evaluated_items.items() if t not in evaluated_items}})
-        positives = (['#### 5. 🚀 Positive Entwicklungen'] + improvements) if improvements else []
+        positives = ['#### 5. 🚀 Positive Entwicklungen'] + (improvements or ['- Keine belegbare Verbesserung gegenüber einem früheren Bewertungsstand.'])
         tax_ideas = self._tax_opportunities(holdings,depot_val)
         portfolio = ['#### 6. 🎯 Portfoliooptimierung',
-                     rebalance['line'].replace('keine sinnvoll', 'keine Gelegenheit – keine sinnvoll')]
+                     rebalance['line']]
         if str(self.get_state('input_boolean.stock_show_fifo') or '').lower() == 'on':
-            portfolio += [''] + (tax_ideas if tax_ideas else ['- 💶 Steueroptimierung: keine belastbare Gelegenheit.'])
+            portfolio += [''] + (tax_ideas if tax_ideas else ['- 💶 Steueroptimierung: keine wirtschaftlich begründete zusätzliche Maßnahme.'])
         self.last_gemini_portfolio_review=review
         self.last_briefing_compact_md='### Heute zu tun\n\n'+'\n'.join((d_actions+w_actions)[:3] or ['- ✅ Nichts zu tun.'])
         return self._normalize_briefing_markdown(self._de_display_text('\n\n'.join('\n'.join(c) for c in (
-            [f"### 🌅 {now.strftime('%d.%m.%Y · %H:%M Uhr')}"],dsec,wsec,capital,risksec,positives,portfolio,scanner,ai,terms))))
+            [f"### 🌅 {now.strftime('%d.%m.%Y · %H:%M Uhr')}"],capital,dsec,wsec,risksec,positives,portfolio,scanner,ai,terms))))
 
     def _lock_abo_sections_md(self, md_text) -> str:
         """0.6.4: Abo-Inhalte eines gespeicherten Briefings nur für die Anzeige
@@ -7645,7 +7699,8 @@ class StockMonitor(hass.Hass):
         if not text:
             return text
         for head in ("#### 5. Scanner-Fokus", "#### 6. KI-Zweitmeinung",
-                     "#### 7. Scanner-Fokus", "#### 8. KI-Zweitmeinung"):
+                     "#### 7. Scanner-Fokus", "#### 8. KI-Zweitmeinung",
+                     "#### 7. 🔭 Scanner-Fokus", "#### 8. 🤖 KI-Zweitmeinung"):
             text = re.sub(re.escape(head) + r"\n.*?(?=\n#### \d+\. |\Z)",
                           head + "\n" + self.ABO_LOCK_MD + "\n", text, flags=re.S)
         text = text.replace(" ↔️ KI/Regelwerk unterschiedlich – bitte prüfen.", "")
@@ -7660,6 +7715,7 @@ class StockMonitor(hass.Hass):
         # Ältere Dashboard-Versionen konnten Überschriften und Listen durch einen
         # HTML-<details>-Block in eine Zeile falten. Die Struktur hier wieder
         # explizit herstellen, ohne normale Gedankenstriche in Fließtext zu ändern.
+        text = re.sub(r"(?m)^1\.\s+(?=🎯 Portfoliooptimierung)", "#### 6. ", text)
         text = re.sub(r"[ \t]+(?=#{3,6}\s)", "\n\n", text)
         text = re.sub(r"[ \t]+(?=\d+\.\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️))", "\n", text)
         text = re.sub(r"[ \t]+(?=-\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️|🛑))", "\n", text)
@@ -7693,8 +7749,12 @@ class StockMonitor(hass.Hass):
         self._publish_task_status("briefing", "running", "Tagesbriefing wird erstellt …")
         def worker():
             try:
+                self._briefing_ai_error = ''
                 self._execute_morning_briefing()
-                self._publish_task_status("briefing", "done", "Tagesbriefing erfolgreich aktualisiert.")
+                if self._briefing_ai_error:
+                    self._publish_task_status("briefing", "error", f"Briefing ohne KI-Zweitmeinung: {self._briefing_ai_error}")
+                else:
+                    self._publish_task_status("briefing", "done", "Tagesbriefing erfolgreich aktualisiert.")
             except Exception as exc:
                 self.log(f"Briefing fehlgeschlagen: {exc}", level="ERROR")
                 self._publish_task_status("briefing", "error", f"Briefing fehlgeschlagen: {str(exc)[:115]}")
@@ -7709,6 +7769,7 @@ class StockMonitor(hass.Hass):
             self._run_market_check_blocking()
 
         if self.license_client.has_active_subscription() and self._has_ai_access_configured() and self.last_evaluated_items:
+            self._publish_task_status("briefing", "running", "Briefing: sammle Nachrichten und Katalysatoren …")
             self._refresh_daily_catalysts_and_news_for_portfolio(self.last_evaluated_items, force=False)
             for t_b, it_b in self.last_evaluated_items.items():
                 if it_b:
@@ -7734,13 +7795,19 @@ class StockMonitor(hass.Hass):
                 if x["ticker"] not in seen_t:
                     seen_t.add(x["ticker"]); scanner_opps.append(x)
             scanner_opps = scanner_opps[:3]
+        self._publish_task_status("briefing", "running", "Briefing: prüfe Depot, Optimierung und KI-Zweitmeinung …")
         full_briefing = self.build_morning_briefing(self.last_evaluated_items, scanner_opps)
         self.last_morning_briefing_md = full_briefing
         self._save_last_briefing(full_briefing)
-        self._atomic_write_json(self._snapshot_path_080(),
-                                {'date': datetime.now().strftime('%Y-%m-%d'),
-                                 'items': self._brief_snapshot({**self.last_evaluated_items,
-                                     **self.scanner_evaluated_items})})
+        # Keep a previous independent daily baseline even after multiple manual reruns.
+        old_baseline = self._load_typed_json(self._snapshot_path_080(), dict, {}) or {}
+        today = datetime.now().strftime('%Y-%m-%d')
+        if old_baseline.get('date') != today:
+            if old_baseline.get('items'):
+                old_baseline['previous'] = {'date': old_baseline.get('date'), 'items': old_baseline.get('items')}
+            old_baseline['date'] = today
+            old_baseline['items'] = self._brief_snapshot({**self.last_evaluated_items, **self.scanner_evaluated_items})
+            self._atomic_write_json(self._snapshot_path_080(), old_baseline)
 
         if self.entity_exists("input_boolean.stock_show_briefing"):
             self.call_service("input_boolean/turn_on", entity_id="input_boolean.stock_show_briefing")
@@ -8678,7 +8745,9 @@ class StockMonitor(hass.Hass):
                         if prepared:
                             self._prefill_add_stock_form(ticker, prepared.get("name", ticker), (prepared.get("vol_profile") or {}).get("role"))
                             self._request_gemini_async(ticker, prepared, force=force_gemini)
-                        self._refresh_analysis_only()
+                            self._refresh_analysis_only()
+                        else:
+                            self._publish_task_status("analysis", "error", f"Analyse {ticker}: Scanner-Historie nicht verfügbar.", ticker)
                     finally:
                         self.log(f"[PERF] Scanner-Detail {ticker}: {time.monotonic()-started:.2f}s", level="DEBUG")
                 threading.Thread(target=prepare_scanner, daemon=True).start()
@@ -8686,7 +8755,9 @@ class StockMonitor(hass.Hass):
             if item:
                 self._prefill_add_stock_form(ticker, item.get("name", ticker), (item.get("vol_profile") or {}).get("role"))
                 self._request_gemini_async(ticker, item, force=force_gemini)
-            self._queue_fast_analysis_refresh(ticker)
+                self._queue_fast_analysis_refresh(ticker)
+            else:
+                self._publish_task_status("analysis", "error", f"Analyse {ticker}: noch kein bewerteter Datenstand.", ticker)
             if item:
                 threading.Thread(target=lambda: self._get_feed_news_7d(ticker), daemon=True).start()
 
@@ -8700,16 +8771,15 @@ class StockMonitor(hass.Hass):
                 self._publish_task_status("analysis", "running", f"Analyse {ticker} läuft bereits …", ticker)
                 return
             self._analysis_running.add(ticker)
-        if (self._task_status.get('analysis') or {}).get('phase') not in ('error','done'):
-            self._show_analysis_loading(ticker)
+        # Die schnelle lokale Text-/Chart-Aktualisierung verändert den KI-Status
+        # NICHT. Nur der KI-Worker darf die Neubewertung abschließen; das gilt
+        # insbesondere nach Kontingent-, Lizenz- und HTTP-Fehlern.
         def work():
             started = time.monotonic()
             try:
                 if ticker == self.selected_info_ticker:
                     self._refresh_analysis_only()
-                # Die längere KI-Bewertung darf den laufenden Status nicht vorzeitig beenden.
-                if ticker not in self.gemini_inflight:
-                    self._publish_task_status("analysis", "done", f"Investmentanalyse {ticker} geladen.", ticker)
+                # Lokal rendern ist keine abgeschlossene KI-Bewertung.
             except Exception as exc:
                 self.log(f"Analyse {ticker} fehlgeschlagen: {exc}", level="WARNING")
                 self._publish_task_status("analysis", "error", f"Analyse {ticker} konnte nicht geladen werden: {str(exc)[:85]}", ticker)
@@ -12607,6 +12677,7 @@ class StockMonitor(hass.Hass):
                 "quotes_stale": bool(quotes_stale),
                 "depot_header": self._bounded_ha_text(self.last_depot_header, 2000),
                 "depot_header_mobile": self._bounded_ha_text(self.last_depot_header_mobile, 2000),
+                "depot_intraday": getattr(self, '_last_summary_attrs', {}).get('depot_intraday') or '', 
                 "realized_pnl_eur": self.trade_history.get("realized_pnl_eur", 0.0),
                 "fees_eur": self.trade_history.get("fees_eur", 0.0),
                 "taxes_eur": self.trade_history.get("taxes_eur", 0.0),
