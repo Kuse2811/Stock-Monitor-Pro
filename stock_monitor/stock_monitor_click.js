@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.8.2-refresh-jobs";
+  const STOCK_MONITOR_UI_VERSION = "0.8.3-local-feedback";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -16,10 +16,101 @@
   };
 
   function getHass() {
-    const ha = document.querySelector("home-assistant");
-    if (ha && ha.hass) return ha.hass;
-    const main = document.querySelector("home-assistant-main");
-    return main && main.hass ? main.hass : null;
+    for (const selector of ["home-assistant", "home-assistant-main", "ha-panel-lovelace", "hui-root"]) {
+      const node = document.querySelector(selector);
+      if (node && node.hass && typeof node.hass.callService === "function") return node.hass;
+    }
+    const root = document.querySelector("home-assistant");
+    const main = root?.shadowRoot?.querySelector("home-assistant-main");
+    if (main?.hass && typeof main.hass.callService === "function") return main.hass;
+    return null;
+  }
+
+  // Feedback stays beside the clicked control, never in a global status card.
+  const feedback = new Map();
+  const jobSensors = {
+    briefing: "sensor.stock_monitor_job_briefing",
+    scanner: "sensor.stock_monitor_job_scanner",
+    analysis: "sensor.stock_monitor_job_analysis",
+  };
+  function jobForKey(key) {
+    return key === "refresh-BRIEFING" ? "briefing" :
+      key === "refresh-SCANNER" ? "scanner" :
+      (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) ? "analysis" : "";
+  }
+  function findPressAnchor(ev) {
+    const path = ev && typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    return path.find(el => el?.tagName === "A" || el?.tagName === "BUTTON" ||
+      el?.tagName === "HA-ICON-BUTTON") || ev?.target || null;
+  }
+  function findRenderedAction(task) {
+    const hash = task === "briefing" ? "refresh-BRIEFING" :
+      task === "scanner" ? "refresh-SCANNER" : "refresh-GEMINI_REFRESH_";
+    const queue = [document], seen = new Set();
+    while (queue.length) {
+      const root = queue.shift();
+      if (!root || seen.has(root) || !root.querySelectorAll) continue;
+      seen.add(root);
+      for (const a of root.querySelectorAll("a[href]")) {
+        if (String(a.getAttribute("href") || "").includes(hash)) return a;
+      }
+      for (const child of root.querySelectorAll("*")) {
+        if (child.shadowRoot) queue.push(child.shadowRoot);
+      }
+    }
+    return null;
+  }
+  function beginFeedback(task, anchor) {
+    if (!task || !anchor || !anchor.parentNode) return;
+    const previous = feedback.get(task);
+    if (previous) { clearInterval(previous.timer); previous.node.remove(); }
+    const node = document.createElement("span");
+    node.className = "stock-monitor-inline-feedback";
+    node.setAttribute("role", "status");
+    node.setAttribute("aria-live", "polite");
+    Object.assign(node.style, {
+      display: "inline-block", margin: "4px 8px", padding: "3px 8px",
+      borderRadius: "7px", font: "12px/1.4 system-ui,sans-serif",
+      background: "#243443", color: "#e2e8f0", verticalAlign: "middle",
+    });
+    node.textContent = "⏳ Aktion wird gestartet …";
+    anchor.insertAdjacentElement("afterend", node);
+    const hass = getHass();
+    const initial = hass?.states?.[jobSensors[task]];
+    const previousId = initial?.attributes?.request_id;
+    const started = Date.now();
+    let sawFreshState = false;
+    const state = { node, timer: null };
+    const finish = (text, isError = false) => {
+      node.textContent = text;
+      node.style.color = isError ? "#fecaca" : "#bbf7d0";
+      node.style.background = isError ? "#4c1d1d" : "#163629";
+      clearInterval(state.timer);
+      setTimeout(() => { node.remove(); if (feedback.get(task) === state) feedback.delete(task); }, 4500);
+    };
+    state.finish = finish;
+    state.timer = setInterval(() => {
+      // HA often re-renders a markdown shadow-root while a job runs. Keep
+      // the same feedback next to the *new* action link if it was replaced.
+      if (!node.isConnected) {
+        const replacement = findRenderedAction(task);
+        if (replacement?.parentNode) replacement.insertAdjacentElement("afterend", node);
+        else if (Date.now() - started > 8000) {
+          clearInterval(state.timer); feedback.delete(task); return;
+        }
+      }
+      const current = getHass()?.states?.[jobSensors[task]];
+      const phase = current?.state;
+      if (current?.attributes?.request_id && current.attributes.request_id !== previousId) sawFreshState = true;
+      if (sawFreshState && phase === "running") {
+        node.textContent = `⏳ ${current.attributes.message || "Aktion läuft …"}`;
+      } else if (sawFreshState && (phase === "done" || phase === "error")) {
+        finish(`${phase === "done" ? "✅" : "⚠️"} ${current.attributes.message || (phase === "done" ? "Abgeschlossen" : "Fehlgeschlagen")}`, phase === "error");
+      } else if (Date.now() - started > 120000) {
+        finish("⚠️ Keine Abschlussmeldung erhalten; Home-Assistant-Protokoll prüfen.", true);
+      }
+    }, 350);
+    feedback.set(task, state);
   }
 
   function isSupportedKey(key) {
@@ -605,7 +696,7 @@
     retry(0);
   }
 
-  function dispatchAction(rawKey, attempt = 0) {
+  function dispatchAction(rawKey, attempt = 0, anchor = null) {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return false;
     const key = String(rawKey || "").replace(/^#/, "").trim();
     if (!isSupportedKey(key)) return false;
@@ -619,13 +710,17 @@
     const hass = getHass();
     if (!hass || typeof hass.callService !== "function") {
       if (attempt < 15) {
-        setTimeout(() => dispatchAction(key, attempt + 1), 100);
+        setTimeout(() => dispatchAction(key, attempt + 1, anchor), 100);
+      } else if (jobForKey(key) && feedback.has(jobForKey(key))) {
+        feedback.get(jobForKey(key)).finish("⚠️ Home Assistant nicht erreichbar.", true);
       }
       return false;
     }
 
     lastHandledKey = key;
     lastHandledAt = now;
+    const task = jobForKey(key);
+    if (task && anchor) beginFeedback(task, anchor);
 
     if (toggleMap[key]) {
       const cfg = toggleMap[key];
@@ -670,10 +765,12 @@
       clearHashIfMatches(key);
       // Use existing native HA input buttons. Their timestamps are observed
       // by the runtime even when custom event/script forwarding is unavailable.
-      hass.callService("input_button", "press", {
-        entity_id: key === "refresh-BRIEFING"
-          ? "input_button.stock_send_briefing_now"
-          : "input_button.stock_opportunity_scan",
+      // Use native HA scripts with explicit stock_monitor_* event forwarding.
+      // The old input_button timestamp bridge can silently miss a second press.
+      const name = key === "refresh-BRIEFING" ? "stock_send_briefing_now" : "stock_opportunity_scan";
+      Promise.resolve().then(() => hass.callService("script", name)).catch(err => {
+        const f = feedback.get(task);
+        if (f) f.finish(`⚠️ Aktion nicht gestartet: ${String(err?.message || err).slice(0, 120)}`, true);
       });
       return true;
     }
@@ -682,9 +779,12 @@
     if (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) {
       const ticker = key.replace(/^(refresh-|info-)/, "");
       clearHashIfMatches(key);
-      hass.callService("input_text", "set_value", {
+      Promise.resolve().then(() => hass.callService("input_text", "set_value", {
         entity_id: "input_text.stock_ui_action",
         value: `info-${ticker}|${Date.now()}`,
+      })).catch(err => {
+        const f = feedback.get(task);
+        if (f) f.finish(`⚠️ KI-Neubewertung nicht gestartet: ${String(err?.message || err).slice(0, 110)}`, true);
       });
       return true;
     }
@@ -737,6 +837,21 @@
 
   function onInteract(ev) {
     if (window.__stockClickHandlerVersion !== STOCK_MONITOR_UI_VERSION) return;
+    // Standard-HA input_button in Cockpit/Schnellsteuerung: native press
+    // goes through HA unchanged. Only attach local feedback beside the row.
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    for (const el of path) {
+      const entity = el?.getAttribute?.("data-entity-id") || el?.config?.entity ||
+        el?.entity?.entity_id || el?.hass?.entity_id || "";
+      const task = entity === "input_button.stock_send_briefing_now" ? "briefing" :
+        entity === "input_button.stock_opportunity_scan" ? "scanner" : "";
+      if (task) {
+        const clickable = path.find(x => x?.tagName === "HA-ICON-BUTTON" ||
+          x?.tagName === "MWC-BUTTON" || x?.tagName === "BUTTON");
+        if (clickable) beginFeedback(task, clickable);
+        break;
+      }
+    }
     const chartUrl = extractChartUrlFromPath(ev);
     if (chartUrl) {
       if (typeof ev.preventDefault === "function") ev.preventDefault();
@@ -762,7 +877,7 @@
     if (key.startsWith("refresh-GEMINI_REFRESH_") || key.startsWith("info-GEMINI_REFRESH_")) {
       ev.stopPropagation?.();
     }
-    dispatchAction(key);
+    dispatchAction(key, 0, findPressAnchor(ev));
   }
 
   document.addEventListener("click", onInteract, true);

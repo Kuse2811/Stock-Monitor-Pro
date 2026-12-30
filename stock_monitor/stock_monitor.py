@@ -1,4 +1,4 @@
-# StockMonitor v0.8.2
+# StockMonitor v0.8.3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.2"
+    BUILD_VERSION = "0.8.3"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -2396,22 +2396,26 @@ class StockMonitor(hass.Hass):
             self.log(f"Gemini-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
 
     def _publish_task_status(self, task: str, phase: str, message: str, ticker: str = ""):
-        """Status is visible while jobs run, then disappears after a short result notice."""
+        """Report one job lifecycle; only 'running' is an active UI job.
+
+        Final messages remain in per-task sensors briefly so the *initiating*
+        browser can render a local success/error acknowledgment. They must not
+        turn on the old global 'Arbeitsstatus' card.
+        """
         if not hasattr(self, "_task_status"):
             self._task_status = {}
         record = {"phase": phase, "message": str(message)[:220],
-                  "ticker": ticker, "updated": datetime.now().strftime("%H:%M:%S")}
+                  "ticker": ticker, "updated": datetime.now().strftime("%H:%M:%S"),
+                  "request_id": time.time_ns()}
         self._task_status[task] = record
         if phase in ("done", "error"):
-            # Both successes and failures must expire. The previous error state
-            # otherwise left an empty-looking job card permanently visible.
             def clear_if_current():
-                if (getattr(self, '_task_status', {}).get(task) or {}) is record:
+                if (getattr(self, "_task_status", {}).get(task) or {}) is record:
                     self._task_status.pop(task, None)
                     self.set_state(f"sensor.stock_monitor_job_{task}", state="idle",
-                                   attributes={"phase": "idle", "message": "", "updated": record['updated']})
+                                   attributes={"phase": "idle", "message": "", "updated": record["updated"]})
                     self._publish_jobs_visible()
-            timer = threading.Timer(90 if phase == "error" else 45, clear_if_current)
+            timer = threading.Timer(20 if phase == "error" else 10, clear_if_current)
             timer.daemon = True
             timer.start()
         if phase == "error":
@@ -2426,9 +2430,9 @@ class StockMonitor(hass.Hass):
             self.log(f"Status {task} konnte nicht publiziert werden: {exc}", level="DEBUG")
 
     def _publish_jobs_visible(self):
-        """One aggregate flag prevents stale individual HA sensor states from showing empty cards."""
+        """Compatibility sensor: active work only, never a completed notice."""
         jobs = getattr(self, "_task_status", {}) or {}
-        visible = any((r or {}).get("phase") in ("running", "done", "error") for r in jobs.values())
+        visible = any((r or {}).get("phase") == "running" for r in jobs.values())
         self.set_state("sensor.stock_monitor_jobs_visible", state="on" if visible else "off",
                        attributes={"friendly_name": "StockMonitor Arbeitsstatus sichtbar"})
 
@@ -6774,6 +6778,56 @@ class StockMonitor(hass.Hass):
         except Exception:
             return None
 
+    def _ground_portfolio_review_claims(self, ticker: str, item: dict, kind: str) -> str:
+        """Render evidence, not speculative AI financial claims.
+
+        Score and reward/risk estimate never imply a forecast return.
+        Balance sheet figures are intentionally not converted or netted when
+        currency/unit/reporting period is missing from the provided snapshot.
+        """
+        item = item or {}
+        deep = item.get("deep_fin") or {}
+        fund = item.get("fundamentals") or {}
+        score = self._finite_number((item.get("pillars") or {}).get("total"))
+        crv = self._finite_number(item.get("rr_ratio"))
+        parts = []
+        if kind == "risk":
+            value = self._finite_number(item.get("pos_value"))
+            weight = self._finite_number(item.get("weight_pct"))
+            if value is not None and weight is not None:
+                parts.append(f"Depotwert {self._fmt_eur(value, decimals=0)} ({self._fmt_pct(weight, signed=False)} Gewicht).")
+            dilution = self._finite_number(deep.get("dilution_yoy_pct"))
+            if dilution is not None:
+                parts.append(f"Aktienzahlveränderung laut Fundamentaldaten (1 Jahr): {self._fmt_pct(dilution)}; Umfang und Finanzierung separat bewerten.")
+            fcf = self._finite_number(deep.get("fcf") if deep.get("fcf") is not None else fund.get("free_cashflow"))
+            if fcf is not None:
+                parts.append("Free Cashflow laut Datenstand negativ." if fcf < 0 else "Free Cashflow laut Datenstand nicht negativ.")
+            # No 'net debt > €10bn' from independently denominated cash/debt fields.
+            if self._finite_number(fund.get("total_debt")) is not None:
+                parts.append("Schuldenkennzahl vorhanden; eine Nettoverschuldung in Euro ist ohne einheitliche Währung/Periode nicht verifiziert.")
+            if not parts:
+                parts.append("Der vorliegende Datensatz belegt kein quantifiziertes Verlustrisiko; die KI-Auswahl ist eine Hypothese.")
+        else:
+            if score is not None:
+                parts.append(f"Scanner-Score {self._fmt_de_number(score, decimals=0)}/100 (regelbasierte Qualität, keine Renditeprognose).")
+            if crv is not None and crv > 0 and not (item.get("zones") or {}).get("crv_na"):
+                parts.append(f"CRV {self._fmt_de_number(crv, decimals=2)}:1 (Szenario aus Ziel und Stopp, kein gesichertes Kurspotenzial).")
+            parts.append("Für den Horizont von 6–12 Monaten fehlt ohne verifizierte Bewertung und Treiber eine belastbare Renditeprognose.")
+        # News must pass through a dated source record, never model imagination.
+        try:
+            news = [n for n in self._get_feed_news_7d(ticker)[:2]
+                    if n.get("date") and n.get("source") and n.get("headline")]
+            if news:
+                n = news[0]
+                # Restrict potentially long/untrusted headline text.
+                headline = str(n["headline"]).replace("\n", " ").strip()[:115]
+                parts.append(f"Gemeldete Nachricht ({n['date']}, {n['source']}): {headline}; Auswirkung noch nicht bestätigt.")
+            else:
+                parts.append("Keine datiert und mit Quelle belegten aktuellen Nachrichten im Datenstand.")
+        except Exception:
+            parts.append("Aktuelle Nachrichtenlage nicht verifiziert.")
+        return " ".join(parts)
+
     def _generate_gemini_portfolio_review(
         self,
         evaluated_items: dict,
@@ -7012,7 +7066,10 @@ class StockMonitor(hass.Hass):
                     # Gesamtdepot:" or "Jabil Kurspotenzial 6–12 Monate:".
                     # The ticker/name already appears in the next heading.
                     txt = re.sub(r"(?i)^.{1,75}?\s+(?:Verlustrisiko im Gesamtdepot|Kurspotenzial\s+(?:in\s+)?6[–-]12\s+Monate)\s*:\s*", "", txt).strip() or txt
-                    body = txt  # The block title already names the issue; don't repeat the model's mini-heading.
+                    # AI chooses the candidate but its prose is not a source of
+                    # financial facts. Derive the visible claims from our actual
+                    # quotes, accounting fields, and dated headline records only.
+                    body = self._ground_portfolio_review_claims(tk, it_ref, kind)
                     holding_tk = tk in depot_tickers
                     rule_tk = self._compact_signal_label(it, holding_tk)
                     if kind == "risk":
@@ -7057,11 +7114,12 @@ class StockMonitor(hass.Hass):
                             action = "Beobachten: Qualitäts- und Kaufsignal vorhanden, aber kein ausführbarer Kaufplan bestätigt."
                         else:
                             action = "Aktuell kein Kauf: Kauf-, Score-, CRV- oder Risikohürde nicht bestätigt; abwarten."
-                        body = f"**Potenzial (6–12 Monate):** {body}  \n**Kaufbarkeit:** {'Kaufsignal und Qualitätshürden erfüllt; Budget- und Positionslimits bleiben gültig' if eligible else 'Beobachten – derzeit kein freigegebener Kauf'}"
+                        body = f"**Potenzial:** {body}  \n**Kaufbarkeit:** {'Kaufsignal und Qualitätshürden erfüllt; Budget- und Positionslimits bleiben gültig' if eligible else 'Beobachten – derzeit kein freigegebener Kauf'}"
                     return (f"**{self._short_company_name(it.get('name', tk))} ({tk})** · Regelwerk {rule_tk}  \n"
                             f"{body}  \n→ **Handlung:** {action}")
+                # Unknown candidates must not leak unsupported AI text.
                 if len(txt) >= 8:
-                    return (f"**{title}**  \n" if title else "") + f"{txt}  \n→ **Handlung:** {action}"
+                    return fallback_txt
                 return f"{fallback_txt}"
 
             stable = self._load_typed_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'), dict, {})
@@ -7101,8 +7159,8 @@ class StockMonitor(hass.Hass):
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
             blocks = [
-                f"**⚠️ Größtes aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
-                f"**🚀 Größtes realistisches Kurspotenzial**\n\n{chance_line.strip()}",
+                f"**⚠️ KI-Kandidat: aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
+                f"**🚀 KI-Kandidat: Chance (6–12 Monate)**\n\n{chance_line.strip()}",
             ]
             return "\n\n".join(blocks)
         except Exception as e:
@@ -7738,7 +7796,7 @@ class StockMonitor(hass.Hass):
                  f"- Depot {self._fmt_eur(depot_val)} · G&V {self._fmt_signed_eur(depot_val-cost)}",
                  f"- Investierbar {self._fmt_eur(investable)} · Max. Kauftranche {self._fmt_eur(tranche) if tranche > 0 else 'nicht gesetzt (Investierbar gilt)'} · Anlagestil {self.get_investment_style()}",
                  '- Klumpen- und Sektor-Check: '+ ('; '.join(clusters) if clusters else 'Keine Warnschwelle überschritten.'),
-                 '- **Depot-Tagesveränderung:** '+self._portfolio_day_change(evaluated_items,last_completed=True).split(' · ', 1)[0]]
+                 '- Depot-Tagesveränderung: '+self._portfolio_day_change(evaluated_items,last_completed=True).split(' · ', 1)[0]]
         scanner=['#### 7. 🔭 Scanner-Fokus']
         for o in (scanner_opps or [])[:3]:
             t=o.get('ticker'); link=f" [➕](#add-{t})" if t not in self.watchlist else ''

@@ -44,25 +44,6 @@ views:
       card:
         type: markdown
         content: '{{ state_attr(''sensor.stock_monitor_fifo_compact'', ''markdown'') or ''*Noch keine Steuerdaten.*'' }}'
-    - type: conditional
-      conditions:
-      - condition: state
-        entity: sensor.stock_monitor_jobs_visible
-        state: 'on'
-      card:
-        type: markdown
-        title: ⏳ Arbeitsstatus
-        content: >-
-          {% for job, label in [('analysis','KI-Investmentanalyse'),('scanner','Chancen-Scanner'),('briefing','Tagesbriefing')] %}
-          {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
-          {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
-
-          {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen.' }}
-
-          {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
-
-          {% endif %}
-          {% endfor %}
     - type: entities
       title: Schnellsteuerung
       show_header_toggle: false
@@ -473,25 +454,6 @@ views:
 
 
           <small>Tippen öffnet die Vollansicht</small>{% endif %}'
-      - type: conditional
-        conditions:
-        - condition: state
-          entity: sensor.stock_monitor_jobs_visible
-          state: 'on'
-        card:
-          type: markdown
-          title: ⏳ Arbeitsstatus
-          content: >-
-            {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
-            {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
-            {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
-
-            {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen' }}
-
-            {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
-
-            {% endif %}
-            {% endfor %}
       - type: entities
         title: Chart-Einstellungen
         show_header_toggle: false
