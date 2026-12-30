@@ -1,4 +1,4 @@
-# StockMonitor v0.8.3
+# StockMonitor v0.8.4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.3"
+    BUILD_VERSION = "0.8.4"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -2404,9 +2404,13 @@ class StockMonitor(hass.Hass):
         """
         if not hasattr(self, "_task_status"):
             self._task_status = {}
+        # Progress and completion must share one ID for the same operation.
+        # A new operation starts after a terminal state and gets a fresh ID.
+        previous = self._task_status.get(task) or {}
+        request_id = previous.get("request_id") if previous.get("phase") == "running" else None
         record = {"phase": phase, "message": str(message)[:220],
                   "ticker": ticker, "updated": datetime.now().strftime("%H:%M:%S"),
-                  "request_id": time.time_ns()}
+                  "request_id": request_id or time.time_ns()}
         self._task_status[task] = record
         if phase in ("done", "error"):
             def clear_if_current():
@@ -6778,6 +6782,27 @@ class StockMonitor(hass.Hass):
         except Exception:
             return None
 
+    @staticmethod
+    def _news_relates_to_ticker(ticker: str, name: str, headline: str) -> bool:
+        """Prevent broad company-news search results from becoming ticker evidence.
+
+        A news item must explicitly name the company. If no company name is
+        available, require a stock-symbol marker, not a sector-level headline.
+        """
+        ticker = str(ticker or "").strip().upper()
+        name = str(name or "").strip()
+        headline = str(headline or "").strip()
+        if not headline:
+            return False
+        clean = re.sub(r"(?i)\s+(?:inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|plc|holdings?|group|adr)\.?$", "", name).strip()
+        if len(clean) >= 4 and re.search(r"(?<!\w)" + re.escape(clean) + r"(?!\w)", headline, re.I):
+            return True
+        # A precise symbol followed by 'Aktie'/'stock' also identifies the
+        # same issuer when the provider supplies a long legal company name.
+        return bool(ticker and re.search(r"(?:\$" + re.escape(ticker) +
+                    r"\b|\(" + re.escape(ticker) + r"\)|\b" +
+                    re.escape(ticker) + r"\s+(?:Aktie|stock|shares)\b)", headline, re.I))
+
     def _ground_portfolio_review_claims(self, ticker: str, item: dict, kind: str) -> str:
         """Render evidence, not speculative AI financial claims.
 
@@ -6798,32 +6823,49 @@ class StockMonitor(hass.Hass):
                 parts.append(f"Depotwert {self._fmt_eur(value, decimals=0)} ({self._fmt_pct(weight, signed=False)} Gewicht).")
             dilution = self._finite_number(deep.get("dilution_yoy_pct"))
             if dilution is not None:
-                parts.append(f"Aktienzahlveränderung laut Fundamentaldaten (1 Jahr): {self._fmt_pct(dilution)}; Umfang und Finanzierung separat bewerten.")
+                parts.append(f"Aktienzahlveränderung laut Fundamentaldaten (1 Jahr): {self._fmt_pct(dilution)}; mögliche Verwässerung und Finanzierung gesondert bewerten, die Ursache ist nicht nachgewiesen.")
             fcf = self._finite_number(deep.get("fcf") if deep.get("fcf") is not None else fund.get("free_cashflow"))
             if fcf is not None:
-                parts.append("Free Cashflow laut Datenstand negativ." if fcf < 0 else "Free Cashflow laut Datenstand nicht negativ.")
+                parts.append("Free Cashflow laut Datenstand negativ (Finanzierungsrisiko, Periode/Währung nicht abgeglichen)." if fcf < 0 else "Free Cashflow laut Datenstand nicht negativ.")
             # No 'net debt > €10bn' from independently denominated cash/debt fields.
             if self._finite_number(fund.get("total_debt")) is not None:
                 parts.append("Schuldenkennzahl vorhanden; eine Nettoverschuldung in Euro ist ohne einheitliche Währung/Periode nicht verifiziert.")
             if not parts:
                 parts.append("Der vorliegende Datensatz belegt kein quantifiziertes Verlustrisiko; die KI-Auswahl ist eine Hypothese.")
+            else:
+                parts.append("Auswahl ist eine Risikohypothese, kein verifizierter Vergleich der Verlustszenarien sämtlicher Depotwerte.")
         else:
             if score is not None:
                 parts.append(f"Scanner-Score {self._fmt_de_number(score, decimals=0)}/100 (regelbasierte Qualität, keine Renditeprognose).")
             if crv is not None and crv > 0 and not (item.get("zones") or {}).get("crv_na"):
                 parts.append(f"CRV {self._fmt_de_number(crv, decimals=2)}:1 (Szenario aus Ziel und Stopp, kein gesichertes Kurspotenzial).")
-            parts.append("Für den Horizont von 6–12 Monaten fehlt ohne verifizierte Bewertung und Treiber eine belastbare Renditeprognose.")
+            fair = item.get("fair_value")
+            if self._has_intrinsic_fair_value(fair):
+                dcf = self._finite_number(fair.get('dcf_fair_value_eur'))
+                if dcf is not None:
+                    parts.append(f"Modell-DCF {self._fmt_eur(dcf)} (interne Schätzung, kein Kursziel oder belegter Wachstumstreiber).")
+            revenue_growth = self._finite_number(fund.get('revenue_growth'))
+            if revenue_growth is not None:
+                parts.append(f"Gemeldetes Umsatzwachstum (letztes Quartal ggü. Vorjahresquartal) {self._fmt_pct(revenue_growth * 100)}; Momentaufnahme, nicht automatisch auf 6–12 Monate übertragbar.")
+            margin = self._finite_number(fund.get('operating_margins'))
+            if margin is not None:
+                parts.append(f"Operative Marge laut Fundamentals {self._fmt_pct(margin * 100, signed=False)} (Berichtsperiode zu prüfen).")
+            forward_pe = self._finite_number(fund.get('forward_pe'))
+            if forward_pe is not None and forward_pe > 0:
+                parts.append(f"Forward-KGV laut Datenanbieter {self._fmt_de_number(forward_pe, decimals=1)} (Schätzung, keine bestätigte Unterbewertung).")
+            parts.append("Score und CRV belegen weder einen titelspezifischen 6–12-Monats-Treiber noch die höchste erwartete Rendite; ohne belastbare Bewertung und Geschäftsentwicklung keine Renditeprognose.")
         # News must pass through a dated source record, never model imagination.
         try:
-            news = [n for n in self._get_feed_news_7d(ticker)[:2]
-                    if n.get("date") and n.get("source") and n.get("headline")]
+            news = [n for n in self._get_feed_news_7d(ticker)
+                    if n.get("date") and n.get("source") and n.get("headline")
+                    and self._news_relates_to_ticker(ticker, item.get("name") or "", n["headline"])]
             if news:
                 n = news[0]
                 # Restrict potentially long/untrusted headline text.
                 headline = str(n["headline"]).replace("\n", " ").strip()[:115]
-                parts.append(f"Gemeldete Nachricht ({n['date']}, {n['source']}): {headline}; Auswirkung noch nicht bestätigt.")
+                parts.append(f"Titelbezogene Meldung ({n['date']}, {n['source']}): {headline}; wirtschaftliche Auswirkung nicht verifiziert.")
             else:
-                parts.append("Keine datiert und mit Quelle belegten aktuellen Nachrichten im Datenstand.")
+                parts.append("Keine eindeutig titelbezogene, datierte aktuelle Nachricht im Datenstand; Fremdfirmen- und Sektor-News sind keine Belege.")
         except Exception:
             parts.append("Aktuelle Nachrichtenlage nicht verifiziert.")
         return " ".join(parts)
@@ -6911,12 +6953,13 @@ class StockMonitor(hass.Hass):
                 events = self._get_active_catalysts_for_ticker(t, it.get("days_to_earnings"))[:2]
                 if events:
                     evidence += "; Ereignisse: " + "; ".join(f"{x.get('date','')}: {str(x.get('title') or '')[:70]}" for x in events)
-                fresh_news = self._get_feed_news_7d(t)[:2]
+                fresh_news = [n for n in self._get_feed_news_7d(t)
+                              if self._news_relates_to_ticker(t, it.get('name') or '', n.get('headline') or '')][:2]
                 if fresh_news:
                     evidence += "; News: " + "; ".join(f"{n.get('date','')}/{n.get('source','Quelle fehlt')}: {str(n.get('headline') or '')[:80]}" for n in fresh_news)
                 else:
                     evidence += "; News: keine belegten aktuellen Meldungen"
-            risk_evidence.append(evidence[:650])
+                risk_evidence.append(evidence[:650])
             max_w_set = float(getattr(self, "max_position_weight", 25.0) or 25.0)
             if pv_t > 0 and total_depot_value > 0 and it["price"] > 0 and not it.get("is_etf"):
                 limit_eur = total_depot_value * max_w_set / 100.0
@@ -6937,7 +6980,7 @@ class StockMonitor(hass.Hass):
         for t in depot_tickers:
             try:
                 for n in self._get_feed_news_7d(t)[:2]:
-                    if n.get('headline'):
+                    if n.get('headline') and self._news_relates_to_ticker(t, (evaluated_items.get(t) or {}).get('name') or '', n['headline']):
                         news_ctx.append(f"- [DEPOT {t}] {n.get('date','')} · {n['headline']} · {n.get('source','Quelle unbekannt')}")
             except Exception:
                 continue
@@ -6973,7 +7016,7 @@ class StockMonitor(hass.Hass):
             "Handlungen nennen nur, was der Anleger konkret tun soll (Limit, Stopp, Stückzahl, Bedingung) – niemals Aufforderungen zum Recherchieren, Googeln oder News-/Analysten-Prüfen.\n"
             "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
             f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen und sprich nur dann von Klumpenrisiko, wenn eine Position oder ein Sektor das Limit überschreitet. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
-            "6. News-Check: Nutze ausschließlich die bereitgestellten NEWS (mit Datum/Quelle). Ohne frische belegte News keine Bestätigung eines aktuellen Kaufsignals aus der Nachrichtenlage behaupten. Fehlen News, weise ausdrücklich auf diese Datenlücke hin.\n"
+            "6. News-Check: Nutze ausschließlich bereitgestellte datierte NEWS, die ausdrücklich die gewählte Gesellschaft betreffen; Suchtreffer über andere Unternehmen sind kein Beleg für diesen Titel. Ohne passende News kein Kaufsignal aus Nachrichten ableiten.\n"
             "7. Risikowahl und Chancenwahl auf den aktuellen Datenstand stützen. Format pro Punkt: fette Titelzeile, eine Textzeile, danach → Handlung. Keine künstlichen 'Unverändert seit'-Datumsangaben. "
             "Die Handlung muss konkret sein (was, wie viel, bei welchem Kurs oder welcher Bedingung); allgemeine Formeln wie 'Kursmarken und Risiko prüfen' sind verboten. "
             "Der Titel nennt genau den Titel, um den es im Text geht; betrifft der Punkt mehrere Titel, nenne das Thema (z. B. 'Klumpenrisiko Defense').\n\n"
@@ -7159,8 +7202,8 @@ class StockMonitor(hass.Hass):
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
             blocks = [
-                f"**⚠️ KI-Kandidat: aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
-                f"**🚀 KI-Kandidat: Chance (6–12 Monate)**\n\n{chance_line.strip()}",
+                f"**⚠️ Größtes aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
+                f"**🚀 Größtes Kurspotenzial**\n\n{chance_line.strip()}",
             ]
             return "\n\n".join(blocks)
         except Exception as e:
@@ -7205,7 +7248,7 @@ class StockMonitor(hass.Hass):
             name = f"**{it.get('name', t)} ({t})**"
             rule_lbl = self._compact_signal_label(it, holding)
             raw_v = self._verdict_for_holding(raw_v, holding)
-            ki_lbl = self._localize_ai_verdict(raw_v)
+            ki_lbl = self._format_ai_verdict(raw_v, holding=holding)
             fresh = bool(ts) and (time.time() - float(ts)) <= 3 * 86400
             ki_buy, ki_sell = raw_v in ("BUY", "ADD"), raw_v in ("SELL", "REDUCE")
 

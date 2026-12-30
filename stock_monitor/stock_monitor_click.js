@@ -1,5 +1,5 @@
 (() => {
-  const STOCK_MONITOR_UI_VERSION = "0.8.3-local-feedback";
+  const STOCK_MONITOR_UI_VERSION = "0.8.4-local-feedback";
   if (window.__stockClickHandlerVersion === STOCK_MONITOR_UI_VERSION) return;
   window.__stockClickHandlerVersion = STOCK_MONITOR_UI_VERSION;
 
@@ -95,19 +95,22 @@
       if (!node.isConnected) {
         const replacement = findRenderedAction(task);
         if (replacement?.parentNode) replacement.insertAdjacentElement("afterend", node);
-        else if (Date.now() - started > 8000) {
-          clearInterval(state.timer); feedback.delete(task); return;
-        }
+        // Do not discard a running status while HA re-renders the card. On
+        // the next tick the new link may be present again.
       }
       const current = getHass()?.states?.[jobSensors[task]];
       const phase = current?.state;
       if (current?.attributes?.request_id && current.attributes.request_id !== previousId) sawFreshState = true;
-      if (sawFreshState && phase === "running") {
+      // A repeated press can attach to an already active scanner request.
+      // Its ID intentionally stays stable across the entire scan.
+      if (phase === "running" && (sawFreshState || initial?.state === "running")) {
         node.textContent = `⏳ ${current.attributes.message || "Aktion läuft …"}`;
-      } else if (sawFreshState && (phase === "done" || phase === "error")) {
+      } else if ((sawFreshState || initial?.state === "running") && (phase === "done" || phase === "error")) {
         finish(`${phase === "done" ? "✅" : "⚠️"} ${current.attributes.message || (phase === "done" ? "Abgeschlossen" : "Fehlgeschlagen")}`, phase === "error");
       } else if (Date.now() - started > 120000) {
-        finish("⚠️ Keine Abschlussmeldung erhalten; Home-Assistant-Protokoll prüfen.", true);
+        // The scanner routinely needs > 7 minutes. Only a backend terminal
+        // job status (done/error, including watchdog failure) may finish UI.
+        node.textContent = "⏳ Warte auf Home-Assistant-Status …";
       }
     }, 350);
     feedback.set(task, state);
