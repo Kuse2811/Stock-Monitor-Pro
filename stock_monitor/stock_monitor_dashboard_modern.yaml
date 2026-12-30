@@ -17,7 +17,7 @@ views:
         \ {{ state_attr(s, 'quotes_updated') or '–' }}{% else %}**Stand der Kurse:** {{ state_attr(s, 'quotes_updated') or\
         \ '–' }}{% endif %}  \n**Marktampel:** {{ '⚠️ Vorsicht – S&P 500 unter SMA200' if state_attr(s, 'market_cautious')\
         \ else '✅ Normal' }}  \n**KI-Kontingent:** {{ state_attr(s, 'ai_used_today') | int(0) }} / {{ state_attr(s, 'ai_daily_limit')\
-        \ | int(0) }} Einheiten  \n[Zum vollständigen Tagesbriefing →](./analyse)\n\n**Risiko-Ampel:**  \n{{ state_attr('sensor.stock_monitor_risk',\
+        \ | int(0) }} Einheiten  \n**Laufende Depot-Tagesveränderung:** {{ state_attr(s, 'depot_intraday') or 'noch nicht verfügbar' }}  \n[Zum vollständigen Tagesbriefing →](./analyse)\n\n**Risiko-Ampel:**  \n{{ state_attr('sensor.stock_monitor_risk',\
         \ 'risk_cockpit_md') or 'Wird berechnet' }}  \n[Direkt\
         \ zur Risikokarte →](./portfolio#risiko)"
     - type: entities
@@ -44,6 +44,20 @@ views:
       card:
         type: markdown
         content: '{{ state_attr(''sensor.stock_monitor_fifo_compact'', ''markdown'') or ''*Noch keine Steuerdaten.*'' }}'
+    - type: markdown
+      title: ⏳ Verarbeitung
+      content: >-
+        {% for job, label in [('analysis','KI-Investmentanalyse'),('scanner','Chancen-Scanner'),('briefing','Tagesbriefing')] %}
+        {% set s = 'sensor.stock_monitor_job_' ~ job %}
+        {% set phase = states(s) %}
+        {% if phase == 'running' %}<span style="display:inline-block;animation:pulse 1.2s ease-in-out infinite">⏳</span> **{{ label }}:** {{ state_attr(s,'message') or 'läuft …' }}
+
+        {% elif phase == 'error' %}⚠️ **{{ label }}:** {{ state_attr(s,'message') or 'Fehler' }}
+
+        {% elif phase == 'done' %}✅ **{{ label }}:** abgeschlossen.
+
+        {% endif %}
+        {% endfor %}
     - type: entities
       title: Schnellsteuerung
       show_header_toggle: false
@@ -437,6 +451,19 @@ views:
         \ „Tagesbriefing erstellen“ im Cockpit kann es jetzt erzeugt werden.*' }}"
   - type: grid
     cards:
+    - type: markdown
+      title: ⏳ Arbeitsstatus
+      content: >-
+        {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
+        {% set s = 'sensor.stock_monitor_job_' ~ job %}
+        {% if is_state(s,'running') %}⏳ **{{ label }}:** {{ state_attr(s,'message') or 'läuft …' }}
+
+        {% elif is_state(s,'error') %}⚠️ **{{ label }}:** {{ state_attr(s,'message') or 'fehlgeschlagen' }}
+
+        {% elif is_state(s,'done') %}✅ **{{ label }}:** abgeschlossen.
+
+        {% endif %}
+        {% endfor %}
     - type: heading
       heading: Investmentanalyse
       icon: mdi:chart-line
@@ -697,7 +724,7 @@ views:
 
           <details><summary><strong>🧭 Core &amp; Swing</strong></summary><p><strong>Core</strong> sind langfristige Qualitätswerte mit stabilem Geschäft und ruhigerem Kursverlauf. <strong>Swing</strong> sind dynamische, schwankungsstärkere Titel für mittelfristige Trendbewegungen; Krypto ist immer Swing. Die Einordnung erfolgt automatisch nach Qualität, Bilanz, Wachstum, Schwankung und Handelsaktivität – nicht nach der aktuellen Kursphase. Eine Rolle wechselt erst bei deutlichem Unterschied. Über das Feld <strong>Strategie</strong> im Formular lässt sich die Rolle fest auf Core oder Swing setzen.</p></details>
 
-          <details><summary><strong>📋 Signale</strong></summary><p><strong>Depot:</strong> 🟢 Nachkaufen = Kaufbedingungen erfüllt · ✅ Halten = Position fortführen · 🔍 Prüfen = These oder Risiko neu bewerten · 🟠 Teilverkauf = Position verkleinern · 🔴 Verkaufen = Verkaufssignal, auch wenn der Kurs inzwischen wieder über dem Stopp liegt · 🧹 Kleinstposition = wirtschaftlich zu kleine Position. <strong>Watchlist:</strong> 🟢 Kaufen = Order zum angegebenen Limit setzen · 🎯 Kaufbereit = Kaufplan steht, eine Bedingung fehlt noch (z. B. Kurs nicht in der Kaufzone oder CRV n/a) · 👀 Beobachten = kein Einstieg · ⛔ Gesperrt = eine Regel verhindert den Kauf. <strong>Marktampel Vorsicht:</strong> S&amp;P 500 unter seinem 200-Tage-Durchschnitt; neue Käufe werden verkleinert. Kurz vor Quartalszahlen gibt es keinen Neukauf. Swing-Positionen ohne Fortschritt werden nach 30 Handelstagen zur Prüfung markiert.</p></details>
+          <details><summary><strong>📋 Signale</strong></summary><p><strong>Depot:</strong> 🟢 Nachkaufen = Kaufbedingungen erfüllt · ✅ Halten = Position fortführen · 🔍 Prüfen = These oder Risiko neu bewerten · 🟠 Teilverkauf = Position verkleinern · 🔴 Verkaufen = Verkaufssignal, auch wenn der Kurs inzwischen wieder über dem Stopp liegt · 🧹 Kleinstposition = wirtschaftlich zu kleine Position. <strong>Watchlist:</strong> 🟢 Kaufen = Order zum angegebenen Limit setzen · 🎯 Kaufbereit = Kaufplan steht, eine Bedingung fehlt noch (z. B. Kurs nicht in der Kaufzone oder CRV n/a) · 👀 Beobachten = kein Einstieg · ⛔ Gesperrt = eine Regel verhindert den Kauf. <strong>Marktampel Vorsicht:</strong> S&amp;P 500 unter seinem 200-Tage-Durchschnitt; neue Käufe werden verkleinert. Kurz vor Quartalszahlen gibt es keinen Neukauf. Swing-Positionen ohne Fortschritt werden nach 30 Handelstagen zur Prüfung markiert. KI und Regelwerk verwenden dieselben möglichen Signalkategorien, getrennt für Depot und Watchlist; verbindlich bleibt das Regelwerk.</p></details>
 
           <details><summary><strong>🛡️ Stopp &amp; Trailing-Stopp</strong></summary><p><strong>Fester Stopp:</strong> wird beim Kauf gesetzt, etwa 3 × ATR unter dem Kurs, mindestens 10 % und höchstens 20 % (Core), 25 % (Swing) bzw. 30 % (Krypto). Er zieht nicht mit. <strong>Trailing-Stopp:</strong> startet ab etwa +15 % (Core) bzw. +12 % (Swing) Gewinn und folgt dem Hoch mit 3 × ATR Abstand (mindestens 10 %). Ein neues Hoch zählt erst, wenn der Kurs rund 10 Minuten lang darüber bleibt – kurze Ausreißer heben den Stopp nicht an. Stopps steigen nur, sie sinken nicht. Ausgelöst wird beim ersten Kurs auf oder unter dem Stopp. Bei einem ausgelösten Trailing-Stopp wird je nach Score nur ein Teil verkauft, bei schwacher Bewertung oder Verlust alles.</p></details>
 
@@ -711,7 +738,7 @@ views:
 
           <details><summary><strong>⚡ Ereignisrisiko (Biotech/Pharma)</strong></summary><p>Bei Studiendaten oder Zulassungsentscheidungen kann eine Aktie über Nacht weit unter den Stopp fallen (Kurslücke). Steht ein solcher Termin in den nächsten 30 Tagen an, erscheint „Stopp schützt nicht vor Kurslücke“; der Kaufplan wird kleiner bemessen, und kurz vor dem Termin gibt es keinen Neukauf.</p></details>
 
-          <details><summary><strong>🔄 Umschichtung</strong></summary><p>Das Briefing schlägt vor, Kapital aus einer schwachen Depotposition in einen deutlich besseren Watchlist-Titel mit Kaufsignal umzuschichten – oder nennt den Grund, warum es nicht sinnvoll ist. Geprüft werden bis zu drei schwache Positionen (zuerst solche mit Prüf- oder Reduzieren-Signal). Der Score-Abstand muss mindestens 15 Punkte betragen, 20 Punkte, wenn das freie Cash für den Kauf ohnehin reicht (Qualitätsbereinigung) oder die geschätzte Steuer über 3 % des Erlöses liegt. Die Steuer wird nach FIFO mit Verlusttöpfen und Sparerpauschbetrag geschätzt. Kein Vorschlag bei ETFs, Krypto, Kleinstpositionen, ausgelöstem Stopp, Gebühren über 1 % des Erlöses oder Swing-Positionen ab +1 R im Gewinn (dort läuft der Zielplan).</p></details>
+          <details><summary><strong>🎯 Portfoliooptimierung &amp; Umschichtung</strong></summary><p>Das Tagesbriefing prüft, ob Kapital besser eingesetzt werden kann: Ein schwacher Depotwert kann für einen deutlich stärkeren Titel mit bestätigtem Kaufsignal weichen. Ziele können Depot-Nachkäufe, Watchlist oder Chancen-Scanner sein. Maßgeblich bleiben Score-Abstand (mindestens 15, unter strengeren Bedingungen 20 Punkte), CRV, Kaufplan, Positionsgewicht, Sektor-Limit, Gebühren und Steuer. Der Vorschlag ist keine automatische Order. Wenn keine Kombination die Hürden erfüllt, steht dort „keine Gelegenheit“.</p></details>
 
           <details><summary><strong>🚦 Risikoampel &amp; Risikokarte</strong></summary><p>Die <strong>Risikoampel</strong> warnt, wenn ein Einzeltitel „Max. Positionsgewicht (%)“ oder ein Sektor „Sektor-Limit (%)“ überschreitet bzw. sich nähert; ETFs zählen nicht. <strong>Schlechter Monat:</strong> Verlust, der in einem Monat statistisch nur in 1 von 20 Fällen überschritten wird. <strong>Depotschwankung:</strong> typische Schwankung pro Jahr (unter 15 % niedrig, über 30 % hoch). <strong>Streuung:</strong> ob die Titel gemeinsam steigen und fallen (Korrelation 0 = unabhängig, 1 = gleichlaufend). <strong>Wenn alle Stopps auslösen:</strong> Summe der Verluste bis zu den Stopps.</p></details>
 
@@ -723,13 +750,19 @@ views:
 
           <details><summary><strong>🧾 Steuern</strong></summary><p>Verkäufe werden nach <strong>FIFO</strong> (First In, First Out) den ältesten Käufen zugeordnet. Angezeigt werden realisierte G&amp;V, Gebühren, geschätzte Steuer und die <strong>Verlusttöpfe</strong> (Aktienverluste dürfen nur mit Aktiengewinnen verrechnet werden, sonstige Verluste mit allen Erträgen). Berücksichtigt werden Sparerpauschbetrag, Kirchensteuer, <strong>Teilfreistellung</strong> bei Aktien-ETFs (30 % steuerfrei) und die einjährige Krypto-Haltefrist. Unverbindliche Schätzung, keine Steuerberatung.</p></details>
 
+          <details><summary><strong>💶 Steuerliche Möglichkeit / Steuerliche Optimierung prüfen</strong></summary><p>Nur bei aktivierter Anzeige „Steuern anzeigen“ und belastbaren Steuerwerten. <strong>Steuerliche Möglichkeit</strong> bedeutet: Gewinne könnten durch Verlusttöpfe oder Sparerpauschbetrag ganz oder teilweise steuerfrei sein – eine starke Position bleibt dennoch grundsätzlich eine Halte-Position. <strong>Steuerliche Optimierung prüfen</strong> setzt zusätzlich einen Investmentgrund voraus, etwa ein überschrittenes Positionslimit; eine Teilverkaufsmenge wird nur bei wirtschaftlich sinnvoller Order angezeigt. Berechnet wird unverbindlich nach FIFO, Verlusttöpfen, Pauschbetrag und Gebühren. Keine Steuerberatung.</p></details>
+
+          <details><summary><strong>🚀 Positive Entwicklungen</strong></summary><p>Das Briefing zeigt nach den Risiken bis zu drei belegbare Verbesserungen gegenüber einem früheren Bewertungsstand: zum Beispiel mindestens acht Score-Punkte mehr, positives Momentum, deutlich verbesserte relative Stärke oder besseres CRV. Die Hinweise kommen allein aus dem Regelwerk, benötigen kein KI-Abo und wiederholen keine Kaufsignale. Ohne echten früheren Datenstand entfällt der Bereich.</p></details>
+
+          <details><summary><strong>🤖 KI-Zweitmeinung</strong></summary><p><strong>⚠️ Größtes aktuelles Verlustrisiko:</strong> die Depotposition, deren plausibler Rückgang das Gesamtdepot am stärksten treffen könnte; Gewichtung, Risiken, Termine und aktuelle Nachrichten werden berücksichtigt. <strong>🚀 Größtes realistisches Kurspotenzial:</strong> der interessanteste belegbare Titel für 6–12 Monate aus Depot, Watchlist oder Scanner. Potenzial und heutige Kaufbarkeit sind getrennt: Ohne bestätigtes Kaufsignal und erfüllte Limits kein Kauf. Die KI darf dem Regelwerk widersprechen, hebt harte Sperren oder Stopps aber nicht auf.</p></details>
+
           <details><summary><strong>🤖 KI-Analyse, KI-Spalte &amp; KI-Kontingent</strong></summary><p>Die KI (Gemini) liefert eine zweite Meinung zu jedem Titel; maßgeblich bleibt das Regelwerk. <strong>Confidence</strong> ist die Sicherheit der KI in ihr Urteil (Hoch/Mittel/Niedrig). <strong>Katalysator</strong> = ein Ereignis, das den Kurs bewegen kann (z. B. Quartalszahlen, Zulassung, Großauftrag). Die KI-Spalte zeigt das letzte Urteil mit Alter; ↔️ markiert einen Widerspruch zum Regelwerk. Vor dem Briefing werden die wichtigsten Titel automatisch neu analysiert. Das <strong>KI-Kontingent</strong> zählt die KI-Einheiten pro Tag und beginnt um Mitternacht neu; ist es aufgebraucht, laufen Kurse und Signale normal weiter.</p></details>
 
           <details><summary><strong>💬 KI-Frage</strong></summary><p>Stelle eine Frage zu Depot, Watchlist oder einem Titel, z. B. „Gibt es heute News zu NVDA?“. Die KI sucht dafür im Internet und nennt Quellen. Ticker in Großbuchstaben (z. B. PLTR) oder Firmennamen werden erkannt. Die Antwort lässt sich über die Überschrift auf- und zuklappen. Jede Frage verbraucht eine KI-Einheit.</p></details>
 
           <details><summary><strong>🔍 Filter „Nur … mit Signal“</strong></summary><p>Zeigt im Depot nur Titel mit Handlungsbedarf (Nachkaufen, Prüfen, Teilverkauf, Verkaufen oder abweichendes KI-Urteil), in der Watchlist nur Titel mit Kaufen, Kaufbereit oder KI-Kaufurteil. Der Schalter wirkt sofort.</p></details>
 
-          <details><summary><strong>🌅 Tagesbriefing</strong></summary><p>Erscheint täglich zur eingestellten Uhrzeit und auf Knopfdruck: Depot-Aktionen, Watchlist-Aktionen, Depot &amp; Markt, Risiken, Scanner-Fokus, KI-Zweitmeinung und Termine. An Wochenenden und Börsenfeiertagen gelten Aktien-Hinweise für den nächsten Handelstag.</p></details>
+          <details><summary><strong>🌅 Tagesbriefing</strong></summary><p>Erscheint täglich zur eingestellten Uhrzeit und auf Knopfdruck: Depot-Aktionen, Watchlist-Aktionen, Depot &amp; Markt, Risiken, Positive Entwicklungen (falls belegt), Portfoliooptimierung, Scanner-Fokus, KI-Zweitmeinung und Termine. <strong>Handlungsbedarf</strong> bedeutet eine begründete Maßnahme, <strong>Beobachten</strong> eine Entwicklung ohne freigegebene Order und <strong>keine Gelegenheit</strong> das Fehlen sinnvoller Aktionen. Im Briefing ist die Depot-Tagesveränderung der letzte abgeschlossene Handelstag; im Cockpit läuft der Vergleich gegen den letzten Schlusskurs. Käufe und Verkäufe selbst sind kein Gewinn oder Verlust. Fehlende historische Werte werden nicht geschätzt. An Wochenenden und Börsenfeiertagen gelten Aktien-Hinweise für den nächsten Handelstag.</p></details>
 
           <details><summary><strong>🔭 Chancen-Scanner</strong></summary><p>Der Scanner sucht täglich nachts und auf Knopfdruck je Strategie bis zu 40 interessante Aktien. Titel ohne Markierung gehören zum festen Stamm, ⚡ Dynamisch kommt aus einem Aktien-Screener, ✨ Gemini wurde von der KI vorgeschlagen. Depot- und Watchlist-Titel sind gekennzeichnet und haben dieselbe Rolle wie im Depot. Mit ➕ landet ein Titel auf der Watchlist.</p></details>
 
