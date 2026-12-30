@@ -46,35 +46,9 @@ views:
         content: '{{ state_attr(''sensor.stock_monitor_fifo_compact'', ''markdown'') or ''*Noch keine Steuerdaten.*'' }}'
     - type: conditional
       conditions:
-      - condition: or
-        conditions:
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: error
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: error
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: error
+      - condition: state
+        entity: sensor.stock_monitor_jobs_visible
+        state: 'on'
       card:
         type: markdown
         title: ⏳ Arbeitsstatus
@@ -477,58 +451,10 @@ views:
       heading: Tagesbriefing
       icon: mdi:newspaper-variant-multiple
     - type: markdown
-      content: '[🔄 Neu bewerten](#refresh-BRIEFING)'
-    - type: markdown
-      title: Vollständiges Tagesbriefing
-      content: "{{ state_attr('sensor.stock_monitor_briefing', 'markdown')\n   or '*Noch kein vollständiges Briefing. Über\
+      content: "### Vollständiges Tagesbriefing · [🔄 Neu bewerten](#refresh-BRIEFING)\n\n{{ state_attr('sensor.stock_monitor_briefing', 'markdown')\n   or '*Noch kein vollständiges Briefing. Über\
         \ „Tagesbriefing erstellen“ im Cockpit kann es jetzt erzeugt werden.*' }}"
   - type: grid
     cards:
-    - type: conditional
-      conditions:
-      - condition: or
-        conditions:
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: running
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: done
-        - condition: state
-          entity: sensor.stock_monitor_job_analysis
-          state: error
-        - condition: state
-          entity: sensor.stock_monitor_job_scanner
-          state: error
-        - condition: state
-          entity: sensor.stock_monitor_job_briefing
-          state: error
-      card:
-        type: markdown
-        title: ⏳ Arbeitsstatus
-        content: >-
-          {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
-          {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
-          {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
-
-          {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen' }}
-
-          {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
-
-          {% endif %}
-          {% endfor %}
     - type: heading
       heading: Investmentanalyse
       icon: mdi:chart-line
@@ -547,6 +473,25 @@ views:
 
 
           <small>Tippen öffnet die Vollansicht</small>{% endif %}'
+      - type: conditional
+        conditions:
+        - condition: state
+          entity: sensor.stock_monitor_jobs_visible
+          state: 'on'
+        card:
+          type: markdown
+          title: ⏳ Arbeitsstatus
+          content: >-
+            {% for job, label in [('analysis','Investmentanalyse'),('scanner','Scanner'),('briefing','Briefing')] %}
+            {% set sensor = 'sensor.stock_monitor_job_' ~ job %}
+            {% if is_state(sensor,'running') %}⏳ **{{ label }}:** {{ state_attr(sensor,'message') or 'läuft …' }}
+
+            {% elif is_state(sensor,'error') %}⚠️ **{{ label }}:** {{ state_attr(sensor,'message') or 'fehlgeschlagen' }}
+
+            {% elif is_state(sensor,'done') %}✅ **{{ label }}:** {{ state_attr(sensor,'message') or 'abgeschlossen.' }}
+
+            {% endif %}
+            {% endfor %}
       - type: entities
         title: Chart-Einstellungen
         show_header_toggle: false
@@ -571,9 +516,9 @@ views:
       heading: Chancen-Scanner
       icon: mdi:radar
     - type: markdown
-      content: '[🔄 Neu bewerten](#refresh-SCANNER)'
-    - type: markdown
-      content: '{{ state_attr(''sensor.stock_monitor_scanner'', ''markdown'') or ''*Noch kein Scanner-Lauf vorhanden.*'' }}'
+      content: '### 🔭 Chancen-Scanner · [🔄 Neu bewerten](#refresh-SCANNER)
+
+        {{ state_attr(''sensor.stock_monitor_scanner'', ''markdown'') or ''*Noch kein Scanner-Lauf vorhanden.*'' }}' 
     - type: markdown
       content: '<details><summary><strong>🏛️ Core-Rangliste aufklappen</strong></summary>
 

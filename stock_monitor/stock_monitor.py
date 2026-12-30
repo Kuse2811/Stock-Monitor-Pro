@@ -1,4 +1,4 @@
-# StockMonitor v0.8.1
+# StockMonitor v0.8.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -52,7 +52,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.1"
+    BUILD_VERSION = "0.8.2"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -443,6 +443,13 @@ class StockMonitor(hass.Hass):
         self._gemini_launch_lock = threading.Lock()
         self._analysis_running = set()
         self._task_status = {}
+        # HA may restore yesterday's job sensor values after a restart.
+        # Reset individual states too, so the next active job never displays
+        # a stale completion from a different job.
+        for _job in ("analysis", "scanner", "briefing"):
+            self.set_state(f"sensor.stock_monitor_job_{_job}", state="idle",
+                           attributes={"phase": "idle", "message": ""})
+        self._publish_jobs_visible()
         self._scanner_run_gen = 0
         self._scanner_active_gen = None
         self._plot_lock = threading.Lock()
@@ -2389,21 +2396,22 @@ class StockMonitor(hass.Hass):
             self.log(f"Gemini-Cache konnte nicht gespeichert werden: {e}", level="DEBUG")
 
     def _publish_task_status(self, task: str, phase: str, message: str, ticker: str = ""):
-        """Small, independent sensor: keep finished content visible while jobs run."""
+        """Status is visible while jobs run, then disappears after a short result notice."""
         if not hasattr(self, "_task_status"):
             self._task_status = {}
         record = {"phase": phase, "message": str(message)[:220],
                   "ticker": ticker, "updated": datetime.now().strftime("%H:%M:%S")}
         self._task_status[task] = record
-        if phase == "done":
-            # Let completion be visible briefly; don't leave permanent green
-            # checkmarks that conceal a later failing operation.
+        if phase in ("done", "error"):
+            # Both successes and failures must expire. The previous error state
+            # otherwise left an empty-looking job card permanently visible.
             def clear_if_current():
                 if (getattr(self, '_task_status', {}).get(task) or {}) is record:
                     self._task_status.pop(task, None)
                     self.set_state(f"sensor.stock_monitor_job_{task}", state="idle",
                                    attributes={"phase": "idle", "message": "", "updated": record['updated']})
-            timer = threading.Timer(45, clear_if_current)
+                    self._publish_jobs_visible()
+            timer = threading.Timer(90 if phase == "error" else 45, clear_if_current)
             timer.daemon = True
             timer.start()
         if phase == "error":
@@ -2413,8 +2421,16 @@ class StockMonitor(hass.Hass):
         try:
             self.set_state(f"sensor.stock_monitor_job_{task}", state=phase,
                            attributes={"friendly_name": f"StockMonitor {task}", **record})
+            self._publish_jobs_visible()
         except Exception as exc:
             self.log(f"Status {task} konnte nicht publiziert werden: {exc}", level="DEBUG")
+
+    def _publish_jobs_visible(self):
+        """One aggregate flag prevents stale individual HA sensor states from showing empty cards."""
+        jobs = getattr(self, "_task_status", {}) or {}
+        visible = any((r or {}).get("phase") in ("running", "done", "error") for r in jobs.values())
+        self.set_state("sensor.stock_monitor_jobs_visible", state="on" if visible else "off",
+                       attributes={"friendly_name": "StockMonitor Arbeitsstatus sichtbar"})
 
     def _request_gemini_async(self, ticker: str, item: dict, force: bool = False):
         if not self._has_ai_access_configured():
@@ -5940,7 +5956,7 @@ class StockMonitor(hass.Hass):
         rsi_s = self._fmt_de_number(p['rsi'], decimals=1) if p.get("rsi") is not None else "n/a"
         fit_role = p.get("mode") or "Core"
         if p.get("rr_ratio"):
-            rr_s = f" · Swing-CRV {self._fmt_de_number(p['rr_ratio'], decimals=1)}:1" if fit_role == "Swing" else f" · CRV {self._fmt_de_number(p['rr_ratio'], decimals=1)}:1"
+            rr_s = f" · CRV {self._fmt_de_number(p['rr_ratio'], decimals=1)}:1"
         else:
             rr_s = ""
         sc = p["score"]
@@ -6788,6 +6804,7 @@ class StockMonitor(hass.Hass):
         eth_sizing_note = ""
         ai_disk = self._load_gemini_disk_cache()
         crypto_val = 0.0
+        risk_evidence = []
         for t in depot_tickers + watchlist_tickers:
             it = evaluated_items.get(t)
             if not it:
@@ -6819,6 +6836,33 @@ class StockMonitor(hass.Hass):
                 f"Score: {it['pillars']['total']}/100 (Klasse B ab {style_config(self.get_investment_style())['score_b']}, Klasse A ab {style_config(self.get_investment_style())['score_a']}) | "
                 f"CRV: {self._fmt_de_number(it['rr_ratio'], decimals=1)}:1{fv_str}{earn_s} | Sperrgrund: {sig.get('veto_reason') or 'keins'} | Regelwerk: {it['recommendation']}{ki_s}"
             )
+            if grp == "DEPOT" and not micro_s:
+                fund = it.get("fundamentals") or {}
+                deep = it.get("deep_fin") or {}
+                fields = (("FCF", deep.get("fcf") if deep.get("fcf") is not None else fund.get("free_cashflow")),
+                          ("operativer Cashflow", deep.get("ocf")), ("Cash", fund.get("total_cash")),
+                          ("Schulden", fund.get("total_debt")), ("Debt/Equity", fund.get("debt_to_equity")),
+                          ("Forward-KGV", fund.get("forward_pe")), ("Kurs/Umsatz", fund.get("price_to_sales")),
+                          ("operative Marge", fund.get("operating_margins")),
+                          ("Verwässerung 1J %", deep.get("dilution_yoy_pct")),
+                          ("Verwässerung 3J %", deep.get("dilution_3y_pct")))
+                details = [f"{label}={self._fmt_de_number(value, decimals=2)}" for label, value in fields
+                           if self._finite_number(value) is not None]
+                stop = self._finite_number(it.get("active_stop_loss") or sig.get("active_stop_loss"))
+                sell_qty = self._finite_number(sig.get("reduce_qty"))
+                position_plan = (f"Signal={self._compact_signal_label(it, True)}; Bestand={self._fmt_de_number(sh_t, decimals=4, trim=True)} Stück; "
+                                 f"Stopp={self._fmt_eur(stop) if stop else 'unbekannt'}; "
+                                 f"Regelwerk-Verkaufsmenge={self._fmt_de_number(sell_qty, decimals=4, trim=True) if sell_qty else 'nicht hinterlegt'}")
+                evidence = f"- {t}: {position_plan}; Fundamentaldaten (Währungen/Perioden ggf. verschieden): {', '.join(details) or 'nicht verfügbar'}"
+                events = self._get_active_catalysts_for_ticker(t, it.get("days_to_earnings"))[:2]
+                if events:
+                    evidence += "; Ereignisse: " + "; ".join(f"{x.get('date','')}: {str(x.get('title') or '')[:70]}" for x in events)
+                fresh_news = self._get_feed_news_7d(t)[:2]
+                if fresh_news:
+                    evidence += "; News: " + "; ".join(f"{n.get('date','')}/{n.get('source','Quelle fehlt')}: {str(n.get('headline') or '')[:80]}" for n in fresh_news)
+                else:
+                    evidence += "; News: keine belegten aktuellen Meldungen"
+            risk_evidence.append(evidence[:650])
             max_w_set = float(getattr(self, "max_position_weight", 25.0) or 25.0)
             if pv_t > 0 and total_depot_value > 0 and it["price"] > 0 and not it.get("is_etf"):
                 limit_eur = total_depot_value * max_w_set / 100.0
@@ -6854,7 +6898,7 @@ class StockMonitor(hass.Hass):
         previous_day = str(previous_briefing.get('updated_at') or '')
         # Nur die beiden historischen KI-Aussagen übergeben, nicht das gesamte
         # Depotbriefing als redundanten Prompt-Kontext.
-        prior_ai = previous_notes.split('KI-Zweitmeinung',1)[-1].split('#### ',1)[0][:2000] if 'KI-Zweitmeinung' in previous_notes else ''
+        prior_ai = re.split(r'####\s+\d+(?:\.|&#46;)\s+', previous_notes.split('KI-Zweitmeinung',1)[-1], maxsplit=1)[0][:2000] if 'KI-Zweitmeinung' in previous_notes else ''
 
         # Long prompts with search + forced JSON can exhaust the proxy's response
         # deadline while per-ticker AI continues to work. Limit only auxiliary
@@ -6865,10 +6909,12 @@ class StockMonitor(hass.Hass):
             "Du bist ein eigenständiger, kritischer Portfoliomanager für StockMonitor.\n"
             "DEINE AUFGABE: Wiederhole NICHT bloß die StockMonitor-Daten! Bewerte eigenständig, decke blinde Flecken auf und widersprich dem Regelwerk ausdrücklich, wenn es zu starr oder einseitig urteilt.\n\n"
             "STRENGE REGELN:\n"
-            "1. Keine Wiederholungen: Nenne in den 4 Blöcken jeweils andere Schwerpunkte und wiederhole keine Sätze oder Titel mehrfach.\n"
-            "2. Größtes plausibles Verlustrisiko: Wähle AUSSCHLIESSLICH Depotpositionen; beurteile den möglichen Einfluss auf den gesamten Depotwert aus Positionswert × plausibler Kursrückgang, Bilanz, Bewertung, Terminen und aktuellen News. Nenne keine unbewiesene Verlusthöhe. "
+            "1. Keine Wiederholungen: Jeder Block hat seinen eigenen Schwerpunkt, keine Sätze oder Titel mehrfach nennen.\n"
+            "2. Größtes aktuelles Verlustrisiko: Wähle AUSSCHLIESSLICH Depotpositionen. Wäge gemeinsam gegeneinander ab: Positionsgewicht und absoluten Positionswert im Depot, plausiblen Kursrückgang mit konkretem Auslöser und dessen Einfluss auf das Gesamtportfolio, Cashflow/Bilanz/Ergebnisqualität, Bewertung, Verwässerungs- und Finanzierungsrisiko, bevorstehende Ereignisse sowie datierte relevante Nachrichten. "
+            "Vergleiche mindestens zwei materielle Kandidaten im Hinblick auf Schwere und Wahrscheinlichkeit; das größte Gewicht allein entscheidet NICHT. Im Antworttext kurz begründen, warum dieses Risiko gegenüber anderen überwiegt. Ohne belegte Annahmen weder Verlustprozente noch Euro-Schäden erfinden; fehlende Kennzahlen und Nachrichten sind Datenlücken, kein Beleg für ein negatives Szenario. "
+            "Die Handlung muss dem tatsächlichen Regelwerk-Signal und Positionsplan entsprechen: kein Verkauf bei bloßem Halten, keine höhere Verkaufsmenge als im Signal, keine erfundene Stopp- oder Kaufmarke. "
             "Ein Klumpen-, Gewichts- oder Sektorrisiko ist NUR erlaubt, wenn der Block POSITIONEN ÜBER DEM LIMIT existiert; sonst wähle zwingend ein anderes Risiko.\n"
-            "3. Größtes realistisches Kurspotenzial über 6–12 Monate: Wähle eine Aktie aus Depot, Watchlist ODER Scanner anhand belegbarer 6–12-Monats-Treiber, Bewertung, CRV und Katalysatoren. "
+            "3. Größtes realistisches Kurspotenzial über 6–12 Monate: Wähle eine Aktie aus Depot, Watchlist ODER Scanner anhand belegbarer 6–12-Monats-Treiber, Bewertung, CRV und Katalysatoren. Quantitative Renditeversprechen nur mit nachvollziehbarem Bezug auf bereitgestellte Kurs-/Bewertungsdaten, sonst qualitative Einordnung. "
             "Trenne ausdrücklich Potenzial von Kaufbarkeit: starkes Kurspotenzial bedeutet ohne Regelwerk-Kaufsignal, Score/CRV- und Risikohürden KEINE Kaufempfehlung.\n"
             "Handlungen nennen nur, was der Anleger konkret tun soll (Limit, Stopp, Stückzahl, Bedingung) – niemals Aufforderungen zum Recherchieren, Googeln oder News-/Analysten-Prüfen.\n"
             "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
@@ -6892,6 +6938,7 @@ class StockMonitor(hass.Hass):
             f"Kauftranche {self._fmt_eur(tranche_ctx, decimals=0)}. Krypto-Quote (nur echte Coins) {self._fmt_pct(crypto_pct, decimals=1, signed=False)}.\n"
             + (f"{eth_sizing_note}\n\n" if eth_sizing_note else "\n")
             + "POSITIONEN:\n" + "\n".join(lines_ctx) + "\n\n"
+            + "VERTIEFTER DEPOT-RISIKOVERGLEICH (fehlende Felder nicht schätzen):\n" + "\n".join(risk_evidence) + "\n\n"
             + (f"UMSCHICHTUNGS-KANDIDAT (Vorauswahl des Regelwerks): {rebalance_note}\n"
                "Beurteile diesen Vorschlag eigenständig. Der ERSTE Eintrag in 'actions' muss mit 'Umschichtung:' beginnen und klar "
                "'sinnvoll' oder 'nicht sinnvoll' sagen, mit 1 Satz Begründung (Steuern, Gebühren, These, Timing).\n\n" if rebalance_note else "")
@@ -6899,7 +6946,7 @@ class StockMonitor(hass.Hass):
             "VORAB GESAMMELTE NEWS:\n" + ("\n".join(news_ctx) if news_ctx else "- Keine verifizierten neuen Nachrichten vorliegend -") + "\n\n"
             "Antworte AUSSCHLIESSLICH als gültiges JSON-Objekt (ohne Nummerierung in den Strings von 'actions'):\n"
             "{\n"
-            '  "overlooked_risk": {"ticker": "DEPOT-TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die das Risiko benennt", "text": "Eigenständiges zusätzliches Risiko (1-2 Sätze, inkl. Positionsgröße bei Konzentration)", "action": "Konkrete Handlung in 1 Satz mit Stückzahl, Kursmarke oder Bedingung"},\n'
+                '  "overlooked_risk": {"ticker": "DEPOT-TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die das Risiko benennt", "text": "Vergleichend begründetes Risiko (2-3 Sätze: Gewicht, plausibler Kurstreiber, Fundamentaldaten/Bewertung/Verwässerung/Finanzierung, Termine/News, Gesamteinfluss; Lücken offenlegen)", "action": "Regelwerkkonforme konkrete Handlung mit vorhandener Menge/Stoppmarke oder Halten-Bedingung"},\n'
             '  "underestimated_chance": {"ticker": "DEPOT/WATCHLIST/SCANNER-TICKER", "title": "Kurspotenzial 6–12 Monate", "text": "Belegbare Treiber des Kurspotenzials über 6–12 Monate und wesentliche Risiken (1-2 Sätze)", "action": "Konkrete Handlung in 1 Satz, z. B. Limit/Trigger für den Einstieg"},\n'
             '  "disagreement": {"ticker": "TICKER_ODER_LEER", "title": "Kurze Überschrift", "text": "Konkreter Widerspruch zum Regelwerk oder ehrliche Bestätigung, falls keine Abweichung besteht", "action": "Konkrete Handlung in 1 Satz"},\n'
             '  "actions": [\n'
@@ -6933,9 +6980,10 @@ class StockMonitor(hass.Hass):
                     return fallback_txt
                 if kind == "chance" and tk not in valid_tickers:
                     return fallback_txt
+                it_ref = evaluated_items.get(tk) or scanner_extra.get(tk) or {}
+                sig_ref = it_ref.get('signal') or {}
                 # Kurse und konkrete Kaufbetraege der KI nicht ungeprueft ausgeben.
                 if tk in valid_tickers and kind == "chance":
-                    it_ref = evaluated_items.get(tk) or scanner_extra.get(tk) or {}
                     zone = self._display_buy_zone(it_ref)
                     if zone:
                         # Zahlen mit Eurozeichen im Fliesstext, die als Kaufzone
@@ -6959,17 +7007,59 @@ class StockMonitor(hass.Hass):
                 if tk:
                     action = self._clamp_ai_amounts(self._normalize_ai_money(action), tk)
                 if tk in valid_tickers and len(txt) >= 8:
-                    it = evaluated_items.get(tk) or scanner_extra.get(tk)
-                    extra_eth = ""  # Positionsgrößen-Hinweis nur noch im Prompt, nicht im Text
-                    body = f"{title}: {txt}" if title else txt
+                    it = it_ref
+                    # Some model responses prepend "NVIDIA Verlustrisiko im
+                    # Gesamtdepot:" or "Jabil Kurspotenzial 6–12 Monate:".
+                    # The ticker/name already appears in the next heading.
+                    txt = re.sub(r"(?i)^.{1,75}?\s+(?:Verlustrisiko im Gesamtdepot|Kurspotenzial\s+(?:in\s+)?6[–-]12\s+Monate)\s*:\s*", "", txt).strip() or txt
+                    body = txt  # The block title already names the issue; don't repeat the model's mini-heading.
                     holding_tk = tk in depot_tickers
                     rule_tk = self._compact_signal_label(it, holding_tk)
-                    if kind == "chance":
-                        eligible = bool((it.get('signal') or {}).get('is_buy') and not (it.get('signal') or {}).get('veto_reason'))
-                        action = (action if eligible else "Aktuell kein Kauf: Regelwerk-Signal/CRV/Limit fehlt; auf bestätigten Einstieg warten.")
-                        body = f"**Potenzial (6–12 Monate):** {body}  \n**Kaufbarkeit:** {'Kaufsignal vorhanden, übrige Limits bleiben gültig' if eligible else 'Beobachten – derzeit kein freigegebener Kauf'}"
+                    if kind == "risk":
+                        # Investment AI is an assessment, never an independent
+                        # order generator. Keep any action aligned to the live
+                        # sell signal, planned quantity and documented stop.
+                        qty = self._finite_number(sig_ref.get('reduce_qty'))
+                        held = self._finite_number((self.watchlist.get(tk) or {}).get('shares'), 0.0)
+                        stop = self._finite_number(it.get('active_stop_loss') or sig_ref.get('active_stop_loss'))
+                        stop_note = f" · Stopp {self._fmt_eur(stop)}" if stop and stop > 0 else ""
+                        if int(sig_ref.get('sell_stage') or 0) == 4:
+                            n = min(held, qty or held)
+                            action = (f"Ausgelöstes Verkaufssignal umsetzen: {self._fmt_de_number(n, decimals=4, trim=True)} Stück laut Positionsplan verkaufen{stop_note}." if n > 0
+                                      else "Ausgelöstes Verkaufssignal beachten; vorhandenen Positionsplan umsetzen.")
+                        elif sig_ref.get('sell_category') in ('strategic', 'reduce'):
+                            n = min(held, qty) if qty and held else None
+                            action = (f"Teilverkauf laut Regelwerk: {self._fmt_de_number(n, decimals=4, trim=True)} Stück{stop_note}." if n
+                                      else f"Reduzierung nur in der vom Regelwerk bestätigten Menge durchführen{stop_note}.")
+                        elif sig_ref.get('sell_category') == 'review':
+                            action = f"Prüfsignal beachten; vor einer neuen Order auf eine bestätigte Regelwerk-Entscheidung warten{stop_note}."
+                        elif sig_ref.get('is_buy'):
+                            action = f"Nachkauf nur nach bestätigtem Regelwerk-Kaufplan; keine zusätzliche Order aus der Risikobewertung ableiten{stop_note}."
+                        else:
+                            action = f"Position gemäß Halteplan weiterführen; ohne Verkaufssignal keine Reduzierung{stop_note}."
+                    elif kind == "chance":
+                        role = str((it.get('vol_profile') or {}).get('role') or 'Core')
+                        cfg_role = style_config(self.get_investment_style())
+                        min_crv = float(cfg_role['crv_swing' if role == 'Swing' else 'crv_core'])
+                        score = self._finite_number((it.get('pillars') or {}).get('total'))
+                        crv = self._finite_number(it.get('rr_ratio'))
+                        eligible = bool(sig_ref.get('is_buy') and not sig_ref.get('veto_reason')
+                                        and int(sig_ref.get('sell_stage') or 0) != 4
+                                        and score is not None and score >= cfg_role['score_a']
+                                        and crv is not None and crv >= min_crv)
+                        plan = self._executable_plan(tk) if eligible else {}
+                        stages = plan.get('stages') or []
+                        if eligible and stages:
+                            stage = stages[0]
+                            action = (f"Nur gemäß Kaufplan: {self._fmt_de_number(stage['qty'], decimals=4, trim=True)} Stück "
+                                      f"bei Limit {self._fmt_eur(stage['limit'])}; Positions- und Budgetgrenzen beachten.")
+                        elif eligible:
+                            action = "Beobachten: Qualitäts- und Kaufsignal vorhanden, aber kein ausführbarer Kaufplan bestätigt."
+                        else:
+                            action = "Aktuell kein Kauf: Kauf-, Score-, CRV- oder Risikohürde nicht bestätigt; abwarten."
+                        body = f"**Potenzial (6–12 Monate):** {body}  \n**Kaufbarkeit:** {'Kaufsignal und Qualitätshürden erfüllt; Budget- und Positionslimits bleiben gültig' if eligible else 'Beobachten – derzeit kein freigegebener Kauf'}"
                     return (f"**{self._short_company_name(it.get('name', tk))} ({tk})** · Regelwerk {rule_tk}  \n"
-                            f"{body}{extra_eth}  \n→ **Handlung:** {action}")
+                            f"{body}  \n→ **Handlung:** {action}")
                 if len(txt) >= 8:
                     return (f"**{title}**  \n" if title else "") + f"{txt}  \n→ **Handlung:** {action}"
                 return f"{fallback_txt}"
@@ -6990,7 +7080,7 @@ class StockMonitor(hass.Hass):
             self._atomic_write_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'),stable)
             risk_line = _fmt_single(data.get("overlooked_risk"), "Kein belegbares größtes Verlustrisiko ermittelt.", "risk") + first_risk
             # „Klumpenrisiko“ nur, wenn ein Limit aus den Einstellungen wirklich überschritten ist.
-            if re.search(r"(?i)klumpen|positionsgewicht|sektorgewicht|konzentration", risk_line) and not over_notes:
+            if re.search(r"(?i)klumpenrisiko|übergewicht|sektorlimit überschritten|positionslimit überschritten", risk_line) and not over_notes:
                 risk_line = "Kein zusätzliches Risiko außerhalb des Regelwerks erkannt."
             chance_line = _fmt_single(data.get("underestimated_chance"), "Keine ausreichend belegte 6–12-Monats-Chance ermittelt.", "chance") + first_chance
             disagree_line = _fmt_single(data.get("disagreement"), "Keine wesentliche Abweichung zur aktuellen StockMonitor-Einstufung.")
@@ -7011,8 +7101,8 @@ class StockMonitor(hass.Hass):
             actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
 
             blocks = [
-                f"**⚠️ Größtes aktuelles Verlustrisiko (Depot)**\n\n{risk_line.strip()}",
-                f"**🚀 Größtes realistisches Kurspotenzial (6–12 Monate)**\n\n{chance_line.strip()}",
+                f"**⚠️ Größtes aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
+                f"**🚀 Größtes realistisches Kurspotenzial**\n\n{chance_line.strip()}",
             ]
             return "\n\n".join(blocks)
         except Exception as e:
@@ -7452,7 +7542,7 @@ class StockMonitor(hass.Hass):
         Steuerschätzung nach FIFO, Verlusttöpfen und Rest-Pauschbetrag – ausschließlich auf Kopien.
         """
         cfg = style_config(self.get_investment_style())
-        none = lambda why: {'none': True, 'line': f"- 🔄 **Umschichtung: Keine Gelegenheit.** {why}", 'ai_note': ''}
+        none = lambda why: {'none': True, 'line': f"- 🔄 **Umschichtung:** Keine Gelegenheit – {why[:1].lower() + why[1:] if why else 'die Voraussetzungen sind nicht erfüllt.'}", 'ai_note': ''}
         sources = []
         skipped_swing = []
         for t, it, sh in holdings:
@@ -7494,9 +7584,9 @@ class StockMonitor(hass.Hass):
                 targets.append((sc,t,it))
         if not sources:
             extra = f" ({', '.join(skipped_swing)}: Swing ab +1 R, Zielplan läuft)" if skipped_swing else ""
-            return none(f"kein Depotwert unter Klasse B (Score < {cfg['score_b']}) oder mit Prüf-/Reduzieren-Signal{extra}.")
+            return none(f"es gibt keinen geeigneten Depotwert unter Klasse B (Score < {cfg['score_b']}) oder mit Prüf-/Reduzieren-Signal{extra}.")
         if not targets:
-            return none(f"kein Depot-/Watchlist-/Scanner-Ziel mit Kaufsignal und ausreichendem CRV ab Klasse A (Score ≥ {cfg['score_a']}).")
+            return none(f"es gibt kein Depot-, Watchlist- oder Scanner-Ziel mit bestätigtem Kaufsignal, ausreichendem CRV und Klasse A (Score ≥ {cfg['score_a']}).")
         sources.sort(key=lambda x: (x[0], x[1]))
         targets.sort(key=lambda x: -x[0])
         reasons = []
@@ -7585,7 +7675,7 @@ class StockMonitor(hass.Hass):
                            f"(≈ {self._fmt_eur(proceeds, decimals=0)}, {tax_txt}), um {t_it.get('name', t_t)} ({t_t}, WATCHLIST, Score {t_sc}, Kaufsignal) "
                            f"zu kaufen; {why}.")
                 return {'none': False, 'line': line, 'ai_note': ai_note, 'source': s_t, 'target': t_t}
-        return none((reasons[0] + ".") if reasons else "kein passendes Paar gefunden.")
+        return none(("Voraussetzungen nicht erfüllt: " + reasons[0] + ".") if reasons else "die geprüften Depot- und Zielwerte bilden kein wirtschaftlich geeignetes Paar.")
 
     def build_morning_briefing(self, evaluated_items: dict, scanner_opps: list[dict] | None = None) -> str:
         now=datetime.now(); budget,tranche=self.get_budget_and_tranche(); reserve=self.get_cash_reserve_pct()
@@ -7645,10 +7735,10 @@ class StockMonitor(hass.Hass):
             if pct>=self.sector_limit_pct:clusters.append(f"Sektor {sector} {self._fmt_pct(pct,signed=False)}")
         capital=["#### 1. 📊 Depot & Markt",
                  f"- {self._market_indices_briefing()} · Marktampel {'⚠️ Vorsicht' if self.market_cautious else '✅ Normal'}",
-                 f"- Depot {self._fmt_eur(depot_val)} · G&V {self._fmt_signed_eur(depot_val-cost)} · Cash {self._fmt_eur(budget)} · Reserve {self._fmt_pct(reserve*100,signed=False)}",
+                 f"- Depot {self._fmt_eur(depot_val)} · G&V {self._fmt_signed_eur(depot_val-cost)}",
                  f"- Investierbar {self._fmt_eur(investable)} · Max. Kauftranche {self._fmt_eur(tranche) if tranche > 0 else 'nicht gesetzt (Investierbar gilt)'} · Anlagestil {self.get_investment_style()}",
                  '- Klumpen- und Sektor-Check: '+ ('; '.join(clusters) if clusters else 'Keine Warnschwelle überschritten.'),
-                 '- **Depot-Tagesveränderung:** '+self._portfolio_day_change(evaluated_items,last_completed=True)]
+                 '- **Depot-Tagesveränderung:** '+self._portfolio_day_change(evaluated_items,last_completed=True).split(' · ', 1)[0]]
         scanner=['#### 7. 🔭 Scanner-Fokus']
         for o in (scanner_opps or [])[:3]:
             t=o.get('ticker'); link=f" [➕](#add-{t})" if t not in self.watchlist else ''
@@ -7685,7 +7775,7 @@ class StockMonitor(hass.Hass):
         portfolio = ['#### 6. 🎯 Portfoliooptimierung',
                      rebalance['line']]
         if str(self.get_state('input_boolean.stock_show_fifo') or '').lower() == 'on':
-            portfolio += [''] + (tax_ideas if tax_ideas else ['- 💶 Steueroptimierung: keine wirtschaftlich begründete zusätzliche Maßnahme.'])
+            portfolio += [''] + (tax_ideas if tax_ideas else ['- 💶 **Steueroptimierung:** Keine wirtschaftlich begründete zusätzliche Maßnahme.'])
         self.last_gemini_portfolio_review=review
         self.last_briefing_compact_md='### Heute zu tun\n\n'+'\n'.join((d_actions+w_actions)[:3] or ['- ✅ Nichts zu tun.'])
         return self._normalize_briefing_markdown(self._de_display_text('\n\n'.join('\n'.join(c) for c in (
@@ -7701,8 +7791,9 @@ class StockMonitor(hass.Hass):
         for head in ("#### 5. Scanner-Fokus", "#### 6. KI-Zweitmeinung",
                      "#### 7. Scanner-Fokus", "#### 8. KI-Zweitmeinung",
                      "#### 7. 🔭 Scanner-Fokus", "#### 8. 🤖 KI-Zweitmeinung"):
-            text = re.sub(re.escape(head) + r"\n.*?(?=\n#### \d+\. |\Z)",
-                          head + "\n" + self.ABO_LOCK_MD + "\n", text, flags=re.S)
+            head_pattern = re.escape(head).replace(r"\.", r"(?:\.|&#46;)")
+            text = re.sub(head_pattern + r"\n.*?(?=\n#### \d+(?:\.|&#46;) |\Z)",
+                          head.replace(". ", "&#46; ", 1) + "\n" + self.ABO_LOCK_MD + "\n", text, flags=re.S)
         text = text.replace(" ↔️ KI/Regelwerk unterschiedlich – bitte prüfen.", "")
         return re.sub(r"\n{3,}", "\n\n", text)
 
@@ -7716,6 +7807,9 @@ class StockMonitor(hass.Hass):
         # HTML-<details>-Block in eine Zeile falten. Die Struktur hier wieder
         # explizit herstellen, ohne normale Gedankenstriche in Fließtext zu ändern.
         text = re.sub(r"(?m)^1\.\s+(?=🎯 Portfoliooptimierung)", "#### 6. ", text)
+        # Encode the dot as an HTML entity to prevent Markdown's list parser
+        # from restarting selected headings (2, 4, 6) at "1.".
+        text = re.sub(r"(?m)^(####\s+)([1-9])\.\s+", r"\1\2&#46; ", text)
         text = re.sub(r"[ \t]+(?=#{3,6}\s)", "\n\n", text)
         text = re.sub(r"[ \t]+(?=\d+\.\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️))", "\n", text)
         text = re.sub(r"[ \t]+(?=-\s+(?:\*\*|🔴|🟠|🟢|🎯|✅|⚠️|🛑))", "\n", text)
