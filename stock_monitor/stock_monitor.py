@@ -1,4 +1,4 @@
-# StockMonitor v0.8.4
+# StockMonitor v0.8.5
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -48,11 +48,12 @@ from license_client import LicenseClient
 from ntfy_notifier import NtfyNotifier
 from broker_utils import parse_broker_float, parse_tx_datetime, stable_transaction_id, broker_header_signature, broker_namespace
 import sm_paths
+import sm_briefing_review
 
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.4"
+    BUILD_VERSION = "0.8.5"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -6870,342 +6871,298 @@ class StockMonitor(hass.Hass):
             parts.append("Aktuelle Nachrichtenlage nicht verifiziert.")
         return " ".join(parts)
 
+    def _briefing_review_candidates(self, evaluated_items, depot_tickers, watchlist_tickers):
+        """Rank two separate candidate pools, keeping the comparison reproducible.
+
+        Scores are prioritisation heuristics, NOT forecasts or trade signals.
+        The risk list only includes holdings; chance list also accepts scanner
+        equities and explicitly does not require an immediate buy signal.
+        """
+        scanner = {t: it for t, it in (getattr(self, 'scanner_evaluated_items', {}) or {}).items()
+                   if isinstance(it, dict)}
+        source = {**scanner, **evaluated_items}  # portfolio snapshots take precedence
+        risks, opportunities = [], []
+        for tk in dict.fromkeys(depot_tickers + watchlist_tickers + list(scanner)):
+            it = source.get(tk)
+            if not isinstance(it, dict):
+                continue
+            holding = tk in depot_tickers
+            if it.get('is_etf') or self._is_etf_ticker(tk):
+                continue
+            # Opportunity stories are equities, not crypto coins. Actual miners
+            # remain stocks and are recognised by _is_crypto_symbol.
+            crypto = self._is_crypto_symbol(tk)
+            if crypto and not holding:
+                continue
+            sig = it.get('signal') or {}
+            deep = it.get('deep_fin') or {}
+            fund = it.get('fundamentals') or {}
+            score = self._finite_number((it.get('pillars') or {}).get('total'), 0)
+            weight = self._finite_number(it.get('weight_pct'), 0) if holding else 0
+            if holding and not weight:
+                weight = 0  # Unknown weight must never imply a positive exposure.
+            price = self._finite_number(it.get('price'))
+            stop = self._finite_number(it.get('active_stop_loss') or sig.get('active_stop_loss'))
+            stop_gap = max(0., (price - stop) / price * 100) if price and price > 0 and stop and stop > 0 else None
+            dilution = self._finite_number(deep.get('dilution_yoy_pct'))
+            fcf = self._finite_number(deep.get('fcf') if deep.get('fcf') is not None else fund.get('free_cashflow'))
+            debt = self._finite_number(fund.get('total_debt'))
+            cash = self._finite_number(fund.get('total_cash'))
+            growth = self._finite_number(fund.get('revenue_growth'))
+            forward_pe = self._finite_number(fund.get('forward_pe'))
+            crv = self._finite_number(it.get('rr_ratio'))
+            fair = it.get('fair_value') or {}
+            dcf = self._finite_number(fair.get('dcf_fair_value_eur')) if self._has_intrinsic_fair_value(fair) else None
+            sector = self.get_sector(tk)
+            critical = bool(holding and (int(sig.get('sell_stage') or 0) == 4 or
+                              sig.get('sell_category') in ('strategic', 'reduce') or
+                              (weight and weight > self.max_position_weight) or sig.get('veto_reason')))
+            # No single factor (especially weight) determines the risk winner.
+            risk_rank = (min(30, weight * 1.25) + max(0, 70 - score) * 0.28 +
+                         (8 if fcf is not None and fcf < 0 else 0) +
+                         (7 if debt is not None and cash is not None and debt > cash else 0) +
+                         min(12, max(0, dilution or 0) / 4) +
+                         (7 if stop_gap is not None and stop_gap <= 8 else 0) +
+                         (12 if critical else 0) +
+                         (4 if it.get('days_to_earnings') is not None and 0 <= it['days_to_earnings'] <= 14 else 0))
+            # CRV is only setup reward/risk, never a 6–12m return estimate.
+            opportunity_rank = (score * .65 +
+                                min(12, max(0., growth or 0.) * 30) +
+                                min(8, max(0., (crv or 0.) - 1) * 3) +
+                                (6 if dcf and price and dcf > price else 0) +
+                                (3 if forward_pe is not None and 0 < forward_pe < 30 else 0) +
+                                (4 if it.get('days_to_earnings') is not None and 0 <= it['days_to_earnings'] <= 30 else 0))
+            rec = {'ticker': tk, 'item': it, 'sector': sector, 'crypto': crypto,
+                   'critical': critical, 'rank': risk_rank if holding else opportunity_rank,
+                   'weight': weight, 'stop_gap': stop_gap, 'dilution': dilution,
+                   'fcf': fcf, 'debt': debt, 'cash': cash,
+                   'growth': growth, 'forward_pe': forward_pe, 'crv': crv,
+                   'dcf': dcf, 'price': price, 'score': score,
+                   'source': 'Depot' if holding else ('Watchlist' if tk in watchlist_tickers else 'Scanner')}
+            if holding:
+                risks.append(rec)
+            if not crypto:
+                opp = dict(rec, rank=opportunity_rank)
+                opportunities.append(opp)
+        return (sm_briefing_review.shortlist(risks, preserve_critical=True),
+                sm_briefing_review.shortlist(opportunities))
+
+    def _briefing_review_evidence(self, candidate):
+        """Only numeric values explicitly sent to Gemini may reappear as facts."""
+        tk = candidate['ticker']
+        it = candidate['item']
+        sig = it.get('signal') or {}
+        allowed = {'%': [], '€': [], 'Stück': [], 'Coins': []}
+        def val(label, number, unit='', decimals=2):
+            n = self._finite_number(number)
+            if n is None:
+                return None
+            if unit in allowed:
+                allowed[unit].append(n)
+            return f"{label} {self._fmt_de_number(n, decimals=decimals)}{(' ' + unit) if unit else ''}"
+        pieces = [f"{tk} [{candidate['source']}] {it.get('name', tk)}",
+                  f"Sektor {candidate['sector']}",
+                  f"Regelwerk {it.get('recommendation') or self._compact_signal_label(it, candidate['source'] == 'Depot')}",
+                  f"Sperre {sig.get('veto_reason') or 'keine'}"]
+        fields = [('Kurs',candidate['price'],'€'),('Depotwert',it.get('pos_value'),'€'),
+                  ('Depotgewicht',self._finite_number(it.get('weight_pct')) if candidate['source']=='Depot' else None,'%'),
+                  ('Stopp',it.get('active_stop_loss') or sig.get('active_stop_loss'),'€'),
+                  ('Stopp-Abstand',candidate['stop_gap'],'%'),('Score',candidate['score'],'/100'),
+                  ('Setup-CRV',candidate['crv'],':1'),('Modell-DCF',candidate['dcf'],'€'),
+                  ('Aktienzahlveränderung 1J',candidate['dilution'],'%'),
+                  ('Free Cashflow (Einheit ungeprüft)',candidate['fcf'],''),
+                  ('Cash (Einheit ungeprüft)',candidate['cash'],''),
+                  ('Schulden (Einheit ungeprüft)',candidate['debt'],''),
+                  ('Umsatzwachstum letztes Quartal ggü. Vorjahresquartal',
+                   candidate['growth'] * 100 if candidate['growth'] is not None else None,'%'),
+                  ('Forward-KGV',candidate['forward_pe'],'')]
+        for label, number, unit in fields:
+            entry = val(label, number, unit)
+            if entry is not None:
+                pieces.append(entry)
+        sh = self._finite_number((self.watchlist.get(tk) or {}).get('shares'))
+        if candidate['source'] == 'Depot' and sh is not None:
+            pieces.append(val('Bestand', sh, 'Coins' if candidate['crypto'] else 'Stück', 4))
+        qty = self._finite_number(sig.get('reduce_qty'))
+        if candidate['source'] == 'Depot' and qty is not None:
+            pieces.append(val('Verkaufsmenge laut Regelwerk', qty, 'Coins' if candidate['crypto'] else 'Stück', 4))
+        zone = self._display_buy_zone(it)
+        if zone is not None:
+            pieces.append(val('Kaufzone', zone, '€'))
+        if candidate['source'] == 'Depot':
+            pieces.append(f"Verkaufssignal: {sig.get('sell_category') or 'keines'}, Stufe {int(sig.get('sell_stage') or 0)}")
+        events = self._get_active_catalysts_for_ticker(tk, it.get('days_to_earnings'))[:2]
+        for ev in events:
+            pieces.append(f"Ereignis: {ev.get('date','?')} – {str(ev.get('title') or '')[:90]}")
+        try:
+            news = [n for n in self._get_feed_news_7d(tk)
+                    if n.get('date') and n.get('source') and n.get('headline')
+                    and self._news_relates_to_ticker(tk, it.get('name',''), n['headline'])][:2]
+            for n in news:
+                pieces.append(f"Titelbezogene News: {n['date']}/{n['source']}: {str(n['headline'])[:110]}")
+        except Exception:
+            pass
+        return ' | '.join(pieces), allowed
+
+    def _briefing_review_action(self, selected, kind):
+        """Use rule-based permissions and quantities rather than AI trade text."""
+        c = selected
+        tk, it = c['ticker'], c['item']
+        sig = it.get('signal') or {}
+        stop = self._finite_number(it.get('active_stop_loss') or sig.get('active_stop_loss'))
+        stop_note = f" · Stopp {self._fmt_eur(stop)}" if stop and stop > 0 else ''
+        if kind == 'risk':
+            held = self._finite_number((self.watchlist.get(tk) or {}).get('shares'), 0)
+            qty = self._finite_number(sig.get('reduce_qty'))
+            unit = 'Coins' if c['crypto'] else 'Stück'
+            if int(sig.get('sell_stage') or 0) == 4:
+                n = min(held, qty if qty is not None and qty > 0 else held)
+                return (f"Verkaufssignal: {self._fmt_de_number(n, decimals=4, trim=True)} {unit} laut Positionsplan verkaufen{stop_note}."
+                        if n > 0 else f"Verkaufssignal beachten; Positionsplan umsetzen{stop_note}.")
+            if sig.get('sell_category') in ('strategic', 'reduce'):
+                n = min(held, qty) if qty and qty > 0 and held else None
+                return (f"Nur gemäß Regelwerk {self._fmt_de_number(n, decimals=4, trim=True)} {unit} reduzieren{stop_note}."
+                        if n else f"Reduzierung erst mit bestätigter Regelwerk-Menge{stop_note}.")
+            if sig.get('sell_category') == 'review':
+                return f"Prüfsignal beachten; ohne neues Verkaufssignal keine Order{stop_note}."
+            return f"Position gemäß Regelwerk halten; ohne Verkaufssignal keine Reduzierung{stop_note}."
+        role = str((it.get('vol_profile') or {}).get('role') or 'Core')
+        cfg = style_config(self.get_investment_style())
+        min_crv = float(cfg['crv_swing' if role == 'Swing' else 'crv_core'])
+        score = self._finite_number((it.get('pillars') or {}).get('total'))
+        crv = self._finite_number(it.get('rr_ratio'))
+        eligible = bool(sig.get('is_buy') and not sig.get('veto_reason')
+                        and int(sig.get('sell_stage') or 0) != 4
+                        and score is not None and score >= cfg['score_a']
+                        and crv is not None and crv >= min_crv)
+        if eligible:
+            try:
+                plan = self._executable_plan(tk) or {}
+                stages = plan.get('stages') or []
+                if stages:
+                    first = stages[0]
+                    return (f"Kauf nur laut Plan: {self._fmt_de_number(first['qty'], decimals=4, trim=True)} Stück "
+                            f"bei {self._fmt_eur(first['limit'])}; Budget- und Positionslimits gelten.")
+            except Exception:
+                pass
+            return "Kaufsignal vorhanden, aber kein bestätigter ausführbarer Kaufplan; vormerken."
+        blocker = sig.get('veto_reason')
+        return (f"Vormerken/Trigger: Kein Kauf ohne freigegebenes Regelwerk-Kaufsignal"
+                f" und erfüllte Score-/CRV-/Risikohürden. Sperre: {blocker}." if blocker else
+                "Vormerken/Trigger: Aktuell kein Kauf; Einstieg erst bei bestätigtem Regelwerk-Signal und erfüllten Hürden.")
+
     def _generate_gemini_portfolio_review(
-        self,
-        evaluated_items: dict,
-        depot_tickers: list[str],
-        watchlist_tickers: list[str],
-        news_items: list[dict],
-        total_depot_value: float,
-        available_budget: float,
-        investable_budget: float,
-        reserve_eur: float,
-        reserve_pct: float,
+        self, evaluated_items: dict, depot_tickers: list[str],
+        watchlist_tickers: list[str], news_items: list[dict],
+        total_depot_value: float, available_budget: float,
+        investable_budget: float, reserve_eur: float, reserve_pct: float,
         rebalance_note: str = "",
     ) -> str:
         if not self._has_ai_access_configured():
             self._briefing_ai_error = "Kein konfigurierter KI-Zugang"
             return "*KI-Zweitmeinung deaktiviert (KI-Zugang fehlt).*"
-
         allowed_ai, ai_msg = self.license_client.consume_ai_quota(units=1, feature_name="briefing_portfolio_review")
         if not allowed_ai:
             self._briefing_ai_error = str(ai_msg or "KI-Kontingent/Lizenz nicht verfügbar")[:110]
             return self._ai_block_msg(ai_msg)
         if self.gemini_api_key:
             self.license_client.sync_ai_usage_to_server(feature_name="briefing_portfolio_review", units=1)
-
-        lines_ctx = []
-        over_notes = []
-        micro_notes = []
-        eth_sizing_note = ""
-        ai_disk = self._load_gemini_disk_cache()
-        crypto_val = 0.0
-        risk_evidence = []
-        for t in depot_tickers + watchlist_tickers:
-            it = evaluated_items.get(t)
-            if not it:
-                continue
-            grp = "DEPOT" if t in depot_tickers else "WATCHLIST"
-            cfg_t = self.watchlist.get(t, {})
-            sh_t = float(cfg_t.get("shares", 0) or 0)
-            pv_t = float(it.get("pos_value") or 0.0)
-            w_t = float(it.get("weight_pct") or 0.0)
-            w_str = f", Wert {self._fmt_eur(pv_t, decimals=0)}, Gewicht {self._fmt_pct(w_t, signed=False)}" if pv_t > 0 else ""
-            fv = it.get("fair_value")
-            fv_str = f", DCF {self._fmt_eur(fv['base'])} ({self._fmt_pct(fv['diff_pct'], decimals=0)})" if self._has_intrinsic_fair_value(fv) else ""
-            sig = it.get("signal") or {}
-            earn_d = it.get("days_to_earnings")
-            earn_s = f", Earnings in {earn_d}T" if earn_d is not None else ""
-            is_crypto_t = self._is_crypto_symbol(t)
-            asset_cls = "Krypto (Coin)" if is_crypto_t else ("ETF" if (it.get("is_etf") or self._is_etf_ticker(t)) else "Aktie")
-            if is_crypto_t and t in depot_tickers:
-                crypto_val += pv_t
-            min_amt_t = float(self.minimum_order_amount(t) or 0.0)
-            micro_s = ""
-            if t in depot_tickers and 0 < pv_t < min_amt_t:
-                micro_s = f" | KLEINSTPOSITION (unter Mindestbetrag je Order {self._fmt_eur(min_amt_t, decimals=0)})"
-                micro_notes.append(t)
-            ki_v, _, ki_ts = self._ai_cache_values(t, ai_disk)
-            ki_s = (f" | KI-Einzelanalyse: {self._localize_ai_verdict(ki_v)}" if ki_v and ki_ts and (time.time() - float(ki_ts)) <= 3 * 86400 else "")
-            lines_ctx.append(
-                f"- [{grp}] {it['name']} ({t}) | Klasse: {asset_cls}{micro_s} | Modus: {it['vol_profile']['role']} | Kurs: {self._fmt_eur(it['price'])}{w_str} | "
-                f"Score: {it['pillars']['total']}/100 (Klasse B ab {style_config(self.get_investment_style())['score_b']}, Klasse A ab {style_config(self.get_investment_style())['score_a']}) | "
-                f"CRV: {self._fmt_de_number(it['rr_ratio'], decimals=1)}:1{fv_str}{earn_s} | Sperrgrund: {sig.get('veto_reason') or 'keins'} | Regelwerk: {it['recommendation']}{ki_s}"
-            )
-            if grp == "DEPOT" and not micro_s:
-                fund = it.get("fundamentals") or {}
-                deep = it.get("deep_fin") or {}
-                fields = (("FCF", deep.get("fcf") if deep.get("fcf") is not None else fund.get("free_cashflow")),
-                          ("operativer Cashflow", deep.get("ocf")), ("Cash", fund.get("total_cash")),
-                          ("Schulden", fund.get("total_debt")), ("Debt/Equity", fund.get("debt_to_equity")),
-                          ("Forward-KGV", fund.get("forward_pe")), ("Kurs/Umsatz", fund.get("price_to_sales")),
-                          ("operative Marge", fund.get("operating_margins")),
-                          ("Verwässerung 1J %", deep.get("dilution_yoy_pct")),
-                          ("Verwässerung 3J %", deep.get("dilution_3y_pct")))
-                details = [f"{label}={self._fmt_de_number(value, decimals=2)}" for label, value in fields
-                           if self._finite_number(value) is not None]
-                stop = self._finite_number(it.get("active_stop_loss") or sig.get("active_stop_loss"))
-                sell_qty = self._finite_number(sig.get("reduce_qty"))
-                position_plan = (f"Signal={self._compact_signal_label(it, True)}; Bestand={self._fmt_de_number(sh_t, decimals=4, trim=True)} Stück; "
-                                 f"Stopp={self._fmt_eur(stop) if stop else 'unbekannt'}; "
-                                 f"Regelwerk-Verkaufsmenge={self._fmt_de_number(sell_qty, decimals=4, trim=True) if sell_qty else 'nicht hinterlegt'}")
-                evidence = f"- {t}: {position_plan}; Fundamentaldaten (Währungen/Perioden ggf. verschieden): {', '.join(details) or 'nicht verfügbar'}"
-                events = self._get_active_catalysts_for_ticker(t, it.get("days_to_earnings"))[:2]
-                if events:
-                    evidence += "; Ereignisse: " + "; ".join(f"{x.get('date','')}: {str(x.get('title') or '')[:70]}" for x in events)
-                fresh_news = [n for n in self._get_feed_news_7d(t)
-                              if self._news_relates_to_ticker(t, it.get('name') or '', n.get('headline') or '')][:2]
-                if fresh_news:
-                    evidence += "; News: " + "; ".join(f"{n.get('date','')}/{n.get('source','Quelle fehlt')}: {str(n.get('headline') or '')[:80]}" for n in fresh_news)
-                else:
-                    evidence += "; News: keine belegten aktuellen Meldungen"
-                risk_evidence.append(evidence[:650])
-            max_w_set = float(getattr(self, "max_position_weight", 25.0) or 25.0)
-            if pv_t > 0 and total_depot_value > 0 and it["price"] > 0 and not it.get("is_etf"):
-                limit_eur = total_depot_value * max_w_set / 100.0
-                excess_eur = max(0.0, pv_t - limit_eur)
-                if excess_eur >= 1.0:
-                    excess_qty = round(excess_eur / float(it["price"]), 4)
-                    unit = "Coins" if self._is_crypto_symbol(t) else "Stück"
-                    over_notes.append(
-                        f"{it['name']} ({t}): {self._fmt_eur(pv_t, decimals=0)} = {self._fmt_pct(w_t, signed=False)} des Depots, "
-                        f"Limit {self._fmt_pct(max_w_set, decimals=0, signed=False)} = {self._fmt_eur(limit_eur, decimals=0)}, "
-                        f"Überhang {self._fmt_eur(excess_eur, decimals=0)} bzw. ca. {self._fmt_de_number(excess_qty, decimals=4, trim=True)} {unit}."
-                    )
-
-        eth_sizing_note = ("POSITIONEN ÜBER DEM LIMIT: " + " ".join(over_notes)) if over_notes else ""
-        crypto_pct = (crypto_val / total_depot_value * 100.0) if total_depot_value > 0 else 0.0
-        _, tranche_ctx = self.get_budget_and_tranche()
-        news_ctx = [f"- [{', '.join(n['tickers'])}] ({n['relevance']}) {n['title']}" for n in news_items]
-        for t in depot_tickers:
-            try:
-                for n in self._get_feed_news_7d(t)[:2]:
-                    if n.get('headline') and self._news_relates_to_ticker(t, (evaluated_items.get(t) or {}).get('name') or '', n['headline']):
-                        news_ctx.append(f"- [DEPOT {t}] {n.get('date','')} · {n['headline']} · {n.get('source','Quelle unbekannt')}")
-            except Exception:
-                continue
-        scanner_extra = {t: it for t,it in (getattr(self,'scanner_evaluated_items',{}) or {}).items()
-                         if isinstance(it,dict) and t not in depot_tickers and t not in watchlist_tickers}
-        for t,it in sorted(scanner_extra.items(), key=lambda x: -float((x[1].get('pillars') or {}).get('total') or 0))[:12]:
-            sig = it.get('signal') or {}
-            lines_ctx.append(f"- [SCANNER] {it.get('name',t)} ({t}) | Score {it.get('total_score') or (it.get('pillars') or {}).get('total')} | CRV {it.get('rr_ratio')} | Kaufbarkeit: {'Kaufsignal' if sig.get('is_buy') and not sig.get('veto_reason') else 'Beobachten/Gesperrt'} | Sperre {sig.get('veto_reason') or 'keine'}")
-        valid_tickers = set(depot_tickers + watchlist_tickers + list(scanner_extra))
-        previous_briefing = self._load_typed_json(self._get_briefing_cache_path(), dict, {}) or {}
-        previous_notes = str(previous_briefing.get('markdown') or '')
-        previous_day = str(previous_briefing.get('updated_at') or '')
-        # Nur die beiden historischen KI-Aussagen übergeben, nicht das gesamte
-        # Depotbriefing als redundanten Prompt-Kontext.
-        prior_ai = re.split(r'####\s+\d+(?:\.|&#46;)\s+', previous_notes.split('KI-Zweitmeinung',1)[-1], maxsplit=1)[0][:2000] if 'KI-Zweitmeinung' in previous_notes else ''
-
-        # Long prompts with search + forced JSON can exhaust the proxy's response
-        # deadline while per-ticker AI continues to work. Limit only auxiliary
-        # context, not the rules, and retry once without grounding if necessary.
-        lines_ctx = [line[:480] for line in lines_ctx[:65]]
-        news_ctx = [line[:230] for line in news_ctx[:12]]
-        prompt = (
-            "Du bist ein eigenständiger, kritischer Portfoliomanager für StockMonitor.\n"
-            "DEINE AUFGABE: Wiederhole NICHT bloß die StockMonitor-Daten! Bewerte eigenständig, decke blinde Flecken auf und widersprich dem Regelwerk ausdrücklich, wenn es zu starr oder einseitig urteilt.\n\n"
-            "STRENGE REGELN:\n"
-            "1. Keine Wiederholungen: Jeder Block hat seinen eigenen Schwerpunkt, keine Sätze oder Titel mehrfach nennen.\n"
-            "2. Größtes aktuelles Verlustrisiko: Wähle AUSSCHLIESSLICH Depotpositionen. Wäge gemeinsam gegeneinander ab: Positionsgewicht und absoluten Positionswert im Depot, plausiblen Kursrückgang mit konkretem Auslöser und dessen Einfluss auf das Gesamtportfolio, Cashflow/Bilanz/Ergebnisqualität, Bewertung, Verwässerungs- und Finanzierungsrisiko, bevorstehende Ereignisse sowie datierte relevante Nachrichten. "
-            "Vergleiche mindestens zwei materielle Kandidaten im Hinblick auf Schwere und Wahrscheinlichkeit; das größte Gewicht allein entscheidet NICHT. Im Antworttext kurz begründen, warum dieses Risiko gegenüber anderen überwiegt. Ohne belegte Annahmen weder Verlustprozente noch Euro-Schäden erfinden; fehlende Kennzahlen und Nachrichten sind Datenlücken, kein Beleg für ein negatives Szenario. "
-            "Die Handlung muss dem tatsächlichen Regelwerk-Signal und Positionsplan entsprechen: kein Verkauf bei bloßem Halten, keine höhere Verkaufsmenge als im Signal, keine erfundene Stopp- oder Kaufmarke. "
-            "Ein Klumpen-, Gewichts- oder Sektorrisiko ist NUR erlaubt, wenn der Block POSITIONEN ÜBER DEM LIMIT existiert; sonst wähle zwingend ein anderes Risiko.\n"
-            "3. Größtes realistisches Kurspotenzial über 6–12 Monate: Wähle eine Aktie aus Depot, Watchlist ODER Scanner anhand belegbarer 6–12-Monats-Treiber, Bewertung, CRV und Katalysatoren. Quantitative Renditeversprechen nur mit nachvollziehbarem Bezug auf bereitgestellte Kurs-/Bewertungsdaten, sonst qualitative Einordnung. "
-            "Trenne ausdrücklich Potenzial von Kaufbarkeit: starkes Kurspotenzial bedeutet ohne Regelwerk-Kaufsignal, Score/CRV- und Risikohürden KEINE Kaufempfehlung.\n"
-            "Handlungen nennen nur, was der Anleger konkret tun soll (Limit, Stopp, Stückzahl, Bedingung) – niemals Aufforderungen zum Recherchieren, Googeln oder News-/Analysten-Prüfen.\n"
-            "4. Abweichende Einschätzung: Wo widersprichst du dem Regelwerk tatsächlich (z. B. ein zu strenges Veto bei einer Turnaround-Chance oder eine zu passive Halten-Einstufung)? Wenn es keine echte Abweichung gibt, begründe das ehrlich.\n"
-            f"5. Konzentrationswarnung vs. Verkaufsempfehlung: Es gelten AUSSCHLIESSLICH die Limits aus den Einstellungen – Max. Positionsgewicht {self._fmt_pct(float(getattr(self, 'max_position_weight', 25.0) or 25.0), decimals=0, signed=False)}, Sektor-Limit {self._fmt_pct(float(getattr(self, 'sector_limit_pct', 30.0) or 30.0), decimals=0, signed=False)}. Nenne keine anderen Prozentgrenzen und sprich nur dann von Klumpenrisiko, wenn eine Position oder ein Sektor das Limit überschreitet. Ein Limit ist eine Nachkauf- und Konzentrationsgrenze, kein automatischer Verkaufsauftrag. Überhänge stehen unter POSITIONEN ÜBER DEM LIMIT; fehlt dieser Block, ist keine Position über dem Limit.\n"
-            "6. News-Check: Nutze ausschließlich bereitgestellte datierte NEWS, die ausdrücklich die gewählte Gesellschaft betreffen; Suchtreffer über andere Unternehmen sind kein Beleg für diesen Titel. Ohne passende News kein Kaufsignal aus Nachrichten ableiten.\n"
-            "7. Risikowahl und Chancenwahl auf den aktuellen Datenstand stützen. Format pro Punkt: fette Titelzeile, eine Textzeile, danach → Handlung. Keine künstlichen 'Unverändert seit'-Datumsangaben. "
-            "Die Handlung muss konkret sein (was, wie viel, bei welchem Kurs oder welcher Bedingung); allgemeine Formeln wie 'Kursmarken und Risiko prüfen' sind verboten. "
-            "Der Titel nennt genau den Titel, um den es im Text geht; betrifft der Punkt mehrere Titel, nenne das Thema (z. B. 'Klumpenrisiko Defense').\n\n"
-            "8. Formatiere alle sichtbaren Zahlen deutsch: Dezimalkomma, Tausenderpunkt, Leerzeichen vor € und %.\n"
-            "9. Anlageklasse: Maßgeblich ist ausschließlich 'Klasse' in POSITIONEN. Aktien von Krypto-Minern, Rechenzentren oder Krypto-Infrastruktur "
-            "(z. B. IREN) sind Aktien und zählen NICHT zur Krypto-Quote. Die Krypto-Quote steht im KONTEXT; nenne keine andere.\n"
-            "10. Eine Handlung je Titel: Steht bei einem Titel 'KI-Einzelanalyse', darf deine Handlung dieser Einstufung nicht widersprechen "
-            "(z. B. bei 'Beobachten' kein fester Kaufauftrag, sondern Trigger/Bedingung). Stückzahlen nur passend zum Bestand oder zur Kauftranche.\n"
-            "11. Zahlen (Prozent, Kurse, Stückzahlen, Verwässerung) nur nennen, wenn sie in POSITIONEN/KONTEXT stehen oder den bereitgestellten NEWS eindeutig zugeordnet sind; nichts schätzen.\n"
-            "12. Titel ohne interne Begriffe wie 'News-Filter', 'Regelwerk-Filter', 'Score-Filter' oder JSON-Feldnamen.\n"
-            "13. Titel mit KLEINSTPOSITION sind für das Depot unerheblich: erwähne sie weder als Risiko, Chance noch Abweichung.\n"
-            f"14. {self._style_ai_instruction()}\n\n"
-            f"KONTEXT: Depot {self._fmt_eur(total_depot_value, decimals=0)}, Cash {self._fmt_eur(available_budget, decimals=0)} "
-            f"(Reserve {self._fmt_pct(reserve_pct, decimals=0, signed=False)} = {self._fmt_eur(reserve_eur, decimals=0)}, "
-            f"frei investierbar {self._fmt_eur(investable_budget, decimals=0)}). "
-            f"Kauftranche {self._fmt_eur(tranche_ctx, decimals=0)}. Krypto-Quote (nur echte Coins) {self._fmt_pct(crypto_pct, decimals=1, signed=False)}.\n"
-            + (f"{eth_sizing_note}\n\n" if eth_sizing_note else "\n")
-            + "POSITIONEN:\n" + "\n".join(lines_ctx) + "\n\n"
-            + "VERTIEFTER DEPOT-RISIKOVERGLEICH (fehlende Felder nicht schätzen):\n" + "\n".join(risk_evidence) + "\n\n"
-            + (f"UMSCHICHTUNGS-KANDIDAT (Vorauswahl des Regelwerks): {rebalance_note}\n"
-               "Beurteile diesen Vorschlag eigenständig. Der ERSTE Eintrag in 'actions' muss mit 'Umschichtung:' beginnen und klar "
-               "'sinnvoll' oder 'nicht sinnvoll' sagen, mit 1 Satz Begründung (Steuern, Gebühren, These, Timing).\n\n" if rebalance_note else "")
-            + f"VORHERIGES BRIEFING ({previous_day}):\n{prior_ai or 'Kein Vorbericht.'}\n\n"
-            "VORAB GESAMMELTE NEWS:\n" + ("\n".join(news_ctx) if news_ctx else "- Keine verifizierten neuen Nachrichten vorliegend -") + "\n\n"
-            "Antworte AUSSCHLIESSLICH als gültiges JSON-Objekt (ohne Nummerierung in den Strings von 'actions'):\n"
-            "{\n"
-                '  "overlooked_risk": {"ticker": "DEPOT-TICKER", "title": "Kurze Überschrift (max. 6 Wörter), die das Risiko benennt", "text": "Vergleichend begründetes Risiko (2-3 Sätze: Gewicht, plausibler Kurstreiber, Fundamentaldaten/Bewertung/Verwässerung/Finanzierung, Termine/News, Gesamteinfluss; Lücken offenlegen)", "action": "Regelwerkkonforme konkrete Handlung mit vorhandener Menge/Stoppmarke oder Halten-Bedingung"},\n'
-            '  "underestimated_chance": {"ticker": "DEPOT/WATCHLIST/SCANNER-TICKER", "title": "Kurspotenzial 6–12 Monate", "text": "Belegbare Treiber des Kurspotenzials über 6–12 Monate und wesentliche Risiken (1-2 Sätze)", "action": "Konkrete Handlung in 1 Satz, z. B. Limit/Trigger für den Einstieg"},\n'
-            '  "disagreement": {"ticker": "TICKER_ODER_LEER", "title": "Kurze Überschrift", "text": "Konkreter Widerspruch zum Regelwerk oder ehrliche Bestätigung, falls keine Abweichung besteht", "action": "Konkrete Handlung in 1 Satz"},\n'
-            '  "actions": [\n'
-            '    "Konkrete Handlung 1 mit Marke/Betrag/Bedingung inkl. kurzer News-Einordnung",\n'
-            '    "Konkrete Handlung 2 (nur aufnehmen, wenn wirklich relevant)"\n'
-            "  ]\n"
-            "}"
-        )
-
         try:
-            # Json + Google grounding is not reliable on every proxy/model.
-            # Already loaded headline evidence stays in the prompt; use an
-            # independent non-grounded JSON request first to avoid gateway 504s.
+            risk_list, upside_list = self._briefing_review_candidates(evaluated_items, depot_tickers, watchlist_tickers)
+            candidates = {c['ticker']: c for c in risk_list + upside_list}
+            grounded = {tk: self._briefing_review_evidence(c) for tk, c in candidates.items()}
+            risk_names = [c['ticker'] for c in risk_list]
+            upside_names = [c['ticker'] for c in upside_list]
+            prompt = (
+                "Du bist die kritische KI-Zweitmeinung im StockMonitor-Tagesbriefing. Vergleiche zwei getrennte "
+                "Vorauswahllisten, bevor du einen Gewinner wählst. Keine Nacherzählung der ersten Position.\n"
+                "Verlustrisiko: NUR aus RISIKO_TOP5, anhand Gewicht UND plausibler Verlustschwere, Bilanz, "
+                "Bewertung, Verwässerung, Finanzierung, Ereignissen und datierten titelspezifischen News. "
+                "Vergleiche mindestens zwei namentlich genannte Alternativen und begründe die Rangfolge.\n"
+                "Kurspotenzial: NUR aus POTENZIAL_TOP5, realistische belegbare 6–12-Monats-Treiber, "
+                "Bewertung/Katalysatoren und Gegenrisiken. Vergleiche mindestens zwei andere Kandidaten. "
+                "Trenne 6–12-Monats-Potenzial vom kurzfristigen Setup-CRV und von der heutigen Kaufbarkeit. "
+                "Ein hohes CRV/Score ist KEINE Kurs- oder Renditeprognose.\n"
+                "Vergib je eine Qualität: confirmed (hinreichend belegt), provisional (unsicher) oder "
+                "insufficient (kein belastbarer Kandidat). Bei insufficient Ticker null; kein Rendite-% "
+                "und keine numerische Verlust-%-Prognose. Nur vorhandene Kennzahlen verwenden, keine "
+                "unbelegten Prognosen oder Fremdfirmen-News. Negative, Basis- und positive Szenarien "
+                "sind qualitativ, außer überprüfbare Bewertungsannahmen belegen Zahlen. "
+                "Keine Kauf-/Verkaufsaufträge; Vetos, Stopps, Positionsgrenzen und Regelwerk bleiben bindend. "
+                "Antwort nur JSON nach diesem Schema:\n"
+                '{"risk_ticker":null,"risk_quality":"insufficient","risk_reason":"",'
+                '"risk_comparison":"","risk_negative":"","risk_base":"","risk_positive":"",'
+                '"upside_ticker":null,"upside_quality":"insufficient","upside_reason":"",'
+                '"upside_comparison":"","upside_negative":"","upside_base":"","upside_positive":""}\n'
+                "RISIKO_TOP5: " + ", ".join(risk_names) + "\n"
+                "POTENZIAL_TOP5: " + ", ".join(upside_names) + "\n"
+                "KENNZAHLEN/ANKER (pro Titel; ausschließlich daraus zitieren):\n" +
+                "\n".join(grounded[tk][0] for tk in candidates) + "\n"
+            )
             raw_txt, api_status, _ = self._call_gemini_api(prompt, json_mode=True, enable_search=False)
-            data = self._extract_json_object(raw_txt) if raw_txt else None
-            if not data:
+            raw = self._extract_json_object(raw_txt) if raw_txt else None
+            if not isinstance(raw, dict):
                 reason = str(api_status or 'Leere oder ungültige JSON-Antwort')[:110]
-                self.log(f"KI-Zweitmeinung fehlgeschlagen: {reason}; Antwort vorhanden: {bool(raw_txt)}", level='ERROR')
                 self._briefing_ai_error = reason
                 return f"*KI-Zweitmeinung nicht verfügbar ({reason}); bitte später erneut bewerten.*"
+            # Even if Gemini emits a ticker with insufficient, clear it here.
+            model = sm_briefing_review.normalize_model_selection(raw, risk_names, upside_names)
+            out = []
+            for kind, title, selected_list in (("risk", "⚠️ Größtes aktuelles Verlustrisiko", risk_list),
+                                               ("upside", "🚀 Größtes Kurspotenzial", upside_list)):
+                choice = model[kind]
+                tk, quality = choice['ticker'], choice['quality']
+                # A quality flag cannot excuse a missing two-alternative comparison.
+                others = [c['ticker'] for c in selected_list if c['ticker'] != tk]
+                comp = choice['comparison']
+                compared = [t for t in others if re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', comp, re.I)]
+                if tk and len(compared) < 2:
+                    # Without two explicit comparisons this is NOT a winner.
+                    quality, tk = 'insufficient', None
+                if not tk:
+                    # Strictly no numerical percentages or stale ticker in this branch.
+                    out.append(f"**{title}**\n\n➖ **Kein belastbarer Kandidat** · Qualität: unzureichend. "
+                               "Kein quantifiziertes Szenario darstellbar; fehlende Daten nicht schätzen.")
+                    continue
+                c = next(x for x in selected_list if x['ticker'] == tk)
+                text, allow = grounded[tk]
+                # Comparison may reference other ticker figures; allow anchors
+                # passed for all TOP-5 alternatives, not arbitrary model numbers.
+                for other in selected_list:
+                    if other['ticker'] != tk:
+                        for unit, values in grounded[other['ticker']][1].items():
+                            allow[unit].extend(values)
+                reason = sm_briefing_review.supported_prose(choice['reason'], allow)
+                comparison = sm_briefing_review.supported_prose(comp, allow)
+                if not reason:
+                    reason = 'Datenbasierte Vorauswahl; für ein begründetes Urteil fehlen Vergleichsangaben.'
+                label = '✅ Bestätigt' if quality == 'confirmed' else '⚠️ Vorläufig'
+                name = self._short_company_name(c['item'].get('name', tk))
+                scenario = []
+                for field, tag in (("negative", "Negativ"), ("base", "Basis"), ("positive", "Positiv")):
+                    # No sourced 6–12m forecast anchors exist in the supplied
+                    # snapshot. Scenario percentages are never financial facts.
+                    val = sm_briefing_review.supported_prose(choice[field], {**allow, '%': []})
+                    if val:
+                        scenario.append(f"{tag}: {val}")
+                if not scenario:
+                    scenario = ['Negativ/Basis/Positiv: Keine belastbaren quantifizierten Szenarien.']
+                action = self._briefing_review_action(c, kind)
+                buy_label = ('Kaufsignal mit ausführbarem Kaufplan' if action.startswith('Kauf nur laut Plan:')
+                             else 'Kaufsignal vorhanden, ausführbarer Kaufplan fehlt' if action.startswith('Kaufsignal vorhanden')
+                             else 'Vormerken / Trigger – aktuell kein freigegebener Kauf')
+                buyability = (f"**Kaufbarkeit:** {buy_label}  \n" if kind == 'upside' else '')
+                # Source anchors are visible so the model cannot masquerade as
+                # an independent provider of unsupported financial figures.
+                scenario_label = '6–12-Monats-Szenarien' if kind == 'upside' else 'Risikoszenarien'
+                out.append(f"**{title}**\n\n**{name} ({tk})** · Qualität: {label}  \n"
+                           f"**KI-Begründung:** {reason}  \n"
+                           f"**Vergleich:** {comparison}  \n"
+                           f"**{scenario_label}:** {'; '.join(scenario)}  \n"
+                           f"**Datenbasis:** {text[:1350]}  \n"
+                           + buyability + f"→ **Handlung laut Regelwerk:** {action}")
             self._briefing_ai_error = ''
-
-            def _fmt_single(obj_val, fallback_txt: str, kind: str = "risk") -> str:
-                if not isinstance(obj_val, dict):
-                    return f"{fallback_txt}"
-                tk = str(obj_val.get("ticker") or "").strip().upper()
-                txt = self._de_display_text(str(obj_val.get("text") or "").strip())
-                title = str(obj_val.get("title") or "").strip().strip("*").rstrip(".:")
-                title = re.sub(r"(?i)\s*(?:ohne|mit)\s+(?:news|regelwerk|score)[- ]?(?:filter|stütze|bestätigung|signal|bezug)\b", "", title).strip(" –-")
-                if kind == "risk" and tk not in depot_tickers:
-                    return fallback_txt
-                if kind == "chance" and tk not in valid_tickers:
-                    return fallback_txt
-                it_ref = evaluated_items.get(tk) or scanner_extra.get(tk) or {}
-                sig_ref = it_ref.get('signal') or {}
-                # Kurse und konkrete Kaufbetraege der KI nicht ungeprueft ausgeben.
-                if tk in valid_tickers and kind == "chance":
-                    zone = self._display_buy_zone(it_ref)
-                    if zone:
-                        # Zahlen mit Eurozeichen im Fliesstext, die als Kaufzone
-                        # bezeichnet sind, muessen nahe der echten Kaufzone liegen.
-                        mentioned = re.findall(r"(?i)(?:kaufzone\s*1|kauf\s*1|limit)\s*(?:bei|von|:)\s*(\d+(?:[.,]\d+)?)\s*€", txt + ' ' + str(obj_val.get('action') or ''))
-                        if any(abs(float(x.replace(',', '.')) - float(zone)) > max(.05, float(zone) * .01) for x in mentioned):
-                            return fallback_txt
-                action = self._de_display_text(str(obj_val.get("action") or "").strip())
-                if len(action) < 8 or re.search(r"(?i)kursmarken und risiko prüfen|risiko prüfen\.?$|google|recherch|analysten-updates prüfen|news prüfen|nachrichten prüfen", action):
-                    it_a = evaluated_items.get(tk) or scanner_extra.get(tk) or {}
-                    sig_a = it_a.get("signal") or {}
-                    stop_a = it_a.get("active_stop_loss") or sig_a.get("active_stop_loss")
-                    if kind == "chance":
-                        z = self._display_buy_zone(it_a) if it_a else None
-                        action = (f"Auf Watchlist lassen; Einstieg erst bei Kauf {self._fmt_eur(z)} mit bestätigtem Setup." if z
-                                  else "Beobachten; Einstieg erst mit Kaufzone und ausreichendem CRV.")
-                    else:
-                        action = (f"Keine Nachkäufe; Stopp bei {self._fmt_eur(stop_a)} konsequent halten." if stop_a
-                                  else "Keine Nachkäufe, bis das Risiko geklärt ist.")
-                txt = self._normalize_ai_money(txt)
-                if tk:
-                    action = self._clamp_ai_amounts(self._normalize_ai_money(action), tk)
-                if tk in valid_tickers and len(txt) >= 8:
-                    it = it_ref
-                    # Some model responses prepend "NVIDIA Verlustrisiko im
-                    # Gesamtdepot:" or "Jabil Kurspotenzial 6–12 Monate:".
-                    # The ticker/name already appears in the next heading.
-                    txt = re.sub(r"(?i)^.{1,75}?\s+(?:Verlustrisiko im Gesamtdepot|Kurspotenzial\s+(?:in\s+)?6[–-]12\s+Monate)\s*:\s*", "", txt).strip() or txt
-                    # AI chooses the candidate but its prose is not a source of
-                    # financial facts. Derive the visible claims from our actual
-                    # quotes, accounting fields, and dated headline records only.
-                    body = self._ground_portfolio_review_claims(tk, it_ref, kind)
-                    holding_tk = tk in depot_tickers
-                    rule_tk = self._compact_signal_label(it, holding_tk)
-                    if kind == "risk":
-                        # Investment AI is an assessment, never an independent
-                        # order generator. Keep any action aligned to the live
-                        # sell signal, planned quantity and documented stop.
-                        qty = self._finite_number(sig_ref.get('reduce_qty'))
-                        held = self._finite_number((self.watchlist.get(tk) or {}).get('shares'), 0.0)
-                        stop = self._finite_number(it.get('active_stop_loss') or sig_ref.get('active_stop_loss'))
-                        stop_note = f" · Stopp {self._fmt_eur(stop)}" if stop and stop > 0 else ""
-                        if int(sig_ref.get('sell_stage') or 0) == 4:
-                            n = min(held, qty or held)
-                            action = (f"Ausgelöstes Verkaufssignal umsetzen: {self._fmt_de_number(n, decimals=4, trim=True)} Stück laut Positionsplan verkaufen{stop_note}." if n > 0
-                                      else "Ausgelöstes Verkaufssignal beachten; vorhandenen Positionsplan umsetzen.")
-                        elif sig_ref.get('sell_category') in ('strategic', 'reduce'):
-                            n = min(held, qty) if qty and held else None
-                            action = (f"Teilverkauf laut Regelwerk: {self._fmt_de_number(n, decimals=4, trim=True)} Stück{stop_note}." if n
-                                      else f"Reduzierung nur in der vom Regelwerk bestätigten Menge durchführen{stop_note}.")
-                        elif sig_ref.get('sell_category') == 'review':
-                            action = f"Prüfsignal beachten; vor einer neuen Order auf eine bestätigte Regelwerk-Entscheidung warten{stop_note}."
-                        elif sig_ref.get('is_buy'):
-                            action = f"Nachkauf nur nach bestätigtem Regelwerk-Kaufplan; keine zusätzliche Order aus der Risikobewertung ableiten{stop_note}."
-                        else:
-                            action = f"Position gemäß Halteplan weiterführen; ohne Verkaufssignal keine Reduzierung{stop_note}."
-                    elif kind == "chance":
-                        role = str((it.get('vol_profile') or {}).get('role') or 'Core')
-                        cfg_role = style_config(self.get_investment_style())
-                        min_crv = float(cfg_role['crv_swing' if role == 'Swing' else 'crv_core'])
-                        score = self._finite_number((it.get('pillars') or {}).get('total'))
-                        crv = self._finite_number(it.get('rr_ratio'))
-                        eligible = bool(sig_ref.get('is_buy') and not sig_ref.get('veto_reason')
-                                        and int(sig_ref.get('sell_stage') or 0) != 4
-                                        and score is not None and score >= cfg_role['score_a']
-                                        and crv is not None and crv >= min_crv)
-                        plan = self._executable_plan(tk) if eligible else {}
-                        stages = plan.get('stages') or []
-                        if eligible and stages:
-                            stage = stages[0]
-                            action = (f"Nur gemäß Kaufplan: {self._fmt_de_number(stage['qty'], decimals=4, trim=True)} Stück "
-                                      f"bei Limit {self._fmt_eur(stage['limit'])}; Positions- und Budgetgrenzen beachten.")
-                        elif eligible:
-                            action = "Beobachten: Qualitäts- und Kaufsignal vorhanden, aber kein ausführbarer Kaufplan bestätigt."
-                        else:
-                            action = "Aktuell kein Kauf: Kauf-, Score-, CRV- oder Risikohürde nicht bestätigt; abwarten."
-                        body = f"**Potenzial:** {body}  \n**Kaufbarkeit:** {'Kaufsignal und Qualitätshürden erfüllt; Budget- und Positionslimits bleiben gültig' if eligible else 'Beobachten – derzeit kein freigegebener Kauf'}"
-                    return (f"**{self._short_company_name(it.get('name', tk))} ({tk})** · Regelwerk {rule_tk}  \n"
-                            f"{body}  \n→ **Handlung:** {action}")
-                # Unknown candidates must not leak unsupported AI text.
-                if len(txt) >= 8:
-                    return fallback_txt
-                return f"{fallback_txt}"
-
-            stable = self._load_typed_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'), dict, {})
-            def first_seen(key: str, obj):
-                if not isinstance(obj,dict): return ''
-                signature = (str(obj.get('ticker') or '') + '|' + str(obj.get('text') or '')).strip()
-                if not signature: return ''
-                today = datetime.now().strftime('%d.%m.%Y')
-                old = stable.get(key) or {}
-                if old.get('signature') == signature:
-                    return f" (Unverändert seit {old.get('first_seen', today)})"
-                stable[key] = {'signature': signature, 'first_seen': today}
-                return ''
-            first_risk = first_seen('risk', data.get('overlooked_risk'))
-            first_chance = first_seen('chance', data.get('underestimated_chance'))
-            self._atomic_write_json(sm_paths.in_scripts('stock_monitor_briefing_ai_first_seen.json'),stable)
-            risk_line = _fmt_single(data.get("overlooked_risk"), "Kein belegbares größtes Verlustrisiko ermittelt.", "risk") + first_risk
-            # „Klumpenrisiko“ nur, wenn ein Limit aus den Einstellungen wirklich überschritten ist.
-            if re.search(r"(?i)klumpenrisiko|übergewicht|sektorlimit überschritten|positionslimit überschritten", risk_line) and not over_notes:
-                risk_line = "Kein zusätzliches Risiko außerhalb des Regelwerks erkannt."
-            chance_line = _fmt_single(data.get("underestimated_chance"), "Keine ausreichend belegte 6–12-Monats-Chance ermittelt.", "chance") + first_chance
-            disagree_line = _fmt_single(data.get("disagreement"), "Keine wesentliche Abweichung zur aktuellen StockMonitor-Einstufung.")
-
-            raw_actions = data.get("actions") if isinstance(data.get("actions"), list) else (
-                data.get("top3_actions") if isinstance(data.get("top3_actions"), list) else []
-            )
-            clean_actions = []
-            for item_a in raw_actions:
-                s_a = str(item_a or "").strip()
-                s_a = re.sub(r"^(?:[-*•]+|\d+[.)\]])\s*", "", s_a).strip()
-                if len(s_a) >= 6:
-                    clean_actions.append(s_a)
-            clean_actions = clean_actions[:3]
-            if not clean_actions:
-                clean_actions = ["Aktive Risiko- und Veto-Positionen in Abschnitt 5 prüfen; keine ungeplanten Käufe ohne Setup-Bestätigung."]
-
-            actions_md = "\n".join(f"{idx}. {act}" for idx, act in enumerate(clean_actions, 1))
-
-            blocks = [
-                f"**⚠️ Größtes aktuelles Verlustrisiko**\n\n{risk_line.strip()}",
-                f"**🚀 Größtes Kurspotenzial**\n\n{chance_line.strip()}",
-            ]
-            return "\n\n".join(blocks)
+            return '\n\n'.join(out)
         except Exception as e:
             self._briefing_ai_error = str(e)[:110]
             self.log(f"Gemini Portfolio Review Fehler: {e}", level="ERROR")
