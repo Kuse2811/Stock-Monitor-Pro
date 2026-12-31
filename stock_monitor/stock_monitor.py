@@ -1,4 +1,4 @@
-# StockMonitor v0.8.9
+# StockMonitor v0.9.0
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -53,7 +53,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.9"
+    BUILD_VERSION = "0.9.0"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1688,6 +1688,59 @@ class StockMonitor(hass.Hass):
                             'score':round(score,2), 'tests':len(tests), 'reaction_pct':round(max_reaction*100,2),
                             'volume_ratio':round(volume_peak,2), 'age':age, 'strong':strong,
                             'overcome':passed})
+            # 0.9.0: Bei Abwärtstrends sind auch wiederholt bestätigte,
+            # jüngere Erholungsbarrieren relevant. Sie waren in 0.8.9 häufig
+            # keine ±3-Pivot-Hochs und wurden von alten Hochs übergangen.
+            # Keine Zielbildung aus einem einzelnen 20-Tage-Hoch.
+            source_closes = hist['Close'].dropna().astype(float)
+            if (len(source_closes) >= 200 and
+                    source_closes.iloc[-50:].mean() < source_closes.iloc[-200:].mean()):
+                near = []
+                # Nur vollständig abgeschlossene Bars; letzte Beobachtung ist
+                # kein neuer Widerstands-Test. Der Abverkauf zählt als Bestätigung.
+                recent_start = max(0, n - 26)
+                tol = max(est_atr * .35, close[-1] * .003)
+                for seed_idx in range(recent_start, n - 1):
+                    seed = high[seed_idx]
+                    if not math.isfinite(seed) or seed <= close[-1] * 1.01:
+                        continue
+                    touches = [k for k in range(recent_start, n - 1)
+                               if abs(high[k] - seed) <= tol]
+                    independent = []
+                    for k in touches:
+                        if not independent or k - independent[-1] >= 2:
+                            independent.append(k)
+                    # Ein mehrfach berührtes Hoch ist nicht automatisch
+                    # Widerstand: mindestens zwei abgewiesene Anläufe.
+                    rejected = [k for k in independent if k + 2 < n and
+                                high[k] - close[k] >= est_atr * .30 and
+                                high[k] - min(close[k+1:min(n,k+6)]) >= est_atr * .65]
+                    if len(rejected) < 2:
+                        continue
+                    last = rejected[-1]
+                    # Bereits mit mehreren Schlusskursen zurückeroberte
+                    # Erholungshochs dürfen nicht erneut als Blocker dienen.
+                    if all(c > seed * 1.01 for c in close[-3:]):
+                        continue
+                    lo = float(min(high[k] for k in touches))
+                    hi = float(max(high[k] for k in touches))
+                    if (last >= n - 1 or
+                            hi - float(min(close[last+1:])) < max(est_atr * .65, hi * .015) or
+                            all(c > hi * 1.01 for c in close[-3:])):
+                        continue
+                    # Gleiche Zone nicht bei jedem Hoch mehrfach einfügen.
+                    if any(abs(lo - z['low']) <= tol and z['strong'] and not z['overcome']
+                           for z in out + near):
+                        continue
+                    near.append({'low': round(lo,6), 'high': round(hi,6),
+                                 'target': round(lo,6), 'score': 3.0,
+                                 'tests': len(rejected),
+                                 'reaction_pct': round((hi-min(close[last+1:]))/hi*100,2),
+                                 'volume_ratio': round(max((vol[k]/max(1.,float(nanmedian(vol[max(0,k-20):k])))
+                                                          for k in independent),default=1.),2),
+                                 'age': n-1-last, 'strong': True, 'overcome': False,
+                                 'kind': 'Erholungswiderstand'})
+                out.extend(near)
             return sorted(out, key=lambda z:z['low'])
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             return []
@@ -1719,14 +1772,18 @@ class StockMonitor(hass.Hass):
                 j = n-lead
                 if j < 45:
                     break
-                for span in (20,30,40):
+                for span in (8,10,15,20,30,40):
                     base_hi = float(max(highs[j-span:j]))
                     base_lo = float(min(lows[j-span:j]))
                     height = base_hi-base_lo
                     if base_lo <= 0 or height / base_lo < .045 or height / base_lo > .30:
                         continue
-                    # Seitwärtsphase, keine einzelne große Trendumkehrkerze.
-                    if not (sum(base_lo*1.02 <= c <= base_hi*1.01 for c in closes[j-span:j]) >= .75*span):
+                    # Seitwärtsphase statt einer steilen Momentum-Rampe.
+                    basis_closes = closes[j-span:j]
+                    if not (sum(base_lo*1.02 <= c <= base_hi*1.01 for c in basis_closes) >= .75*span):
+                        continue
+                    if abs(float(np.median(basis_closes[-3:])) -
+                           float(np.median(basis_closes[:3]))) > height * .33:
                         continue
                     vol_base = float(np.median(volumes[j-20:j]))
                     vratio = volumes[j]/vol_base if vol_base > 0 else 0
@@ -12337,9 +12394,10 @@ class StockMonitor(hass.Hass):
         show_ai = self.license_client.has_active_subscription()
         disk_cache = self._render_disk_cache() if show_ai else {}
         cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
-        cols_w = "| Titel | Kurs / heute | Kaufplan | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
+        cols_w = "| Titel | Kurs / heute | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
-        depot_rows, watch_rows = [cols, align], [cols_w, align]
+        align_w = "|---|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
+        depot_rows, watch_rows = [cols, align], [cols_w, align_w]
         has_d = has_w = False
         for ticker, cfg in sorted(self._table_source_watchlist().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             item = evaluated_items.get(ticker); buy_in = float(cfg.get("buy_in",0) or 0); shares=float(cfg.get("shares",0) or 0); holding=buy_in>0
@@ -12350,7 +12408,9 @@ class StockMonitor(hass.Hass):
                     alert_p = self._price_alert_text(ticker, cfg, None)
                     title_p = f"**{name_p}** ({ticker})<br><small>⏳ Bewertung läuft" + (f" · {alert_p}" if alert_p else "") + "</small>"
                     ai_p = " – |" if show_ai else ""
-                    row_p = f"| {title_p} | – | – | – | ⏳ |{ai_p} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+                    row_p = (f"| {title_p} | – | – | – | ⏳ |{ai_p} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+                             if holding else
+                             f"| {title_p} | – | – | ⏳ |{ai_p} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |")
                     (depot_rows if holding else watch_rows).append(row_p)
                     has_d = has_d or holding; has_w = has_w or not holding
                 continue
@@ -12379,7 +12439,9 @@ class StockMonitor(hass.Hass):
                 pnl_text=self._fmt_pct(item.get("pnl_pct"))
                 pnl_eur_text=self._fmt_signed_eur(item.get("pnl_eur"), decimals=0)
                 shares_text=self._fmt_de_number(shares, decimals=4, trim=True)
-                pos=f"{pos_value_text}<br><small>{shares_text} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'} · Gesamt {pnl_text} ({pnl_eur_text})</small>"
+                pos=(f"<strong>{pos_value_text}</strong><br>"
+                     f"<small>{shares_text} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'} · {pnl_text}</small><br>"
+                     f"<small>{pnl_eur_text}</small>")
             else:
                 sig_w = item.get('signal') or {}
                 plan_mult = (sig_w.get('tranche_mult') or 1.0) if sig_w.get('is_buy') else (self._ready_tranche_mult() * float(sig_w.get('ready_factor') or 1.0) if sig_w.get('watch_status') == 'ready' else 0.0)
@@ -12402,7 +12464,9 @@ class StockMonitor(hass.Hass):
                     ai_cell=" 🧹 Kleinstposition |"
                 else:
                     ai_cell=f" {self._format_ai_verdict(verdict, holding=holding)}{' ↔️' if disagree else ''}{age} |"
-            row=f"| {title} | {price_cell} | {pos} | {score} | {sig_label} |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+            row=(f"| {title} | {price_cell} | {pos} | {score} | {sig_label} |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |"
+                 if holding else
+                 f"| {title} | {price_cell} | {score} | {sig_label} |{ai_cell} [✏️](#edit-{ticker}) [🗑️](#remove-{ticker}) |")
             (depot_rows if holding else watch_rows).append(row); has_d = has_d or holding; has_w = has_w or not holding
         empty_d = "Keine Positionen mit Signal." if filtered else "Aktuell keine Depot-Positionen."
         empty_w = "Keine Watchlist-Titel mit Signal." if filtered else "Aktuell keine Watchlist-Titel."
@@ -12478,7 +12542,7 @@ class StockMonitor(hass.Hass):
                 plan_parts=[f"Kauf {self._fmt_eur(buy_zone)}"] if buy_zone is not None else ["Kauf –"]
                 if qty > 0: plan_parts.append(f"{self._fmt_de_number(qty, decimals=4, trim=True)} {'Coins' if self._is_crypto_symbol(ticker) else 'Stk.'}")
                 if stop is not None: plan_parts.append(f"SL {self._fmt_eur(stop)}")
-                line3="Kaufplan: " + " · ".join(plan_parts)
+                line3=" · ".join(plan_parts)
                 line4=alert_text or role
             detail_lines=[line2,line3,line4]
             if show_ai and not is_etf:
@@ -12625,7 +12689,7 @@ class StockMonitor(hass.Hass):
     def _assemble_table_strings(self, eff: dict, cache: dict) -> tuple:
         show_ai = self.license_client.has_active_subscription()
         cols = "| Titel | Kurs / heute | Position / Gesamt | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
-        cols_w = "| Titel | Kurs / heute | Kaufplan | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
+        cols_w = "| Titel | Kurs / heute | Score | Signal |" + (" KI |" if show_ai else "") + " Aktionen |"
         align = "|---|---:|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
         buckets = {k: [] for k in ("d", "d_sig", "w", "w_sig", "md", "md_sig", "mw", "mw_sig")}
         for ticker, cfg in sorted(eff.items(), key=lambda x: x[1].get("name", x[0]).lower()):
@@ -12638,12 +12702,13 @@ class StockMonitor(hass.Hass):
                 if val:
                     buckets[key].append(val)
 
-        def table(rows, header, empty):
-            return self._md_tables_full_width("\n".join([header, align] + rows)) if rows else empty
+        def table(rows, header, empty, alignment=align):
+            return self._md_tables_full_width("\n".join([header, alignment] + rows)) if rows else empty
         d_all = table(buckets["d"], cols, "Aktuell keine Depot-Positionen.")
         d_sig = table(buckets["d_sig"], cols, "Keine Positionen mit Signal.")
-        w_all = table(buckets["w"], cols_w, "Aktuell keine Watchlist-Titel.")
-        w_sig = table(buckets["w_sig"], cols_w, "Keine Watchlist-Titel mit Signal.")
+        align_w = "|---|---:|:---:|:---:|" + (":---:|" if show_ai else "") + ":---:|"
+        w_all = table(buckets["w"], cols_w, "Aktuell keine Watchlist-Titel.", align_w)
+        w_sig = table(buckets["w_sig"], cols_w, "Keine Watchlist-Titel mit Signal.", align_w)
         md_all = "\n".join(buckets["md"]) or "Aktuell keine Depot-Positionen."
         md_sig = "\n".join(buckets["md_sig"]) or "Keine Positionen mit Signal."
         mw_all = "\n".join(buckets["mw"]) or "Aktuell keine Watchlist-Titel."
