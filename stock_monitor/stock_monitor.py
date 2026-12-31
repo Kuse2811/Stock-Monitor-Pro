@@ -1,4 +1,4 @@
-# StockMonitor v0.8.8
+# StockMonitor v0.8.9
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -53,7 +53,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.8.8"
+    BUILD_VERSION = "0.8.9"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1615,38 +1615,164 @@ class StockMonitor(hass.Hass):
     SWING_RES_LOOKBACK = 90         # 0.8.8: relevante Hochs der letzten 90 Handelstage
     SWING_RES_PIVOT = 3             # Pivot-Hoch: höchster Wert ±3 Handelstage
 
-    @staticmethod
-    def calculate_swing_resistances(hist, fx: float | None = None, lookback: int = 90, pivot: int = 3) -> list[float]:
-        """0.8.8: Widerstände = bestätigte Pivot-Hochs der letzten `lookback` Handelstage (in EUR).
+    SWING_ZONE_TOL_ATR = 0.50
+    SWING_STRONG_SCORE = 3.0
 
-        Ein Pivot-Hoch ist ein Tageshoch, das ±`pivot` Tage nicht überschritten wurde.
-        Die laufende (letzte) Kerze zählt nicht. Ältere Extremhochs werden bewusst nicht
-        berücksichtigt – sie sind kein realistisch erreichbares Swing-Ziel.
+    @classmethod
+    def calculate_swing_zones(cls, hist, fx: float | None = None, lookback: int = 90,
+                              pivot: int = 3, atr: float | None = None) -> list[dict]:
+        """Bestätigte Pivot-Hochs zu Widerstandszonen bündeln; keinen Zukunftsblick.
+
+        Stärke: unabhängige Tests, Reaktion, relatives Volumen, Alter, Trend.
+        Überwunden: mindestens 3 letzte Schlusskurse > Oberkante + 1 %.
         """
         try:
-            if hist is None or "High" not in hist.columns:
+            df = hist[['High', 'Low', 'Close', 'Volume']].dropna(subset=['High', 'Close']).tail(max(lookback + 12, 30)).copy()
+            if len(df) < 2 * pivot + 10:
                 return []
-            highs = [float(x) for x in hist["High"].dropna().iloc[:-1].tolist()][-int(lookback):]
-        except Exception:
+            factor = float(fx or 1.0)
+            if not math.isfinite(factor) or factor <= 0:
+                return []
+            high = df['High'].astype(float).to_numpy() * factor
+            low = df['Low'].astype(float).to_numpy() * factor
+            close = df['Close'].astype(float).to_numpy() * factor
+            vol = df['Volume'].astype(float).fillna(0).to_numpy()
+            n = len(high)
+            recent = close[-min(21, n):]
+            from numpy import nanmedian
+            est_atr = float(atr) if atr and atr > 0 else float(nanmedian(high[-20:] - low[-20:]))
+            tolerance = max(float(close[-1]) * .006, est_atr * cls.SWING_ZONE_TOL_ATR)
+            pivots = []
+            # Letzte Kerze nie als bestätigten Pivot zählen.
+            for i in range(max(pivot, n - lookback - 1), n - pivot - 1):
+                h = high[i]
+                if h <= 0 or not math.isfinite(h) or h < max(high[i-pivot:i+pivot+1]):
+                    continue
+                # Reaktion in Folgetagen (vom Hoch zur späteren Schlussnotierung).
+                reaction = max(0., (h - min(close[i+1:i+pivot+2])) / h)
+                vbase = float(nanmedian(vol[max(0,i-20):i])) if i > 1 else 0.0
+                volume_ratio = float(vol[i] / vbase) if vbase > 0 else 1.0
+                pivots.append(dict(value=float(h), index=i, reaction=reaction, volume=volume_ratio))
+            groups = []
+            for x in sorted(pivots, key=lambda q:q['value']):
+                if groups and x['value'] - groups[-1][-1]['value'] <= tolerance:
+                    groups[-1].append(x)
+                else:
+                    groups.append([x])
+            out = []
+            for g in groups:
+                lo = min(x['value'] for x in g)
+                hi = max(x['value'] for x in g)
+                mid = sum(x['value'] for x in g) / len(g)
+                # Zwei Nachbar-Pivots im selben Ausschlag sind keine unabhängigen Tests.
+                tests = []
+                for x in sorted(g, key=lambda q:q['index']):
+                    if not tests or x['index'] - tests[-1]['index'] >= pivot * 2:
+                        tests.append(x)
+                age = n-1-max(x['index'] for x in g)
+                reactions = [x['reaction'] for x in tests]
+                max_reaction = max(reactions, default=0)
+                volume_peak = max(x['volume'] for x in tests)
+                downtrend = (len(recent) >= 15 and recent[-1] < recent[0] * .92)
+                score = (min(len(tests),3) * 1.15
+                         + min(1.6, max_reaction / .055)
+                         + (0.65 if volume_peak >= 1.5 else 0.0)
+                         + (0.55 if age <= 25 else (0.2 if age <= 60 else -0.5))
+                         - (0.50 if downtrend and mid > close[-1] * 1.4 else 0))
+                # Nicht allein alte Extremhochs aufgrund eines Einzeltests wählen.
+                strong = score >= cls.SWING_STRONG_SCORE and (len(tests) >= 2 or
+                              (max_reaction >= .065 and volume_peak >= 1.4 and age <= 35))
+                # 3 echte Schlusskurse oberhalb der Zone, mit kleinem Ausbruchspuffer.
+                passed = bool(n >= 3 and all(c > hi * 1.01 for c in close[-3:]))
+                out.append({'low':round(lo,6), 'high':round(hi,6), 'target':round(mid,6),
+                            'score':round(score,2), 'tests':len(tests), 'reaction_pct':round(max_reaction*100,2),
+                            'volume_ratio':round(volume_peak,2), 'age':age, 'strong':strong,
+                            'overcome':passed})
+            return sorted(out, key=lambda z:z['low'])
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             return []
-        f = float(fx or 1.0)
-        out = []
-        n = len(highs)
-        for i in range(pivot, n - pivot):
-            h = highs[i]
-            if not math.isfinite(h) or h <= 0:
-                continue
-            win = highs[i - pivot:i + pivot + 1]
-            if h >= max(win):
-                out.append(round(h * f, 6))
-        # bestätigtes Hoch kurz vor Ende (weniger als `pivot` Folgetage) ebenfalls zulassen
-        if n > pivot:
-            tail = highs[max(0, n - pivot):]
-            if tail:
-                h = max(tail)
-                if h >= max(highs[max(0, n - 2 * pivot - 1):]) and h > 0:
-                    out.append(round(h * f, 6))
-        return sorted(set(out))
+
+    @classmethod
+    def calculate_swing_resistances(cls, hist, fx: float | None = None, lookback: int = 90,
+                                    pivot: int = 3) -> list[float]:
+        """Kompatibilitäts-API: Rohmarken; Zielermittlung verwendet Zonenmetadaten."""
+        return [z['target'] for z in cls.calculate_swing_zones(hist, fx, lookback, pivot)]
+
+    @staticmethod
+    def calculate_breakout_projection(hist, fx: float | None = None, atr: float | None = None) -> dict | None:
+        """Measured move aus einer echten 20–45-Tage-Konsolidierung vor dem Ausbruch.
+
+        Keine ATR-Fantasieziele: Ausbruch, Basisbreite, Volumen und Trend nötig.
+        """
+        try:
+            df = hist[['High','Low','Close','Volume']].dropna().tail(100)
+            if len(df) < 55:
+                return None
+            f = float(fx or 1.)
+            highs = df['High'].to_numpy(dtype=float) * f
+            lows = df['Low'].to_numpy(dtype=float) * f
+            closes = df['Close'].to_numpy(dtype=float) * f
+            volumes = df['Volume'].to_numpy(dtype=float)
+            n = len(closes)
+            # Ein jüngerer Ausbruch innerhalb der letzten 5 Sitzungen.
+            for lead in range(1,6):
+                j = n-lead
+                if j < 45:
+                    break
+                for span in (20,30,40):
+                    base_hi = float(max(highs[j-span:j]))
+                    base_lo = float(min(lows[j-span:j]))
+                    height = base_hi-base_lo
+                    if base_lo <= 0 or height / base_lo < .045 or height / base_lo > .30:
+                        continue
+                    # Seitwärtsphase, keine einzelne große Trendumkehrkerze.
+                    if not (sum(base_lo*1.02 <= c <= base_hi*1.01 for c in closes[j-span:j]) >= .75*span):
+                        continue
+                    vol_base = float(np.median(volumes[j-20:j]))
+                    vratio = volumes[j]/vol_base if vol_base > 0 else 0
+                    if vratio < 1.5 or closes[j] <= base_hi*1.01 or closes[j] < closes[j-1]:
+                        continue
+                    # Ausbruch darf nicht unmittelbar wieder in die Basis zurückfallen.
+                    if any(c < base_hi for c in closes[j:]):
+                        continue
+                    if closes[j] < closes[max(0,j-20)] or closes[-1] < closes[-min(20,n)]:
+                        continue
+                    target = base_hi + height
+                    if target <= closes[-1] * 1.01:
+                        continue
+                    return {'target':round(target, eur_decimals(target)), 'base_high':round(base_hi,4),
+                            'base_low':round(base_lo,4), 'base_days':span,
+                            'breakout_volume':round(float(vratio),2), 'breakout_bars_ago':lead-1}
+            return None
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            return None
+
+    @staticmethod
+    def _dividend_yield_from_yahoo(raw, rate=None, price=None) -> tuple[float | None, str]:
+        """Yahoo.info dividendYield kann % oder Bruchteil sein; mit dividendRate/Kurs abgleichen.
+
+        Nicht verifizierbare Einheiten als n/a statt x100-Fehler anzeigen.
+        """
+        try:
+            v = float(raw)
+            if not math.isfinite(v) or v < 0:
+                return None, 'ungültiger Yahoo-Rohwert'
+            if v == 0:
+                return 0., 'Yahoo-Rohwert 0'
+            reference = None
+            if rate is not None and price is not None:
+                r, p = float(rate), float(price)
+                if math.isfinite(r) and math.isfinite(p) and r >= 0 and p > 0:
+                    reference = r/p*100.
+            if reference is None:
+                return None, 'Yahoo-Einheit nicht verifizierbar (dividendRate/Kurs fehlen)'
+            opts = [(abs(v-reference),v,'Prozent'), (abs(v*100-reference),v*100,'Dezimalbruch')]
+            _, pct, unit = min(opts)
+            if abs(pct-reference) > max(.3, reference*.35):
+                return None, f'Yahoo-Rohwert {v:g} widerspricht dividendRate/Kurs ({reference:.2f} %)'
+            return round(pct,4), f'Yahoo-Rohwert {v:g} als {unit} bestätigt'
+        except (TypeError,ValueError,OverflowError):
+            return None, 'Yahoo-Rohwert nicht lesbar'
 
     def _analyst_anchor(self, fundamentals: dict | None, fair_value: dict | None, floor: float) -> float | None:
         """Analystenziel nur bei bekannter Analystenanzahl (mind. 3) – fehlende Anzahl = nicht belastbar."""
@@ -1656,66 +1782,136 @@ class StockMonitor(hass.Hass):
             return an
         return None
 
+    def _core_target_review(self, entry: float, fundamentals: dict | None, fair_value: dict | None,
+                            analyst: float | None, dcf: float | None) -> dict:
+        """Quantifizierter Modellkonflikt; kein pauschales DCF-Veto."""
+        f = fundamentals or {}
+        if not analyst or not dcf or dcf <= 0:
+            return {'conflict':False, 'unresolved':False, 'reason':''}
+        gap = abs(analyst-dcf) / max(analyst,dcf)
+        if gap < .35:
+            return {'conflict':False, 'unresolved':False, 'reason':''}
+        cnt = self._finite_number(f.get('analyst_count'))
+        growth = self._finite_number(f.get('revenue_growth'))
+        margin = self._finite_number(f.get('operating_margins'))
+        fcf = self._finite_number(f.get('free_cashflow'))
+        stamp = f.get('retrieved_at')
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp).replace('Z','+00:00'))).days
+            fresh = 0 <= age <= 7
+        except (TypeError, ValueError):
+            fresh = False
+        # Abrufdatum ist NICHT Veröffentlichungsdatum der Analystenschätzung.
+        support = (cnt is not None and cnt >= 10 and fresh and growth is not None and growth >= .20
+                   and margin is not None and margin >= .15 and fcf is not None and fcf > 0)
+        return {'conflict':True, 'unresolved':not support,
+                'reason':(f'DCF/Analysten-Differenz {gap*100:.0f} %; Analysten {int(cnt) if cnt is not None else "n/a"}, '
+                           f'Umsatzwachstum {growth*100:.0f} %' if growth is not None else
+                           f'DCF/Analysten-Differenz {gap*100:.0f} %; Wachstum n/a')
+                          + ('; fundamentale Stützung vorhanden (Zielalter unbekannt)' if support
+                             else '; Datengrundlage/Analystenziel prüfen'),
+                'analyst_count':cnt, 'fresh_snapshot':fresh, 'growth':growth,
+                'margin':margin, 'fcf_positive':fcf is not None and fcf > 0}
+
     def _entry_crv_anchor(self, entry: float, fundamentals: dict | None, fx: float | None,
                           fair_value: dict | None, high_20d: float | None, role: str | None = None,
-                          resistances: list | None = None, atr: float | None = None) -> tuple[float | None, str]:
-        """0.8.8: Kursziel für das Einstiegs-CRV je Rolle.
-
-        Core: fundamental – belastbares Analystenziel (≥ 3 Analysten) und/oder eigener DCF-Wert;
-              der niedrigere gültige Wert über dem Einstieg zählt. 52-Wochen-Hoch nur Orientierung.
-        Swing/Krypto: technisch – nächster relevanter Widerstand (Pivot-Hoch der letzten 90 Tage)
-              mindestens 1 × ATR über dem Einstieg; ohne Widerstand ersatzweise belastbares
-              Analystenziel. Weit entfernte Alt-Hochs zählen nicht.
-        Kein belastbares Ziel -> (None, "") = CRV n/a.
-        """
-        try:
-            e = float(entry)
-        except (TypeError, ValueError):
-            return None, ""
-        if not math.isfinite(e) or e <= 0:
-            return None, ""
+                          resistances: list | None = None, atr: float | None = None,
+                          resistance_zones: list | None = None, projection: dict | None = None,
+                          diagnostics: dict | None = None) -> tuple[float | None, str]:
+        """0.8.9: Core-Bewertungscheck bzw. Swing-Zonen und bestätigte Measured Moves."""
+        e = self._finite_number(entry)
+        if not e or e <= 0:
+            return None, ''
         floor = e * (1.0 + self.CRV_ANCHOR_MIN_GAP)
-        role = "Swing" if str(role or "Core") != "Core" else "Core"
+        role = 'Swing' if str(role or 'Core') != 'Core' else 'Core'
         an = self._analyst_anchor(fundamentals, fair_value, floor)
-        if role == "Core":
-            cands = []
-            if an:
-                cands.append(("Analystenziel", an))
-            fv = fair_value or {}
-            dcf = self._finite_number(fv.get("dcf_fair_value_eur")) if fv.get("has_intrinsic_fv") else None
+        fv = fair_value or {}
+        if role == 'Core':
+            dcf = self._finite_number(fv.get('dcf_fair_value_eur')) if fv.get('has_intrinsic_fv') else None
+            review = self._core_target_review(e, fundamentals, fair_value, an, dcf)
+            if diagnostics is not None:
+                diagnostics['core_review'] = review
+            cands = [('Analystenziel', an)] if an else []
             if dcf and dcf > floor:
-                cands.append(("DCF-Wert", dcf))
+                cands.append(('DCF-Wert', dcf))
             if not cands:
-                return None, ""
-            lbl, val = min(cands, key=lambda x: x[1])
-            return round(val, eur_decimals(val)), lbl
+                return None, ''
+            lbl,val = min(cands, key=lambda x:x[1])
+            return round(val,eur_decimals(val)), lbl
         a = self._finite_number(atr)
-        min_level = max(floor, e + a) if (a and a > 0) else floor
-        levels = [float(x) for x in (resistances or []) if self._finite_number(x)]
-        above = [x for x in levels if x > min_level]
-        if above:
-            val = min(above)
-            return round(val, eur_decimals(val)), "Widerstand"
-        if an:
-            return round(an, eur_decimals(an)), "Analystenziel"
-        return None, ""
+        min_level = max(floor, e+a) if a and a > 0 else floor
+        # Bedeutende nahe Hindernisse ausdrücklich NICHT überspringen,
+        # selbst wenn sie innerhalb einer ATR liegen (sonst CRV-Schönrechnung).
+        eligible = [z for z in (resistance_zones or []) if z.get('strong') and not z.get('overcome')
+                    and self._finite_number(z.get('low')) is not None and z['low'] > floor]
+        if diagnostics is not None:
+            diagnostics['swing_zones'] = resistance_zones or []
+        if eligible:
+            # Unterkante der ersten starken Zone als konservatives Kursziel.
+            selected = min(eligible, key=lambda z:z['low'])
+            if diagnostics is not None:
+                diagnostics['selected_zone'] = selected
+            v = selected['low']
+            return round(v,eur_decimals(v)), 'Widerstandszone'
+        # Keine technische Information aus Roh-Pivots zu einem starken Hindernis erfinden.
+        # Projektion nur bei zuvor bestätigtem Breakout, niemals als R-/ATR-Ersatz.
+        if projection and self._finite_number(projection.get('target')) and projection['target'] > min_level:
+            if diagnostics is not None:
+                diagnostics['breakout_projection'] = projection
+            v = float(projection['target'])
+            return round(v,eur_decimals(v)), 'Breakout-Projektion'
+        # Swing: Analysten-Konsens ist kein Ersatz für fehlende Technikbestätigung.
+        return None, ''
 
     def _attach_crv_anchor(self, zones: dict, entry: float, fundamentals: dict | None, fx: float | None,
                            fair_value: dict | None, high_20d: float | None, role: str | None = None,
-                           resistances: list | None = None, atr: float | None = None) -> dict:
+                           resistances: list | None = None, atr: float | None = None,
+                           resistance_zones: list | None = None, projection: dict | None = None) -> dict:
         z = dict(zones or {})
-        tgt, lbl = self._entry_crv_anchor(entry, fundamentals, fx, fair_value, high_20d, role, resistances, atr)
-        z["crv_anchor_checked"] = True
-        z["crv_target"] = tgt
-        z["crv_anchor_label"] = lbl
-        z["crv_na"] = tgt is None
-        z["crv_role"] = "Core" if str(role or "Core") == "Core" else "Swing"
+        notes = {}
+        tgt, lbl = self._entry_crv_anchor(entry, fundamentals, fx, fair_value, high_20d, role,
+                                          resistances, atr, resistance_zones, projection, notes)
+        z['crv_anchor_checked'] = True
+        z['crv_target'] = tgt
+        z['crv_anchor_label'] = lbl
+        z['crv_na'] = tgt is None
+        z['crv_role'] = 'Core' if str(role or 'Core') == 'Core' else 'Swing'
         h20 = self._finite_number(high_20d)
-        z["crv_high_20d"] = round(h20, eur_decimals(h20)) if h20 else None
-        z.pop("crv_near_resistance", None)
-        z.pop("crv_setup", None)
-        z.pop("crv_check", None)
+        z['crv_high_20d'] = round(h20, eur_decimals(h20)) if h20 else None
+        z['crv_diagnostic'] = notes
+        review = notes.get('core_review',{})
+        # Nur ein ungeklärter Widerspruch mit optimistischem Analystenziel blockiert den Kauf.
+        z['crv_quality_review'] = bool(lbl == 'Analystenziel' and review.get('unresolved'))
+        z.pop('crv_near_resistance',None)
+        z.pop('crv_setup',None)
+        z.pop('crv_check',None)
         return z
+
+    def _diagnose_crv(self, ticker: str, zones: dict, entry: float, stop: float, result: float, fee: float) -> None:
+        target = self._finite_number(zones.get('crv_target'))
+        if target is None:
+            return
+        qty = self.CRV_REFERENCE_TRANCHE_EUR/max(.01,entry)
+        reward = max(0., (target-entry)*qty-2*fee)
+        risk = max(10**-eur_decimals(entry), (entry-stop)*qty+2*fee)
+        computed = round(reward/risk,2)
+        payload = {'entry':round(entry,6),'stop':round(stop,6),'target':target,
+                   'source':zones.get('crv_anchor_label'),'tranche_eur':self.CRV_REFERENCE_TRANCHE_EUR,
+                   'qty':round(qty,6),'buy_fee':fee,'sell_fee':fee,'crv':result,
+                   'recalculated':computed}
+        zones.setdefault('crv_diagnostic',{})['calculation'] = payload
+        suspicious = (abs(computed-result) > .01 or result >= self.CRV_PLAUSIBILITY_CHECK
+                      or zones.get('crv_quality_review'))
+        if not (suspicious or getattr(self,'crv_debug',False) or os.getenv('STOCKMONITOR_CRV_DEBUG') == '1'):
+            return
+        # Maximal einmal je Ticker/Tag im normalen Betrieb, Debug darf jeden Aufruf loggen.
+        today = datetime.now().strftime('%Y-%m-%d')
+        seen = getattr(self,'_crv_diag_seen',set())
+        if (ticker,today) in seen and not (getattr(self,'crv_debug',False) or os.getenv('STOCKMONITOR_CRV_DEBUG') == '1'):
+            return
+        seen.add((ticker,today))
+        self._crv_diag_seen = seen
+        self.log(f'CRV-Diagnose {ticker}: {json.dumps(payload,ensure_ascii=False)}',level='WARNING' if suspicious else 'INFO')
 
     def _flag_crv_plausibility(self, zones: dict, crv: float | None) -> None:
         """Sicherheitsregel B: sehr hohes CRV -> Ziel prüfen (keine künstliche Deckelung)."""
@@ -1747,9 +1943,14 @@ class StockMonitor(hass.Hass):
             zones["crv_setup"] = "breakout"
             return
         zones["crv_setup"] = "pullback"
+        # 20-Tage-Hoch ist nur ein Hinweis, kein automatisch gültiger Blocker.
+        # Einen nahen Widerstand nur aus der als stark bestätigten Zielzone ableiten.
+        if zones.get('crv_anchor_label') != 'Widerstandszone':
+            return
+        target = self._finite_number(zones.get('crv_target'))
         r = (e - float(stop)) if stop is not None else None
-        if r and r > 0 and (h20 - e) < self.CRV_NEAR_RES_R * r:
-            zones["crv_near_resistance"] = h20
+        if target and r and r > 0 and 0 < target - e < self.CRV_NEAR_RES_R * r:
+            zones["crv_near_resistance"] = target
 
     def calculate_core_crv(self, entry_price: float, zones: dict, stop_loss: float, ticker: str = "") -> float:
         if zones.get("crv_anchor_checked"):
@@ -1760,6 +1961,8 @@ class StockMonitor(hass.Hass):
                 return float(style_config(self.get_investment_style())["crv_core"])
             crv = self.calculate_rr_ratio(entry_price, float(tgt), stop_loss, self._fee_for_ticker(ticker) if ticker else 1.0)
             self._flag_crv_plausibility(zones, crv)
+            self._diagnose_crv(ticker, zones, float(entry_price), float(stop_loss), crv,
+                               self._fee_for_ticker(ticker) if ticker else 1.0)
             return crv
         target = (float(zones.get("sell_1") or entry_price) + float(zones.get("sell_2") or entry_price)) / 2.0
         return self.calculate_rr_ratio(entry_price, target, stop_loss, self._fee_for_ticker(ticker) if ticker else 1.0)
@@ -4485,6 +4688,14 @@ class StockMonitor(hass.Hass):
                 "market_cap": info.get("marketCap"),
                 "beta": info.get("beta"),
                 "dividend_yield": info.get("dividendYield"),
+                "dividend_rate": info.get("dividendRate"),
+                "dividend_reference_price": info.get("currentPrice") or info.get("regularMarketPrice"),
+                "dividend_yield_pct": self._dividend_yield_from_yahoo(
+                    info.get("dividendYield"),info.get("dividendRate"),
+                    info.get("currentPrice") or info.get("regularMarketPrice"))[0],
+                "dividend_yield_note": self._dividend_yield_from_yahoo(
+                    info.get("dividendYield"),info.get("dividendRate"),
+                    info.get("currentPrice") or info.get("regularMarketPrice"))[1],
                 "fifty_two_week_high": info.get("fiftyTwoWeekHigh"),
                 "fifty_two_week_low": info.get("fiftyTwoWeekLow"),
                 "target_mean": info.get("targetMeanPrice"),
@@ -5596,6 +5807,8 @@ class StockMonitor(hass.Hass):
                         "perf_30d_pct": perf_30d, "perf_90d_pct": perf_90d, "perf_180d_pct": perf_180d,
                         "rs_30d": rs_30d, "atr": atr_eur, "support": support_eur, "rvol": rvol,
                         "res_levels": self.calculate_swing_resistances(sub, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT),
+                        "res_zones": self.calculate_swing_zones(sub, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur),
+                        "breakout_projection": self.calculate_breakout_projection(sub, fx, atr_eur),
                     }
                 except Exception:
                     continue
@@ -5715,7 +5928,8 @@ class StockMonitor(hass.Hass):
                 resolved_name = self._short_company_name(resolved_name) or sym
 
                 zones = self._attach_crv_anchor(zones, zones["buy_1"], fund, t_item.get("fx"), fv, t_item.get("high_20d"),
-                                                fitted_role, t_item.get("res_levels"), t_item.get("atr"))
+                                                fitted_role, t_item.get("res_levels"), t_item.get("atr"),
+                                                t_item.get("res_zones"), t_item.get("breakout_projection"))
                 if fitted_role == "Swing":
                     sw_info = self.calculate_swing_stop_and_crv(
                         price=t_item["price"],
@@ -5743,7 +5957,7 @@ class StockMonitor(hass.Hass):
                     support=t_item["support"], atr=t_item["atr"], low_10d=t_item.get("low_10d"),
                     entry_price_for_crv=zones["buy_1"]
                 )
-                self._apply_buy_gates_060(sym, sig, zones, fund, t_item.get("fx"), fv, None, is_holding=False)
+                self._apply_buy_gates_060(sym, sig, zones, fund, t_item.get("fx"), fv, None, is_holding=False, rsi=t_item.get('rsi'))
                 if sig.get("swing_eval"):
                     rr_ratio = sig["swing_eval"]["eval_crv"]
                 if zones.get("crv_na"):
@@ -5880,6 +6094,8 @@ class StockMonitor(hass.Hass):
                                 "perf_30d_pct": perf_30d, "perf_90d_pct": None, "perf_180d_pct": None,
                                 "rs_30d": rs_30d, "atr": atr_eur, "support": support_eur, "rvol": rvol,
                                 "res_levels": self.calculate_swing_resistances(extra_hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT),
+                                "res_zones": self.calculate_swing_zones(extra_hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur),
+                                "breakout_projection": self.calculate_breakout_projection(extra_hist, fx, atr_eur),
                             }
                             if t_sym not in fund_bundle:
                                 fund_bundle[t_sym] = (self.get_fundamentals_cached(t_sym), self.get_deep_financials_cached(t_sym))
@@ -7685,7 +7901,7 @@ class StockMonitor(hass.Hass):
             sc = int((it.get('pillars') or {}).get('total') or 0)
             (sources if extra else watch_only).append((sc, t, it, sh, extra))
         if not sources and not watch_only:
-            return none("keine Depotposition mit 🔍 Prüfen.")
+            return none("Aktuell steht keine Depotposition zur Umschichtungsprüfung an.")
         tracked = {t for t, _, _ in holdings}
         def target_ok(t, it):
             if it.get('is_etf') or self._is_crypto_symbol(t):
@@ -7720,7 +7936,8 @@ class StockMonitor(hass.Hass):
                     scanner.append((ok[0], ok[1], t, it, 'Scanner'))
         targets = primary + scanner
         if not targets:
-            return none("kein Depot-, Watchlist- oder Scanner-Titel mit Kaufsignal, Klasse A und ausreichendem CRV.")
+            return none("Aktuell gibt es unter Depot, Watchlist und Scanner kein passendes Kaufziel: "
+                        "erforderlich sind ein Kaufsignal der Klasse A und ein ausreichendes CRV.")
         if not sources:
             sc, t, it, sh, _ = sorted(watch_only, key=lambda x: x[0])[0]
             best = sorted(targets, key=lambda x: (-x[0], -x[1]))[0]
@@ -8882,7 +9099,8 @@ class StockMonitor(hass.Hass):
             rvol=mdata.get("rvol")
         )
         zones = self._attach_crv_anchor(zones, zones["buy_1"], fund, mdata.get("fx"), fv, mdata.get("high_20d"),
-                                        vol_prof.get("role"), mdata.get("res_levels"), mdata.get("atr"))
+                                        vol_prof.get("role"), mdata.get("res_levels"), mdata.get("atr"),
+                                        mdata.get("res_zones"), mdata.get("breakout_projection"))
         if vol_prof["role"] == "Swing":
             sw_info = self.calculate_swing_stop_and_crv(
                 price=price, zones=zones, support=mdata["support"], atr=mdata["atr"],
@@ -8902,6 +9120,8 @@ class StockMonitor(hass.Hass):
             mdata["high_20d"], rr_ratio, mdata["day_chg_pct"], vol_prof, mdata["lower_hl"], 0.0,
             support=mdata["support"], atr=mdata["atr"], low_10d=mdata.get("low_10d"), days_to_earnings=mdata["days_to_earnings"], entry_price_for_crv=zones["buy_1"]
         )
+        self._apply_buy_gates_060(ticker, sig, zones, fund, mdata.get('fx'), fv,
+                                  mdata.get('days_to_earnings'), is_holding=False, rsi=mdata.get('rsi'))
         if sig.get("swing_eval"):
             rr_ratio = sig["swing_eval"]["eval_crv"]
 
@@ -9416,6 +9636,7 @@ class StockMonitor(hass.Hass):
             else:
                 eval_crv = weighted_crv = self.calculate_rr_ratio(entry, float(tgt), active_sl, order_fee)
                 self._flag_crv_plausibility(zones, eval_crv)
+                self._diagnose_crv(ticker, zones, entry, active_sl, eval_crv, order_fee)
         return {"entry_price": entry, "stop_loss": active_sl, "stop_mode": stop_mode_lbl, "setup_type": setup_type,
                 "target_1": raw_t1, "target_2": eff_t2, "target_3": raw_t3,
                 "crv_1": crv_1, "crv_2": crv_2, "crv_3": crv_3, "weighted_crv": weighted_crv, "eval_crv": eval_crv}
@@ -9441,12 +9662,27 @@ class StockMonitor(hass.Hass):
             return f"DCF-Abweichung {self._fmt_pct(diff, decimals=0)} – Modell nicht belastbar", 1.0
         role_norm = "Swing" if str(role or "").strip().lower() == "swing" else "Core"
         cyclical = self._is_cyclical_fundamentals(fundamentals)
+        if role_norm == 'Core' and diff >= 30.0:
+            # DCF-Abweichung allein ist kein Pauschal-Veto: belastbare positive
+            # Cashflows + hohe Profitabilität/Wachstum und breite Analystenbasis
+            # erlauben eine reduzierte Tranche. Ungeklärte Zielkonflikte sperrt
+            # separat die CRV-Qualitätsprüfung für neue Käufe.
+            f = fundamentals or {}
+            cnt = self._finite_number(f.get('analyst_count'))
+            growth = self._finite_number(f.get('revenue_growth'))
+            margin = self._finite_number(f.get('operating_margins'))
+            cashflow = self._finite_number(f.get('free_cashflow'))
+            if (cnt is not None and cnt >= 10 and growth is not None and growth >= .20
+                    and margin is not None and margin >= .15 and cashflow is not None and cashflow > 0):
+                return 'DCF-Wert konservativ; Wachstum/Marge/FCF und Analystenbasis stützen die Gegenposition (reduzierte Tranche)', .65
         if role_norm == "Core" and diff > 50.0:
             if is_holding:
-                return f"DCF-Aufschlag +{diff:.0f} % – nur Nachkauf-Stopp, kein Risiko-Veto", 0.0
+                return f"DCF-Aufschlag +{diff:.0f} % – Nachkauf besonders prüfen", 0.50
             if cyclical:
                 return f"DCF-Aufschlag +{diff:.0f} % – zyklischer Sektor, nur 50 % gewichtet", 0.50
-            return f"DCF-Aufschlag +{diff:.0f} % (>50 % Core-Blockade)", 0.0
+            # Kein eigenständiges Veto allein wegen eines konservativen DCF.
+            # Ein ungeklärter Analysten-Konflikt wird im CRV-Qualitätsgate geprüft.
+            return f"DCF-Aufschlag +{diff:.0f} % – Plausibilität prüfen (halbe Tranche)", 0.50
         if role_norm == "Core" and diff >= 30.0:
             return ("DCF bei zyklischem Sektor nur 50% gewichtet" if cyclical else None), (0.80 if cyclical else 0.65)
         rev_g = (fundamentals or {}).get("revenue_growth")
@@ -9777,8 +10013,15 @@ class StockMonitor(hass.Hass):
                   f"| CRV inkl. Gebühren | {self._fmt_crv(rr_ratio, price if buy_in > 0 else (zones.get('buy_1') or price), stop)}"
                   + (f" · {zones.get('crv_anchor_label') or 'Ziel'} {self._fmt_eur(zones.get('crv_target'))}" if zones.get("crv_target") else "")
                   + (f" · Widerstand 20-Tage-Hoch {self._fmt_eur(zones.get('crv_high_20d'))}" if zones.get("crv_setup") == "pullback" and zones.get("crv_high_20d") and zones.get("crv_anchor_label") != "Widerstand" else "")
-                  + (" · ⚠️ Ziel prüfen (ungewöhnlich hohes CRV)" if zones.get("crv_check") else "") + " |"),
+                  + (" · ⚠️ Ziel prüfen (ungewöhnlich hohes CRV)" if zones.get("crv_check") else "")
+                  + (" · ⚠️ DCF/Analysten-Zielkonflikt" if zones.get('crv_diagnostic',{}).get('core_review',{}).get('conflict') else "") + " |"),
                  f"| Score Q · B · W · M · R | {pillars.get('total', '–')} ({pillars.get('quality', '–')} · {pillars.get('valuation', '–')} · {pillars.get('growth', '–')} · {pillars.get('momentum', '–')} · {pillars.get('risk', '–')}) |", ""]
+        if zones.get('crv_diagnostic',{}).get('calculation') and (zones.get('crv_check') or zones.get('crv_quality_review')):
+            d = zones['crv_diagnostic']['calculation']
+            lines.append(f"CRV-Diagnose: Einstieg {self._fmt_eur(d['entry'])}, Stopp {self._fmt_eur(d['stop'])}, "
+                         f"Ziel {self._fmt_eur(d['target'])} ({d['source']}), Tranche 1.000 €, "
+                         f"Kauf-/Verkaufsgebühr je {self._fmt_eur(d['buy_fee'])}, "
+                         f"CRV {self._fmt_de_number(d['crv'],decimals=2)}:1.")
         ev_risk = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
         if ev_risk:
             lines += [f"⚠️ **Ereignisrisiko:** Stopp schützt nicht vor Kurslücke am {ev_risk['label']} ({ev_risk['title']}). "
@@ -9796,14 +10039,20 @@ class StockMonitor(hass.Hass):
                         f"{self._fmt_de_number(st['qty'], decimals=4, trim=True)} | {self._fmt_eur(st['amount'], decimals=0)} |"
                     )
                 lines.append(f"| **Gesamtrisiko** | – | – | **max. {self._fmt_eur(plan['risk_eur'], decimals=0)}** ({self._fmt_pct(plan['risk_pct'], signed=False)} Risikolimit) |")
-                if plan.get("limit_reason"):
-                    lines.append(f"\n*Begrenzt durch: {plan['limit_reason']}*")
                 if not sig.get("is_buy") and sig.get("watch_status") == "ready":
-                    lines.append("*Kaufbereit: Plan vorbereitet – noch nicht ausführen, erst bei Kaufsignal.*")
+                    # Nur zwei Hinweise unter der unveränderten Tabelle; echte
+                    # Planbegrenzung verwenden (nicht fest 40 % behaupten).
+                    cap = str(plan.get('limit_reason') or 'zulässige Tranche')
+                    cap = re.sub(r'\s*\(Marktampel-Faktor [^)]+ bereits enthalten\)$', '', cap)
+                    cap = re.sub(r'^Max\.\s*', '', cap)
+                    lines.append(f"\n*Begrenzt durch: {cap} (Marktampel berücksichtigt).*")
+                    lines.append("*🎯 Kaufbereit – Einstieg erst bei bestätigtem Kaufsignal.*")
+                elif plan.get("limit_reason"):
+                    lines.append(f"\n*Begrenzt durch: {plan['limit_reason']}*")
             elif plan.get("exec_crv_block") is not None:
                 lines += ["", f"*Kein Kaufplan: {plan.get('limit_reason')}.*"]
             order_now = bool(plan["stages"] and sig.get("is_buy") and sig.get("status_level") not in ("Gesperrt", "Prüfung") and not (days_to_earnings is not None and 0 <= days_to_earnings < self.earnings_buy_block_days))
-            if plan["stages"]:
+            if plan["stages"] and sig.get("is_buy"):
                 lines.append("**Limit-Order jetzt sinnvoll:** " + ("Ja – Setup bestätigt; Limit und Stopp gemeinsam vorbereiten." if order_now else "Nein – erst Stabilisierung/Blocker abwarten, damit die Order nicht in einen fallenden Kurs hinein ausführt."))
         trend = 'Aufwärtstrend' if sma50 is not None and sma200 is not None and sma50 > sma200 else ('Abwärtstrend' if sma50 is not None and sma200 is not None else 'nicht bestimmbar')
         rsi_class = ('überverkauft' if rsi is not None and rsi < 30 else
@@ -9846,9 +10095,12 @@ class StockMonitor(hass.Hass):
         revenue_growth = self._finite_number(fundamentals.get("revenue_growth"))
         operating_margin = self._finite_number(fundamentals.get("operating_margins"))
         dilution = self._finite_number(deep_fin.get("dilution_yoy_pct"))
-        dividend_yield = self._finite_number(fundamentals.get("dividend_yield"))
-        if dividend_yield is not None and abs(dividend_yield) <= 1.0:
-            dividend_yield *= 100.0
+        dividend_yield = self._finite_number(fundamentals.get('dividend_yield_pct'))
+        dividend_yield_note = fundamentals.get('dividend_yield_note') or ''
+        if dividend_yield is None and fundamentals.get('dividend_yield') is not None:
+            dividend_yield, dividend_yield_note = self._dividend_yield_from_yahoo(
+                fundamentals.get('dividend_yield'), fundamentals.get('dividend_rate'),
+                fundamentals.get('dividend_reference_price'))
         if self._is_crypto_symbol(ticker):
             lines += ["", "### 7. Termine & News"]
         else:
@@ -9882,7 +10134,8 @@ class StockMonitor(hass.Hass):
             f"| Forward-KGV | {self._fmt_de_number(fundamentals.get('forward_pe'), decimals=2, trim=True)} |",
             f"| PEG | {self._fmt_de_number(fundamentals.get('peg_ratio'), decimals=2, trim=True)} |",
             f"| KUV | {self._fmt_de_number(fundamentals.get('price_to_sales'), decimals=2, trim=True)} |",
-            f"| Dividendenrendite | {self._fmt_pct(dividend_yield, signed=False)} |",
+            f"| Dividendenrendite | {self._fmt_pct(dividend_yield, signed=False)}"
+            + (f" (Einheit prüfen: {dividend_yield_note})" if dividend_yield is None and fundamentals.get('dividend_yield') is not None else '') + " |",
             "",
             "### 7. Termine & News",
             ]
@@ -10740,6 +10993,8 @@ class StockMonitor(hass.Hass):
                 "high_20d": high_20d_eur,
                 "low_10d": low_10d_eur,
                 "res_levels": res_levels,
+                "res_zones": self.calculate_swing_zones(hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur) if not lightweight else [],
+                "breakout_projection": self.calculate_breakout_projection(hist, fx, atr_eur) if not lightweight else None,
                 "macd_bullish": macd_bullish,
                 "perf_30d_pct": perf_30d,
                 "perf_90d_pct": perf_90d,
@@ -10978,23 +11233,31 @@ class StockMonitor(hass.Hass):
 
     def _apply_buy_gates_060(self, ticker: str, sig: dict, zones: dict, fundamentals: dict | None,
                              fx: float | None, fair_value: dict | None, days_to_earnings=None,
-                             is_holding: bool = False) -> dict:
-        """Kaufsignal nur mit externem CRV-Anker und nicht kurz vor binären Ereignissen."""
-        if (zones or {}).get("crv_na"):
-            sig["crv_na"] = True
-        if not (sig or {}).get("is_buy"):
+                             is_holding: bool = False, rsi: float | None = None) -> dict:
+        """Kaufsignal nur mit belastbarem CRV-Ziel, Datenqualität und Ereignisrisiko."""
+        if (zones or {}).get('crv_na'):
+            sig['crv_na'] = True
+        if not (sig or {}).get('is_buy'):
+            overheated = zones.get('crv_role') == 'Swing' and rsi is not None and rsi >= 80
+            if ((zones or {}).get('crv_na') or zones.get('crv_quality_review') or overheated) and sig.get('watch_status') == 'ready':
+                why = ('extrem überkauft (RSI ≥ 80)' if overheated else
+                       ('DCF/Analysten-Zielkonflikt prüfen' if zones.get('crv_quality_review') else
+                        'CRV n/a: kein belastbares Kursziel'))
+                sig.update(is_actionable=False, watch_status='watch', text=f'👀 Beobachten – {why}')
             return sig
         reason = None
-        if (zones or {}).get("crv_na"):
-            # 0.7.1: kein externer Anker über dem Einstieg -> höchstens Kaufbereit.
-            sig.update(is_buy=False, is_actionable=False, tranche_mult=0.0, buy_reason=None,
-                       gate_reason="CRV n/a – kein belastbares Kursziel")
-            if is_holding:
-                sig.update(watch_status="watch", text="✅ Halten – kein Nachkauf – Grund: CRV n/a – kein belastbares Kursziel")
-            else:
-                # 0.7.2: neues Hoch ohne Ziel -> halbe Tranche, Trailing-Stopp sichert ab.
-                sig.update(watch_status="ready", ready_factor=self.CRV_NA_READY_FACTOR,
-                           text="🎯 Kaufbereit (halbe Tranche) – CRV n/a (kein belastbares Kursziel); Trailing-Stopp sichert ab")
+        if (zones or {}).get('crv_na') or (zones or {}).get('crv_quality_review'):
+            why = ('CRV n/a – kein belastbares Kursziel' if zones.get('crv_na') else
+                   'DCF und Analystenziel widersprechen sich – Bewertungsgrundlage prüfen')
+            sig.update(is_buy=False,is_actionable=False,tranche_mult=0.0,buy_reason=None,
+                       watch_status='watch',gate_reason=why,
+                       text=('✅ Halten – kein Nachkauf – Grund: ' if is_holding else '👀 Beobachten – Grund: ')+why)
+            return sig
+        if zones.get('crv_role') == 'Swing' and rsi is not None and rsi >= 80:
+            reason = 'extrem überkauft (RSI ≥ 80) – Rücksetzer abwarten'
+            sig.update(is_buy=False,is_actionable=False,tranche_mult=0.,buy_reason=None,
+                       watch_status='watch',gate_reason=reason,
+                       text=('✅ Halten – kein Nachkauf – Grund: ' if is_holding else '👀 Beobachten – Grund: ')+reason)
             return sig
         near = (zones or {}).get("crv_near_resistance")
         if near:
@@ -13433,7 +13696,7 @@ class StockMonitor(hass.Hass):
                     entry_for_crv = zones["buy_1"] if buy_in <= 0 else price
                     zones = self._attach_crv_anchor(zones, entry_for_crv, fundamentals, mdata.get("fx"), fair_value, high_20d,
                                                     ("Swing" if vol_prof.get("is_crypto") else vol_prof.get("role")),
-                                                    mdata.get("res_levels"), atr)
+                                                    mdata.get("res_levels"), atr, mdata.get("res_zones"), mdata.get("breakout_projection"))
                     if vol_prof.get("role") == "Swing":
                         sw_info = self.calculate_swing_stop_and_crv(
                             price=price, zones=zones, support=support, atr=atr,
@@ -13476,7 +13739,7 @@ class StockMonitor(hass.Hass):
                                        watch_status='ready' if buy_in <= 0 else 'watch',
                                        text='🎯 Kaufbereit' if buy_in <= 0 else '✅ Halten')
                     self._apply_buy_gates_060(ticker, sig, zones, fundamentals, mdata.get("fx"), fair_value,
-                                              days_to_earnings, is_holding=(buy_in > 0 and shares > 0))
+                                              days_to_earnings, is_holding=(buy_in > 0 and shares > 0), rsi=rsi)
                     if sig.get("swing_eval"):
                         rr_ratio = sig["swing_eval"]["eval_crv"]
                     if zones.get("crv_na"):
