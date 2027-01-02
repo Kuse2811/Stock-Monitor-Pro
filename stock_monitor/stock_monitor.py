@@ -1,4 +1,4 @@
-# StockMonitor v0.9.1
+# StockMonitor v0.9.2
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from sm_tax import annual_sales_tax, fee_for_ticker, timestamp
@@ -53,7 +53,7 @@ import sm_paths
 
 class StockMonitor(hass.Hass):
 
-    BUILD_VERSION = "0.9.1"
+    BUILD_VERSION = "0.9.2"
     # Feste ISIN-Zuordnungen; auch vom Steuer-Neuaufbau genutzt (ohne Netzabruf).
     KNOWN_ISIN_MAP = {
         "US69608A1088": "PLTR",
@@ -1617,16 +1617,165 @@ class StockMonitor(hass.Hass):
 
     SWING_ZONE_TOL_ATR = 0.50
     SWING_STRONG_SCORE = 3.0
+    SWING_BREAKOUT_CONFIRM_BARS = 3  # abgeschlossene Handelstage
+    SWING_BREAKOUT_RETEST_WINDOWS = (1, 3, 5)
+
+
+    def _shadow_state_path(self) -> str:
+        """Separater persistenter Shadow-Zustand; nicht Bestandteil der Handelssignale."""
+        base = os.path.dirname(getattr(self, 'state_file', '') or '') or sm_paths.SCRIPTS_DIR
+        return os.path.join(base, 'stock_monitor_trend_shadow_092.json')
+
+    def _trend_reversal_shadow_snapshot(self, ticker: str, history: pd.DataFrame,
+                                        index_history: pd.DataFrame | None = None) -> dict | None:
+        """Fünf AND-Bedingungen auf EINEM abgeschlossenen OHLCV-Stand.
+
+        Fehlende Indexhistorie ergibt unknown, nicht False und nicht einen
+        Proxy aus der Einzelaktie. Kein Zugriff auf Live-Kurs oder Signalscore.
+        """
+        try:
+            bars = self._drop_running_day(history, ticker)
+            if bars is None or bars.empty or not all(k in bars for k in ('Close','Volume','High','Low')):
+                return None
+            bars = bars[['High','Low','Close','Volume']].dropna(subset=['Close']).tail(210)
+            if len(bars) < 56 or not bars.index.is_unique:
+                return None
+            close = bars.Close.astype(float)
+            if not np.isfinite(close.to_numpy()).all() or (close <= 0).any():
+                return None
+            sma = close.rolling(50, min_periods=50).mean()
+            last = close.index[-1]
+            session_date = str(pd.Timestamp(last).date())
+            rsi, _ = self.calculate_rsi_pair(close)
+            vols = bars.Volume.astype(float)
+            avg_vol = float(vols.iloc[-21:-1].mean())
+            rv = (float(vols.iloc[-1])/avg_vol) if avg_vol > 0 and vols.iloc[-1] > 0 else None
+            rs = 'unknown'
+            bench = index_history
+            if isinstance(bench, pd.DataFrame) and 'Close' in bench.columns and not bench.empty:
+                bench = self._drop_running_day(bench, '^GSPC')
+                bench_close = bench['Close'].dropna().astype(float).copy()
+                # Synchronisierung ausschließlich per abgeschlossener Session; keine
+                # Vorwärtsfüllung über fehlende/andere Börsentage.
+                bench_map = {str(pd.Timestamp(d).date()): float(v) for d,v in bench_close.items()}
+                dates = [str(pd.Timestamp(d).date()) for d in close.index]
+                if len(close) >= 28 and all(dates[k] in bench_map for k in (-1,-6,-23,-28)):
+                    values = [bench_map[dates[k]] for k in (-1,-6,-23,-28)]
+                    if all(v > 0 and math.isfinite(v) for v in values):
+                        # Relative Performance über 22 Sitzungen, jetzt gegen vor
+                        # fünf Sitzungen (jeweils dieselbe Benchmark-Sitzung).
+                        rs_now = close.iloc[-1]/close.iloc[-23] - values[0]/values[2]
+                        rs_then = close.iloc[-6]/close.iloc[-28] - values[1]/values[3]
+                        rs = 'improving' if rs_now > rs_then else 'not_improving'
+            conditions = {
+                'two_closes_above_sma50': bool(all(close.iloc[-i] > sma.iloc[-i] for i in (1,2))),
+                'sma50_rising_five_sessions': bool(all(sma.iloc[-i] > sma.iloc[-i-1] for i in range(1,6))),
+                'rsi_above_50': bool(rsi is not None and rsi > 50),
+                'rs_trend': rs,
+                'last_completed_rvol_gte_1_2': None if rv is None else bool(rv >= 1.2),
+            }
+            # Historien-Korrekturen desselben Sessiontags führen zu genau einem
+            # neuen Ereignis, Tick-Wiederholungen mit identischem Stand zu keinem.
+            raw = bars.round(8).to_csv(date_format='%Y-%m-%dT%H:%M:%S', na_rep='null')
+            fingerprint = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+            checks = [v for k,v in conditions.items() if k != 'rs_trend']
+            checks.append(None if rs == 'unknown' else rs == 'improving')
+            result = 'unknown' if any(v is None for v in checks) else ('all_met' if all(checks) else 'not_met')
+            return {'ticker':str(ticker).upper(), 'session_date':session_date,
+                    'data_fingerprint':fingerprint, 'conditions':conditions,
+                    'result':result, 'rvol':round(rv,3) if rv is not None else None}
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            return None
+
+    def _log_trend_reversal_shadow(self, ticker: str, history: pd.DataFrame) -> bool:
+        """Ein Log je Ticker/Session/Fingerprint, auch nach AppDaemon-Restart."""
+        snapshot = self._trend_reversal_shadow_snapshot(
+            ticker, history, getattr(self, '_shadow_index_history', None))
+        if not snapshot:
+            return False
+        if not hasattr(self, '_shadow_lock'):
+            # Sperre auch bei parallelen Abrufen verschiedener Ticker.
+            with self._state_guard if hasattr(self, '_state_guard') else threading.Lock():
+                if not hasattr(self, '_shadow_lock'):
+                    self._shadow_lock = threading.Lock()
+        with self._shadow_lock:
+            path = self._shadow_state_path()
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    previous = json.load(f)
+                if not isinstance(previous, dict):
+                    previous = {}
+            except (OSError, ValueError, TypeError):
+                previous = {}
+            key = snapshot['ticker']
+            identity = [snapshot['session_date'], snapshot['data_fingerprint']]
+            existing = previous.get(key, [])
+            # Zustandsformat 0.9.2: Liste der letzten beobachteten
+            # (Session, Fingerprint)-Kombinationen je Titel.
+            if isinstance(existing, dict):
+                existing = [[existing.get('session_date'), existing.get('data_fingerprint')]]
+            if identity in existing:
+                return False
+            previous[key] = (existing + [identity])[-30:]
+            # Schreiben vor Log; bei I/O-Fehler kein falsches Idempotenz-Versprechen.
+            temp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(temp,'w',encoding='utf-8') as f:
+                    json.dump(previous, f, ensure_ascii=False, sort_keys=True)
+                    f.flush();os.fsync(f.fileno())
+                os.replace(temp,path)
+            except OSError as exc:
+                self.log(f'Trendwende-Shadow {key}: Zustand nicht persistent: {exc}',level='WARNING')
+                try:os.remove(temp)
+                except OSError:pass
+                return False
+            self.log('Trendwende-Shadow (nur Beobachtung, kein Kaufsignal): '
+                     + json.dumps(snapshot, ensure_ascii=False, sort_keys=True), level='INFO')
+            return True
+
+    @classmethod
+    def _resistance_breakout_status(cls, closes, upper: float) -> dict:
+        """Flüchtiger Status aus ausschließlich abgeschlossenen Sitzungen; kein sticky Flag.
+
+        Ein bestätigter Ausbruch besteht aus drei aufeinanderfolgenden Schlusskursen
+        > 101 % der alten Zonenoberkante. Fällt danach der Schlusskurs wieder auf
+        oder unter die Zonenoberkante, ist die Zone erneut aktiv. 1/3/5 sind
+        Diagnosefenster in Handelstagen, nicht Kalender- oder Intraday-Bars.
+        """
+        values = [float(v) for v in closes if math.isfinite(float(v))]
+        last_confirmation = None
+        for end in range(cls.SWING_BREAKOUT_CONFIRM_BARS - 1, len(values)):
+            if (all(v > upper * 1.01 for v in values[end - cls.SWING_BREAKOUT_CONFIRM_BARS + 1:end + 1])
+                    and (end == cls.SWING_BREAKOUT_CONFIRM_BARS - 1 or
+                         values[end - cls.SWING_BREAKOUT_CONFIRM_BARS] <= upper * 1.01)):
+                # Nur der erste bestätigende Schlusskurs einer Ausbruchswelle.
+                # Sonst verschiebt jeder weitere starke Tag den Rückfall-Zähler.
+                last_confirmation = end
+        if last_confirmation is None:
+            return {'overcome': False, 'status': 'active', 'confirmed_bars_ago': None,
+                    'failed_windows': []}
+        age = len(values) - 1 - last_confirmation
+        failed = [window for window in cls.SWING_BREAKOUT_RETEST_WINDOWS
+                  if 0 < age <= window and any(v <= upper for v in values[last_confirmation + 1:])]
+        # Eine bestätigte Zone ist nicht überwunden, sobald eine spätere
+        # Tageskerze wieder innerhalb/unterhalb der Zone schließt – auch nach 5d.
+        reverted = any(v <= upper for v in values[last_confirmation + 1:])
+        return {'overcome': not reverted, 'status': 'failed_breakout' if reverted else 'confirmed_breakout',
+                'confirmed_bars_ago': age, 'failed_windows': failed}
 
     @classmethod
     def calculate_swing_zones(cls, hist, fx: float | None = None, lookback: int = 90,
-                              pivot: int = 3, atr: float | None = None) -> list[dict]:
+                              pivot: int = 3, atr: float | None = None, ticker: str | None = None) -> list[dict]:
         """Bestätigte Pivot-Hochs zu Widerstandszonen bündeln; keinen Zukunftsblick.
 
         Stärke: unabhängige Tests, Reaktion, relatives Volumen, Alter, Trend.
-        Überwunden: mindestens 3 letzte Schlusskurse > Oberkante + 1 %.
+        Überwunden: drei bestätigende abgeschlossene Schlusskurse > Oberkante + 1 %;
+        spätere Schlusskurse in der Zone aktivieren den Widerstand erneut.
         """
         try:
+            # Der Aufrufer übergibt abgeschlossene OHLCV-Sessions. Kein
+            # Instrumenten-Raten in der klassenweiten, kompatiblen Zonen-API.
             df = hist[['High', 'Low', 'Close', 'Volume']].dropna(subset=['High', 'Close']).tail(max(lookback + 12, 30)).copy()
             if len(df) < 2 * pivot + 10:
                 return []
@@ -1682,12 +1831,19 @@ class StockMonitor(hass.Hass):
                 # Nicht allein alte Extremhochs aufgrund eines Einzeltests wählen.
                 strong = score >= cls.SWING_STRONG_SCORE and (len(tests) >= 2 or
                               (max_reaction >= .065 and volume_peak >= 1.4 and age <= 35))
-                # 3 echte Schlusskurse oberhalb der Zone, mit kleinem Ausbruchspuffer.
-                passed = bool(n >= 3 and all(c > hi * 1.01 for c in close[-3:]))
+                # Echte, durch ATR belegte Reaktionen zählen stärker als
+                # bloße Prozentbewegungen. Ein schwaches Einzelhoch bleibt Hinweis.
+                atr_reaction = max_reaction * hi / max(est_atr, 1e-9)
+                strong = bool(strong and (len(tests) >= 2 or atr_reaction >= 1.0)
+                              and (volume_peak >= 1.15 or atr_reaction >= 1.0))
+                # Ein Ausbruch kann erst nach der jüngsten getesteten Zone
+                # zählen, nicht vor der Bildung dieses Widerstands.
+                status = cls._resistance_breakout_status(close[max(x['index'] for x in g):], hi)
                 out.append({'low':round(lo,6), 'high':round(hi,6), 'target':round(mid,6),
                             'score':round(score,2), 'tests':len(tests), 'reaction_pct':round(max_reaction*100,2),
+                            'reaction_atr':round(atr_reaction,2),
                             'volume_ratio':round(volume_peak,2), 'age':age, 'strong':strong,
-                            'overcome':passed})
+                            **status})
             # 0.9.0: Bei Abwärtstrends sind auch wiederholt bestätigte,
             # jüngere Erholungsbarrieren relevant. Sie waren in 0.8.9 häufig
             # keine ±3-Pivot-Hochs und wurden von alten Hochs übergangen.
@@ -1720,13 +1876,14 @@ class StockMonitor(hass.Hass):
                     last = rejected[-1]
                     # Bereits mit mehreren Schlusskursen zurückeroberte
                     # Erholungshochs dürfen nicht erneut als Blocker dienen.
-                    if all(c > seed * 1.01 for c in close[-3:]):
+                    status = cls._resistance_breakout_status(close[last:], seed)
+                    if status['overcome']:
                         continue
                     lo = float(min(high[k] for k in touches))
                     hi = float(max(high[k] for k in touches))
                     if (last >= n - 1 or
                             hi - float(min(close[last+1:])) < max(est_atr * .65, hi * .015) or
-                            all(c > hi * 1.01 for c in close[-3:])):
+                            cls._resistance_breakout_status(close[last:], hi)['overcome']):
                         continue
                     # Gleiche Zone nicht bei jedem Hoch mehrfach einfügen.
                     if any(abs(lo - z['low']) <= tol and z['strong'] and not z['overcome']
@@ -1738,7 +1895,8 @@ class StockMonitor(hass.Hass):
                                  'reaction_pct': round((hi-min(close[last+1:]))/hi*100,2),
                                  'volume_ratio': round(max((vol[k]/max(1.,float(nanmedian(vol[max(0,k-20):k])))
                                                           for k in independent),default=1.),2),
-                                 'age': n-1-last, 'strong': True, 'overcome': False,
+                                 'age': n-1-last, 'strong': True,
+                                 **cls._resistance_breakout_status(close[last:], hi),
                                  'kind': 'Erholungswiderstand'})
                 out.extend(near)
             return sorted(out, key=lambda z:z['low'])
@@ -1911,6 +2069,8 @@ class StockMonitor(hass.Hass):
         # Abwärtstrend gelten wiederholte, klar abgewiesene Hochs dagegen als Hindernis.
         significant = [z for z in eligible if z.get('tests', 0) >= 2 and
                        ((z.get('score', 0) >= 4 and z.get('reaction_pct', 0) >= 6) or
+                        (z.get('reaction_atr', 0) >= 1.0 and z.get('volume_ratio', 0) >= 1.4
+                         and z.get('age', 999) <= 60) or
                         (downtrend and z.get('reaction_pct', 0) >= 7) or
                         (downtrend and z.get('tests', 0) >= 3))]
         significant.sort(key=lambda z:z['low'])
@@ -2036,13 +2196,11 @@ class StockMonitor(hass.Hass):
             return
         zones["crv_setup"] = "pullback"
         # 20-Tage-Hoch ist nur ein Hinweis, kein automatisch gültiger Blocker.
-        # Einen nahen Widerstand nur aus der als stark bestätigten Zielzone ableiten.
-        if zones.get('crv_anchor_label') != 'Widerstandszone':
-            return
-        target = self._finite_number(zones.get('crv_target'))
-        r = (e - float(stop)) if stop is not None else None
-        if target and r and r > 0 and 0 < target - e < self.CRV_NEAR_RES_R * r:
-            zones["crv_near_resistance"] = target
+        # Der bestätigte Widerstand ist bereits im CRV-Ziel enthalten.
+        # Keine zweite pauschale Kaufblockade: ein Pullback wird vom
+        # bestehenden Trigger-/Momentum-Regelwerk beurteilt. RSI >= 80 bleibt
+        # unabhängig in _apply_buy_gates_060 gesperrt.
+        return
 
     def calculate_core_crv(self, entry_price: float, zones: dict, stop_loss: float, ticker: str = "") -> float:
         if zones.get("crv_anchor_checked"):
@@ -5853,6 +6011,8 @@ class StockMonitor(hass.Hass):
                     if sub.empty or len(sub) < 20:
                         continue
 
+                    if not self._is_crypto_symbol(symbol):
+                        self._log_trend_reversal_shadow(symbol, sub)
                     closes = sub["Close"].dropna()
                     last_raw = float(closes.iloc[-1])
                     prev_raw = float(closes.iloc[-2]) if len(closes) >= 2 else None
@@ -5899,8 +6059,8 @@ class StockMonitor(hass.Hass):
                         "perf_30d_pct": perf_30d, "perf_90d_pct": perf_90d, "perf_180d_pct": perf_180d,
                         "rs_30d": rs_30d, "atr": atr_eur, "support": support_eur, "rvol": rvol,
                         "res_levels": self.calculate_swing_resistances(sub, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT),
-                        "res_zones": self.calculate_swing_zones(sub, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur),
-                        "breakout_projection": self.calculate_breakout_projection(sub, fx, atr_eur),
+                        "res_zones": self.calculate_swing_zones(self._drop_running_day(sub, symbol), fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur, symbol),
+                        "breakout_projection": self.calculate_breakout_projection(self._drop_running_day(sub, symbol), fx, atr_eur),
                     }
                 except Exception:
                     continue
@@ -6147,6 +6307,8 @@ class StockMonitor(hass.Hass):
                             extra_hist = yf.Ticker(t_sym).history(period="6mo", interval="1d")
                             if extra_hist.empty or "Close" not in extra_hist.columns or len(extra_hist["Close"].dropna()) < 20:
                                 continue
+                            if not self._is_crypto_symbol(t_sym):
+                                self._log_trend_reversal_shadow(t_sym, extra_hist)
                             closes = extra_hist["Close"].dropna()
                             last_raw = float(closes.iloc[-1])
                             prev_raw = float(closes.iloc[-2]) if len(closes) >= 2 else None
@@ -6187,8 +6349,8 @@ class StockMonitor(hass.Hass):
                                 "perf_30d_pct": perf_30d, "perf_90d_pct": None, "perf_180d_pct": None,
                                 "rs_30d": rs_30d, "atr": atr_eur, "support": support_eur, "rvol": rvol,
                                 "res_levels": self.calculate_swing_resistances(extra_hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT),
-                                "res_zones": self.calculate_swing_zones(extra_hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur),
-                                "breakout_projection": self.calculate_breakout_projection(extra_hist, fx, atr_eur),
+                                "res_zones": self.calculate_swing_zones(self._drop_running_day(extra_hist, t_sym), fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur, t_sym),
+                                "breakout_projection": self.calculate_breakout_projection(self._drop_running_day(extra_hist, t_sym), fx, atr_eur),
                             }
                             if t_sym not in fund_bundle:
                                 fund_bundle[t_sym] = (self.get_fundamentals_cached(t_sym), self.get_deep_financials_cached(t_sym))
@@ -7543,6 +7705,8 @@ class StockMonitor(hass.Hass):
         """Gewinn eines Teilverkaufs nach FIFO – nur auf einer Kopie der Lots (kein Schreiben)."""
         lots = [dict(l) for l in ((self.trade_history or {}).get("fifo_lots", {}) or {}).get(ticker, []) or []
                 if isinstance(l, dict)]
+        # FIFO chronologisch statt nach zufälliger Import-/Dict-Reihenfolge.
+        lots.sort(key=lambda lot: timestamp(lot.get('date')))
         sell_fee = float(self._fee_for_ticker(ticker) or 0.0)
         if lots:
             rem, cost = float(qty), 0.0
@@ -8023,15 +8187,16 @@ class StockMonitor(hass.Hass):
         scanner = []
         # Scanner nachrangig, unabhängig vom KI-Abo
         if True:
-            best_sc = max((x[0] for x in primary), default=None)
-            best_crv = max((x[1] for x in primary), default=None)
+            best_primary = max(primary, key=lambda x: (x[0], x[1])) if primary else None
+            best_sc = best_primary[0] if best_primary else None
+            best_crv = best_primary[1] if best_primary else None
             for t, it in (self.scanner_evaluated_items or {}).items():
                 if t in self.watchlist or not isinstance(it, dict):
                     continue
                 ok = target_ok(t, it)
                 if not ok:
                     continue
-                if best_sc is None or (ok[0] >= best_sc + self.REBALANCE_SCANNER_SCORE_EDGE and ok[1] >= (best_crv or 0)):
+                if best_primary is None or (ok[0] >= best_sc + self.REBALANCE_SCANNER_SCORE_EDGE and ok[1] >= best_crv):
                     scanner.append((ok[0], ok[1], t, it, 'Scanner'))
         targets = primary + scanner
         if not targets:
@@ -8131,15 +8296,18 @@ class StockMonitor(hass.Hass):
                     'line': (f"- \U0001F504 **Umschichtung:** Beobachten – {s_name} ({s_t}) → {t_name} ({t_t}, {src}). "
                              f"Verkaufsgrund: {'; '.join(sell_reasons)}. Noch keine Empfehlung: {why_watch}.{ai_txt}")}
         if basis == 'n/a':
-            tax_txt = "nicht belastbar berechnet (Steueranzeige aus oder Steuerdaten unvollständig)"
-        elif tax > 0:
-            tax_txt = f"ca. {self._fmt_eur(tax, decimals=0)} (Schätzung nach {basis}, Verlusttöpfe und Pauschbetrag verrechnet)"
-        elif gain > 0:
-            tax_txt = "voraussichtlich keine (Verlusttopf/Pauschbetrag)"
-        elif gain < 0:
-            tax_txt = f"keine; realisierter Verlust ca. {self._fmt_eur(abs(gain), decimals=0)} erhöht den Verlusttopf"
+            tax_txt = ("Steuer nicht belastbar schätzbar (FIFO-Belege, Verlusttopf-Stände, "
+                       "Freibetrag oder Anzeige fehlen). Für die Liquiditätsprüfung wurde "
+                       "eine vorsichtige Steuerreserve berücksichtigt; keine Steuerprognose.")
         else:
-            tax_txt = "keine"
+            tax_txt = (f"FIFO-Ergebnis nach anteiligen Anschaffungskosten und Verkaufsgebühr: "
+                       f"ca. {self._fmt_signed_eur(gain)}. "
+                       f"Modell-Steuer auf den Verkauf: ca. {self._fmt_eur(tax)} "
+                       f"(Aktien-Verlusttopf → sonstiger Verlusttopf → verbleibender "
+                       f"Sparer-Pauschbetrag; geschätzter Satz). "
+                       f"{'Der Verlust wird dem Aktienverlusttopf zugeordnet. ' if gain < 0 else ''}"
+                       "Die tatsächliche Broker-Steuer kann wegen früherer Nutzungen des "
+                       "Freibetrags, Abrechnungen und Datenständen abweichen.")
         st0 = plan['stages'][0]
         buy_qty = sum(float(x['qty']) for x in plan['stages'])
         rest = float(s_sh) - qty
@@ -8163,7 +8331,7 @@ class StockMonitor(hass.Hass):
                  f"Gebühren: ca. {self._fmt_eur(fees)}. "
                  + ("Freie Mittel würden für den Kauf reichen." if cash_ok else
                     f"Freie Mittel allein reichen nicht ({self._fmt_eur(investable)})."),
-                 "**Steuerfolgen**", f"{tax_txt}."]
+                 "**Steuerfolgen**", tax_txt]
         if ai_reason:
             lines.extend(["", f"**🤖 KI:** {ai_reason}"])
         return {'none': False, 'state': 'recommend', 'line': '\n'.join(lines), 'ai_note': '',
@@ -11080,6 +11248,8 @@ class StockMonitor(hass.Hass):
             support_eur = self.calculate_nearest_support(hist, price_eur, sma50_eur, sma200_eur) if not lightweight else None
             res_levels = self.calculate_swing_resistances(hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT) if not lightweight else []
 
+            if not lightweight and not self._is_crypto_symbol(symbol):
+                self._log_trend_reversal_shadow(symbol, hist)
             fundamentals = self.get_fundamentals_cached(symbol)
             if not lightweight:
                 self.get_sector(symbol)
@@ -11101,8 +11271,8 @@ class StockMonitor(hass.Hass):
                 "high_20d": high_20d_eur,
                 "low_10d": low_10d_eur,
                 "res_levels": res_levels,
-                "res_zones": self.calculate_swing_zones(hist, fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur) if not lightweight else [],
-                "breakout_projection": self.calculate_breakout_projection(hist, fx, atr_eur) if not lightweight else None,
+                "res_zones": self.calculate_swing_zones(self._drop_running_day(hist, symbol), fx, self.SWING_RES_LOOKBACK, self.SWING_RES_PIVOT, atr_eur, symbol) if not lightweight else [],
+                "breakout_projection": self.calculate_breakout_projection(self._drop_running_day(hist, symbol), fx, atr_eur) if not lightweight else None,
                 "macd_bullish": macd_bullish,
                 "perf_30d_pct": perf_30d,
                 "perf_90d_pct": perf_90d,
@@ -11366,16 +11536,6 @@ class StockMonitor(hass.Hass):
             sig.update(is_buy=False,is_actionable=False,tranche_mult=0.,buy_reason=None,
                        watch_status='watch',gate_reason=reason,
                        text=('✅ Halten – kein Nachkauf – Grund: ' if is_holding else '👀 Beobachten – Grund: ')+reason)
-            return sig
-        near = (zones or {}).get("crv_near_resistance")
-        if near:
-            # 0.7.2: Swing-Pullback mit Widerstand unter 1,0 R -> höchstens Kaufbereit.
-            nr = f"Widerstand nah ({self._fmt_eur(near)})"
-            sig.update(is_buy=False, is_actionable=False, tranche_mult=0.0, buy_reason=None, gate_reason=nr)
-            if is_holding:
-                sig.update(watch_status="watch", text=f"✅ Halten – kein Nachkauf – Grund: {nr}")
-            else:
-                sig.update(watch_status="ready", text=f"🎯 Kaufbereit – {nr}")
             return sig
         if reason is None:
             ev = self._binary_event_risk(ticker, {"fundamentals": fundamentals, "days_to_earnings": days_to_earnings})
@@ -13551,6 +13711,11 @@ class StockMonitor(hass.Hass):
         self.last_market_check_ts = time.time()
         usd_to_eur = self.get_usd_to_eur()
         self.last_sp500_30d_pct = self.get_sp500_30d_return()
+        # Nur für Shadow-Auswertung; hat keinen Einfluss auf den bisherigen RS-Score.
+        try:
+            self._shadow_index_history = yf.Ticker('^GSPC').history(period='1y', interval='1d')
+        except Exception:
+            self._shadow_index_history = pd.DataFrame()
         self.market_cautious = self.get_market_caution()
         total_budget, base_tranche = self.get_budget_and_tranche()
         reserve_pct = self.get_cash_reserve_pct()
